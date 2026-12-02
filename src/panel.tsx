@@ -585,11 +585,22 @@ function syncDraftsForSession(session: BoardAgentSession | null): void {
   set(noteDraft, session?.note || '')
 }
 
+const BOARD_GET_TIMEOUT_MS = 10_000
+
 async function refresh(): Promise<void> {
   set(loading, true)
   set(errorText, null)
+  let timer: ReturnType<typeof setTimeout> | null = null
   try {
-    const next = await plugin.request('board.get')
+    const next = await Promise.race([
+      plugin.request('board.get'),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('读取看板超时（10s），请点击重试或检查 Orca CLI / 远端环境连接')),
+          BOARD_GET_TIMEOUT_MS
+        )
+      })
+    ])
     set(snapshot, next)
     if (next.activeBotName) {
       set(manualBot, next.activeBotName)
@@ -597,6 +608,7 @@ async function refresh(): Promise<void> {
   } catch (err) {
     set(errorText, err instanceof Error ? err.message : String(err))
   } finally {
+    if (timer) clearTimeout(timer)
     set(loading, false)
   }
 }
@@ -2013,6 +2025,14 @@ export default function Panel() {
           <Text muted size="sm">
             正在读取 Bot、项目与 Agent 会话...
           </Text>
+        </Row>
+      ) : null}
+
+      {!data && !isLoading && err ? (
+        <Row gap="xs" align="center">
+          <Button size="xs" variant="solid" tone="accent" icon="refresh" onPress={refresh}>
+            重试加载
+          </Button>
         </Row>
       ) : null}
 
