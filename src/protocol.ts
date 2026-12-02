@@ -9,7 +9,34 @@ export type AgentSessionState =
   | 'inactive'
   | 'unknown'
 export type AgentBucket = 'agy' | 'claude' | 'codex' | 'other'
+export type ExternalAgentBucket = 'agy' | 'claude' | 'codex'
+export type SessionSource = 'orca' | 'external'
+export type CategorySource = 'auto' | 'manual'
 export type BoardTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+
+export type BuiltinSessionCategoryId =
+  | 'dev'
+  | 'debug'
+  | 'review'
+  | 'research'
+  | 'ops'
+  | 'inbox'
+  | 'archive'
+
+export interface SessionCategoryDef {
+  id: string
+  label: string
+  tone: BoardTone
+  builtin?: boolean
+}
+
+export interface SessionUserMeta {
+  category?: string | null
+  tags?: string[]
+  note?: string | null
+  assignedBot?: string | null
+  updatedAt: number
+}
 
 export interface BotBoardMetric {
   label: string
@@ -41,7 +68,9 @@ export interface BotBoardConfig {
 
 export interface BoardAgentSession {
   id: string
+  source: SessionSource
   orcaSessionId: string | null
+  externalSessionId: string | null
   address: string | null
   paneKey: string | null
   parentPaneKey: string | null
@@ -58,6 +87,18 @@ export interface BoardAgentSession {
   updatedAt: number | null
   subagentCount: number
   children: BoardAgentSession[]
+  // Classification & user metadata
+  category: string
+  categorySource: CategorySource
+  tags: string[]
+  note: string | null
+  assignedBot: string | null
+  // Takeover / external discovery context
+  resumeCommand: string | null
+  cwd: string | null
+  matchedWorktreeId: string | null
+  matchedRepo: string | null
+  matchedBotName: string | null
   // Parent workspace / bot context
   botName: string | null
   worktreeId: string
@@ -72,22 +113,38 @@ export interface SessionStats {
   total: number
   working: number
   subagents: number
+  orca: number
+  external: number
   byBucket: Record<AgentBucket, number>
+  byCategory: Record<string, number>
 }
 
 export interface SessionAnalysisRecord {
+  source: SessionSource
+  category: string
+  categorySource: CategorySource
+  tags: string[]
+  note: string | null
+  assignedBot: string | null
+  sessionId: string
+  orcaSessionId: string | null
+  externalSessionId: string | null
   bot: string | null
+  botName: string | null
   repo: string
+  matchedRepo: string | null
+  matchedWorktreeId: string | null
   worktree: string
   worktreeId: string
+  cwd: string | null
   path: string
   branch: string | null
   isBotHome: boolean
   agentType: string
   agentBucket: AgentBucket
-  orcaSessionId: string | null
   address: string | null
   paneKey: string | null
+  takeoverCommand: string | null
   state: AgentSessionState
   interrupted: boolean
   title: string
@@ -132,6 +189,9 @@ export interface BoardSnapshot {
   unassigned: BoardWorktree[]
   sessions: BoardAgentSession[]
   sessionStats: SessionStats
+  categories: SessionCategoryDef[]
+  externalDiscoveryEnabled: boolean
+  externalSessionCount: number
   activeBotName: string | null
   focusedWorkspaceId: string | null
   showUnassigned: boolean
@@ -140,9 +200,81 @@ export interface BoardSnapshot {
   updatedAt: number
 }
 
+export interface TakeoverWorktreeInput {
+  worktreeId: string
+  targetBotName: string
+  environment?: string | null
+}
+
+export interface TakeoverWorktreeOutput {
+  ok: boolean
+  command: string
+  worktreeId: string
+  targetBotName: string
+  message: string
+  snapshot?: BoardSnapshot
+}
+
+export interface TakeoverSessionInput {
+  workspaceId: string
+  paneKey?: string | null
+  address?: string | null
+  targetBotName?: string | null
+  adoptWorktree?: boolean
+  handoffPrompt?: string | null
+  environment?: string | null
+}
+
+export interface TakeoverSessionOutput {
+  ok: boolean
+  focusedTerminal: boolean
+  adoptedWorktree: boolean
+  sentHandoff: boolean
+  message: string
+  snapshot?: BoardSnapshot
+}
+
+export interface TakeoverExternalSessionInput {
+  sessionId: string
+  agentBucket: ExternalAgentBucket
+  cwd?: string | null
+  targetWorktreeId?: string | null
+  targetBotName?: string | null
+  adoptWorktree?: boolean
+  category?: string | null
+  environment?: string | null
+}
+
+export interface TakeoverExternalSessionOutput {
+  ok: boolean
+  command: string
+  targetWorktreeId: string | null
+  adoptedWorktree?: boolean
+  message: string
+  snapshot?: BoardSnapshot
+}
+
+export interface SetSessionCategoryInput {
+  sessionKey: string
+  category?: string | null
+  tags?: string[]
+  note?: string | null
+  assignedBot?: string | null
+  customCategoryLabel?: string | null
+  customCategoryTone?: BoardTone | null
+}
+
+export interface SetSessionCategoryOutput {
+  ok: boolean
+  sessionKey: string
+  category: string | null
+  message: string
+  snapshot?: BoardSnapshot
+}
+
 declare module 'orca' {
   interface PluginRequests {
-    /** Reads the current bot -> attached projects/worktrees -> agent sessions tree and active bot context. */
+    /** Reads the current bot -> attached projects/worktrees -> agent sessions (Orca + external) tree and categories. */
     'board.get': { output: BoardSnapshot }
     /** Focuses or opens a workspace/worktree in Orca. */
     'board.open': { input: { workspaceId: string }; output: { ok: boolean } }
@@ -151,9 +283,29 @@ declare module 'orca' {
       input: { workspaceId: string; paneKey?: string | null }
       output: { ok: boolean; focusedTerminal: boolean }
     }
+    /** Mounts an unassigned or other-bot worktree under a target Bot via `orca worktree set`. */
+    'board.takeoverWorktree': {
+      input: TakeoverWorktreeInput
+      output: TakeoverWorktreeOutput
+    }
+    /** Focuses an Orca-managed session and optionally adopts its worktree or sends a handoff prompt. */
+    'board.takeoverSession': {
+      input: TakeoverSessionInput
+      output: TakeoverSessionOutput
+    }
+    /** Launches an external agy/claude/codex resume session inside an Orca worktree terminal. */
+    'board.takeoverExternalSession': {
+      input: TakeoverExternalSessionInput
+      output: TakeoverExternalSessionOutput
+    }
+    /** Persists a manual category, tags, note, or bot assignment for a session (null resets category to auto). */
+    'board.setSessionCategory': {
+      input: SetSessionCategoryInput
+      output: SetSessionCategoryOutput
+    }
   }
   interface PluginPanelEvents {
-    /** Posted to every open panel when workspaces, focus, or settings change. */
+    /** Posted to every open panel when workspaces, focus, categories, or settings change. */
     'board.updated': BoardSnapshot
   }
 }

@@ -1,9 +1,12 @@
-// Worker for Bot Projects Board: combines Orca host workspace.list / workspace.readContext
-// with `orca worktree ps --json` (including launched Agent Sessions) and per-bot board configs.
+// Worker for Bot Projects Board:
+// - Combines Orca host workspace.list / workspace.readContext with `orca worktree ps --json`
+// - Discovers external local agy / claude / codex sessions (fast, bounded reads)
+// - Auto-classifies sessions and overlays persistent user categories/tags/notes
+// - Supports Orca-internal worktree/session takeover and external session resume takeover
 import { execFile } from 'node:child_process'
-import { access, readFile } from 'node:fs/promises'
+import { access, mkdir, open, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
@@ -18,7 +21,18 @@ import type {
   BotBoardMetric,
   BotBoardSection,
   BotGroup,
+  ExternalAgentBucket,
+  SessionCategoryDef,
   SessionStats,
+  SessionUserMeta,
+  SetSessionCategoryInput,
+  SetSessionCategoryOutput,
+  TakeoverExternalSessionInput,
+  TakeoverExternalSessionOutput,
+  TakeoverSessionInput,
+  TakeoverSessionOutput,
+  TakeoverWorktreeInput,
+  TakeoverWorktreeOutput,
   WorkspaceState
 } from './protocol'
 
@@ -86,6 +100,43 @@ export interface HostWorkspaceRow {
   }
 }
 
+export interface DiscoveredExternalSession {
+  sessionId: string
+  linkedOrcaSessionId?: string | null
+  agentBucket: ExternalAgentBucket
+  agentType: string
+  title: string
+  prompt: string | null
+  cwd: string | null
+  gitBranch: string | null
+  updatedAt: number
+  resumeCommand: string
+}
+
+export interface ExternalSessionDirConfig {
+  agy?: string
+  claude?: string
+  codex?: string
+}
+
+export interface SessionMetaStore {
+  version: 1
+  sessions: Record<string, SessionUserMeta>
+  customCategories: SessionCategoryDef[]
+}
+
+export type CliRunner = (
+  bin: string,
+  args: string[],
+  opts: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv }
+) => Promise<{ stdout: string; stderr: string }>
+
+export interface WorkerRuntimeDeps {
+  cliRunner?: CliRunner
+  sessionMetaPath?: string
+  externalDirs?: ExternalSessionDirConfig
+}
+
 interface FocusedContext {
   workspaceId?: string
   displayName?: string
@@ -102,6 +153,16 @@ interface AgentParentContext {
   isBotHome: boolean
 }
 
+export const BUILTIN_SESSION_CATEGORIES: SessionCategoryDef[] = [
+  { id: 'dev', label: '开发实现', tone: 'accent', builtin: true },
+  { id: 'debug', label: '排查修复', tone: 'danger', builtin: true },
+  { id: 'review', label: '评审审查', tone: 'warning', builtin: true },
+  { id: 'research', label: '调研分析', tone: 'neutral', builtin: true },
+  { id: 'ops', label: '运维监控', tone: 'success', builtin: true },
+  { id: 'inbox', label: '待接管', tone: 'warning', builtin: true },
+  { id: 'archive', label: '已归档', tone: 'neutral', builtin: true }
+]
+
 const VALID_TONES = new Set<BoardTone>(['neutral', 'accent', 'success', 'warning', 'danger'])
 const VALID_ICONS = new Set<NonNullable<BotBoardItem['icon']>>([
   'link',
@@ -115,6 +176,21 @@ const VALID_ICONS = new Set<NonNullable<BotBoardItem['icon']>>([
   'star'
 ])
 const MAX_AGENT_DEPTH = 8
+const DEFAULT_MAX_EXTERNAL_SESSIONS = 60
+const MAX_EXTERNAL_SESSIONS_CAP = 200
+const STAT_CONCURRENCY = 64
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const EMBEDDED_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9._:-]{2,128}$/
+
+const DEBUG_RE =
+  /\b(bug|bugs|fix|fixes|fixed|fixing|error|errors|fail|failed|failure|crash|crashed|traceback|exception|debug|debugging|hotfix|broken|regression|issue|panic|segfault)\b|排查|修复|报错|异常|崩溃|故障|定位/i
+const REVIEW_RE =
+  /\b(review|pr|pull\s+request|audit|lint|cr|code\s+review|diff|verify|verification|qa)\b|评审|审查|检查|验收|复核/i
+const OPS_RE =
+  /\b(ops|gpu|monitor|monitoring|dashboard|deploy|deployment|docker|k8s|kubernetes|systemd|cron|server|infra|cluster|health|watchdog|token-guard|alert|alerts|nginx|ssh|rsync)\b|运维|监控|部署|节点|看板|告警|集群/i
+const RESEARCH_RE =
+  /\b(research|analy[sz]e|analysis|investigat|explore|exploration|survey|docs?|documentation|design|plan|planning|rfc|benchmark|experiment|kaggle|paper|study|architecture)\b|调研|分析|探索|文档|方案|实验|研究|设计/i
 
 function normalizeBranch(branch: string | null | undefined): string | null {
   if (!branch) return null
@@ -192,11 +268,315 @@ function truncateSingleLine(text: string, maxLen: number): string {
   return `${oneLine.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
 }
 
-function resolveSessionTitle(
-  row: CliAgentRow,
-  agentLabel: string,
-  id: string
+export function expandTildePath(p: string): string {
+  if (!p) return p
+  if (p === '~') return homedir()
+  if (p.startsWith('~/')) return join(homedir(), p.slice(2))
+  return p
+}
+
+export function normalizePathForMatch(p: string | null | undefined): string {
+  if (!p) return ''
+  let normalized = p.trim().replace(/\\/g, '/')
+  if (normalized.length > 1) {
+    normalized = normalized.replace(/\/+$/, '')
+  }
+  return normalized
+}
+
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+export function isSafeSessionId(sessionId: string): boolean {
+  return SAFE_SESSION_ID_RE.test(sessionId.trim())
+}
+
+export function buildExternalResumeCommand(
+  agentBucket: ExternalAgentBucket,
+  sessionId: string
 ): string {
+  const trimmed = sessionId.trim()
+  const safeArg = isSafeSessionId(trimmed) ? trimmed : shellQuote(trimmed)
+  if (agentBucket === 'agy') return `agy --resume ${safeArg}`
+  if (agentBucket === 'claude') return `claude --resume ${safeArg}`
+  return `codex resume ${safeArg}`
+}
+
+export function canonicalSessionKey(session: {
+  id: string
+  orcaSessionId?: string | null
+  externalSessionId?: string | null
+}): string {
+  return session.orcaSessionId || session.externalSessionId || session.id
+}
+
+export function classifySessionAuto(input: {
+  source: 'orca' | 'external'
+  state?: AgentSessionState
+  title?: string | null
+  prompt?: string | null
+  toolName?: string | null
+  repo?: string | null
+  branch?: string | null
+}): string {
+  const haystack = [
+    input.title || '',
+    input.prompt || '',
+    input.toolName || '',
+    input.repo || '',
+    input.branch || ''
+  ]
+    .join(' ')
+    .trim()
+
+  if (haystack) {
+    if (DEBUG_RE.test(haystack)) return 'debug'
+    if (REVIEW_RE.test(haystack)) return 'review'
+    if (OPS_RE.test(haystack)) return 'ops'
+    if (RESEARCH_RE.test(haystack)) return 'research'
+  }
+
+  if (input.source === 'external') return 'inbox'
+  return 'dev'
+}
+
+export function sanitizeCategoryId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^a-z0-9\u4e00-\u9fff_-]/g, '')
+    .slice(0, 48)
+}
+
+export function parseCustomCategoriesJson(raw: string): {
+  categories: SessionCategoryDef[]
+  warning: string | null
+} {
+  if (!raw.trim()) return { categories: [], warning: null }
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) {
+      return {
+        categories: [],
+        warning: '插件设置中的 Custom session categories 必须是 JSON 数组。'
+      }
+    }
+    const out: SessionCategoryDef[] = []
+    const seen = new Set<string>()
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue
+      const obj = item as Record<string, unknown>
+      const rawId = typeof obj.id === 'string' ? sanitizeCategoryId(obj.id) : ''
+      const label = typeof obj.label === 'string' ? obj.label.trim() : ''
+      if (!rawId || !label || seen.has(rawId)) continue
+      seen.add(rawId)
+      const tone =
+        typeof obj.tone === 'string' && VALID_TONES.has(obj.tone as BoardTone)
+          ? (obj.tone as BoardTone)
+          : 'neutral'
+      out.push({ id: rawId, label, tone, builtin: false })
+    }
+    return { categories: out, warning: null }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return {
+      categories: [],
+      warning: `Custom session categories JSON 解析失败：${msg}`
+    }
+  }
+}
+
+export function parseExternalSessionDirsJson(raw: string): {
+  dirs: ExternalSessionDirConfig
+  warning: string | null
+} {
+  if (!raw.trim()) return { dirs: {}, warning: null }
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        dirs: {},
+        warning: '插件设置中的 External session directories 必须是 JSON 对象。'
+      }
+    }
+    const obj = parsed as Record<string, unknown>
+    const dirs: ExternalSessionDirConfig = {}
+    if (typeof obj.agy === 'string' && obj.agy.trim()) dirs.agy = expandTildePath(obj.agy.trim())
+    if (typeof obj.claude === 'string' && obj.claude.trim()) {
+      dirs.claude = expandTildePath(obj.claude.trim())
+    }
+    if (typeof obj.codex === 'string' && obj.codex.trim()) {
+      dirs.codex = expandTildePath(obj.codex.trim())
+    }
+    return { dirs, warning: null }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return {
+      dirs: {},
+      warning: `External session directories JSON 解析失败：${msg}`
+    }
+  }
+}
+
+export function mergeSessionCategories(
+  settingsCustom: SessionCategoryDef[],
+  storedCustom: SessionCategoryDef[],
+  usedCategoryIds: Iterable<string> = []
+): SessionCategoryDef[] {
+  const map = new Map<string, SessionCategoryDef>()
+  for (const cat of BUILTIN_SESSION_CATEGORIES) {
+    map.set(cat.id, { ...cat })
+  }
+  for (const cat of storedCustom) {
+    if (!cat.id) continue
+    if (!map.has(cat.id)) {
+      map.set(cat.id, {
+        id: cat.id,
+        label: cat.label || cat.id,
+        tone: VALID_TONES.has(cat.tone) ? cat.tone : 'neutral',
+        builtin: false
+      })
+    }
+  }
+  for (const cat of settingsCustom) {
+    if (!cat.id) continue
+    const existing = map.get(cat.id)
+    map.set(cat.id, {
+      id: cat.id,
+      label: cat.label || existing?.label || cat.id,
+      tone: VALID_TONES.has(cat.tone) ? cat.tone : existing?.tone || 'neutral',
+      builtin: existing?.builtin ?? false
+    })
+  }
+  for (const id of usedCategoryIds) {
+    if (!id || map.has(id)) continue
+    map.set(id, { id, label: id, tone: 'neutral', builtin: false })
+  }
+  return [...map.values()]
+}
+
+export function getDefaultSessionMetaPath(): string {
+  return join(homedir(), '.orca', 'plugin-data', 'bot-projects-board', 'session-meta.json')
+}
+
+export function emptySessionMetaStore(): SessionMetaStore {
+  return { version: 1, sessions: {}, customCategories: [] }
+}
+
+export async function loadSessionMetaStore(filePath?: string): Promise<SessionMetaStore> {
+  const target = filePath || getDefaultSessionMetaPath()
+  try {
+    const raw = await readFile(target, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<SessionMetaStore> | null
+    if (!parsed || typeof parsed !== 'object') return emptySessionMetaStore()
+    const sessions: Record<string, SessionUserMeta> = {}
+    if (parsed.sessions && typeof parsed.sessions === 'object') {
+      for (const [key, val] of Object.entries(parsed.sessions)) {
+        if (!key || !val || typeof val !== 'object') continue
+        const row = val as Partial<SessionUserMeta>
+        const tags = Array.isArray(row.tags)
+          ? [...new Set(row.tags.map((t) => String(t).trim()).filter(Boolean))]
+          : undefined
+        sessions[key] = {
+          category: cleanOptionalText(row.category),
+          tags,
+          note: cleanOptionalText(row.note),
+          assignedBot: cleanOptionalText(row.assignedBot),
+          updatedAt: cleanTimestamp(row.updatedAt) ?? Date.now()
+        }
+      }
+    }
+    const customCategories: SessionCategoryDef[] = []
+    if (Array.isArray(parsed.customCategories)) {
+      for (const c of parsed.customCategories) {
+        if (!c || typeof c !== 'object') continue
+        const id = typeof c.id === 'string' ? sanitizeCategoryId(c.id) : ''
+        const label = typeof c.label === 'string' ? c.label.trim() : ''
+        if (!id || !label) continue
+        const tone = VALID_TONES.has(c.tone) ? c.tone : 'neutral'
+        customCategories.push({ id, label, tone, builtin: false })
+      }
+    }
+    return { version: 1, sessions, customCategories }
+  } catch {
+    return emptySessionMetaStore()
+  }
+}
+
+export async function saveSessionMetaStore(
+  store: SessionMetaStore,
+  filePath?: string
+): Promise<void> {
+  const target = filePath || getDefaultSessionMetaPath()
+  await mkdir(dirname(target), { recursive: true })
+  const tmpPath = `${target}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+  await writeFile(tmpPath, `${JSON.stringify(store, null, 2)}\n`, 'utf8')
+  await rename(tmpPath, target)
+}
+
+export async function updateSessionMeta(
+  input: SetSessionCategoryInput,
+  filePath?: string
+): Promise<SessionMetaStore> {
+  const key = input.sessionKey.trim()
+  if (!key) throw new Error('sessionKey is required')
+
+  const store = await loadSessionMetaStore(filePath)
+  const prev = store.sessions[key]
+
+  let nextCategory: string | null = prev?.category ?? null
+  if (input.category === null) {
+    nextCategory = null
+  } else if (typeof input.category === 'string') {
+    const cleaned = sanitizeCategoryId(input.category)
+    nextCategory = cleaned || null
+  }
+
+  const nextTags =
+    input.tags !== undefined
+      ? [...new Set(input.tags.map((t) => t.trim()).filter(Boolean))]
+      : prev?.tags
+  const nextNote =
+    input.note !== undefined ? cleanOptionalText(input.note) : (prev?.note ?? null)
+  const nextAssignedBot =
+    input.assignedBot !== undefined
+      ? cleanOptionalText(input.assignedBot)
+      : (prev?.assignedBot ?? null)
+
+  if (!nextCategory && (!nextTags || nextTags.length === 0) && !nextNote && !nextAssignedBot) {
+    delete store.sessions[key]
+  } else {
+    store.sessions[key] = {
+      category: nextCategory,
+      tags: nextTags && nextTags.length > 0 ? nextTags : undefined,
+      note: nextNote,
+      assignedBot: nextAssignedBot,
+      updatedAt: Date.now()
+    }
+  }
+
+  if (nextCategory && input.customCategoryLabel?.trim()) {
+    const isBuiltin = BUILTIN_SESSION_CATEGORIES.some((c) => c.id === nextCategory)
+    if (!isBuiltin) {
+      const label = input.customCategoryLabel.trim()
+      const tone =
+        input.customCategoryTone && VALID_TONES.has(input.customCategoryTone)
+          ? input.customCategoryTone
+          : 'neutral'
+      const idx = store.customCategories.findIndex((c) => c.id === nextCategory)
+      const def: SessionCategoryDef = { id: nextCategory, label, tone, builtin: false }
+      if (idx >= 0) store.customCategories[idx] = def
+      else store.customCategories.push(def)
+    }
+  }
+
+  await saveSessionMetaStore(store, filePath)
+  return store
+}
+
+function resolveSessionTitle(row: CliAgentRow, agentLabel: string, id: string): string {
   const direct =
     cleanOptionalText(row.taskTitle) ||
     cleanOptionalText(row.displayName) ||
@@ -217,6 +597,44 @@ function sortSessions(items: BoardAgentSession[]): BoardAgentSession[] {
     if (bTime !== aTime) return bTime - aTime
     return a.id.localeCompare(b.id)
   })
+}
+
+export function applySessionClassification(
+  session: BoardAgentSession,
+  metaSessions: Record<string, SessionUserMeta>
+): BoardAgentSession {
+  const key = canonicalSessionKey(session)
+  const meta = metaSessions[key] || metaSessions[session.id] || null
+  const manualCategory = cleanOptionalText(meta?.category)
+  const category =
+    manualCategory ||
+    classifySessionAuto({
+      source: session.source,
+      state: session.state,
+      title: session.title,
+      prompt: session.prompt,
+      toolName: session.toolName,
+      repo: session.repo,
+      branch: session.branch
+    })
+  const categorySource = manualCategory ? 'manual' : 'auto'
+  const tags = meta?.tags ? [...meta.tags] : []
+  const note = meta?.note ?? null
+  const assignedBot = meta?.assignedBot ?? null
+  const botName = session.botName || assignedBot || session.matchedBotName || null
+
+  const children = session.children.map((child) => applySessionClassification(child, metaSessions))
+
+  return {
+    ...session,
+    botName,
+    category,
+    categorySource,
+    tags,
+    note,
+    assignedBot,
+    children
+  }
 }
 
 export function parseAgentRows(
@@ -249,12 +667,24 @@ export function parseAgentRows(
     const prompt = cleanOptionalText(row.prompt)
     const lastAssistantMessage = cleanOptionalText(row.lastAssistantMessage)
     const toolName = cleanOptionalText(row.toolName)
+    const title = resolveSessionTitle(row, agentLabel, id)
     const children = parseAgentRows(row.children, context, depth + 1)
     const subagentCount = children.reduce((sum, child) => sum + 1 + child.subagentCount, 0)
+    const category = classifySessionAuto({
+      source: 'orca',
+      state,
+      title,
+      prompt,
+      toolName,
+      repo: context.repo,
+      branch: context.branch
+    })
 
     parsed.push({
       id,
+      source: 'orca',
       orcaSessionId,
+      externalSessionId: null,
       address,
       paneKey,
       parentPaneKey,
@@ -263,7 +693,7 @@ export function parseAgentRows(
       agentLabel,
       state,
       interrupted: Boolean(row.interrupted),
-      title: resolveSessionTitle(row, agentLabel, id),
+      title,
       prompt,
       lastAssistantMessage,
       toolName,
@@ -271,6 +701,16 @@ export function parseAgentRows(
       updatedAt,
       subagentCount,
       children,
+      category,
+      categorySource: 'auto',
+      tags: [],
+      note: null,
+      assignedBot: null,
+      resumeCommand: null,
+      cwd: context.path || null,
+      matchedWorktreeId: context.worktreeId,
+      matchedRepo: context.repo,
+      matchedBotName: context.botName,
       botName: context.botName,
       worktreeId: context.worktreeId,
       worktreeName: context.worktreeName,
@@ -289,12 +729,15 @@ export function emptySessionStats(): SessionStats {
     total: 0,
     working: 0,
     subagents: 0,
+    orca: 0,
+    external: 0,
     byBucket: {
       agy: 0,
       claude: 0,
       codex: 0,
       other: 0
-    }
+    },
+    byCategory: {}
   }
 }
 
@@ -305,8 +748,11 @@ export function computeSessionStats(sessions: BoardAgentSession[]): SessionStats
     if (session.state === 'working' || session.state === 'permission') {
       stats.working += 1
     }
+    if (session.source === 'external') stats.external += 1
+    else stats.orca += 1
     stats.subagents += session.subagentCount
     stats.byBucket[session.agentBucket] += 1
+    stats.byCategory[session.category] = (stats.byCategory[session.category] || 0) + 1
   }
   return stats
 }
@@ -553,6 +999,9 @@ export function buildSnapshotFromCliRows(
     unassigned: sortedUnassigned,
     sessions: allSessions,
     sessionStats: computeSessionStats(allSessions),
+    categories: BUILTIN_SESSION_CATEGORIES.map((c) => ({ ...c })),
+    externalDiscoveryEnabled: true,
+    externalSessionCount: 0,
     activeBotName: resolveActiveBotName(bots, focused),
     focusedWorkspaceId: focused?.workspaceId ?? null,
     showUnassigned,
@@ -614,6 +1063,9 @@ export function buildSnapshotFromHostOnly(
     unassigned: sortWorktrees(unassigned),
     sessions: [],
     sessionStats: emptySessionStats(),
+    categories: BUILTIN_SESSION_CATEGORIES.map((c) => ({ ...c })),
+    externalDiscoveryEnabled: true,
+    externalSessionCount: 0,
     activeBotName: resolveActiveBotName(bots, focused),
     focusedWorkspaceId: focused?.workspaceId ?? null,
     showUnassigned,
@@ -622,6 +1074,989 @@ export function buildSnapshotFromHostOnly(
     updatedAt: Date.now()
   }
 }
+
+// ============================================================================
+// External Session Discovery (agy / claude / codex) — bounded & non-blocking
+// ============================================================================
+
+async function readFileHead(filePath: string, maxBytes: number): Promise<string> {
+  let fh: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    fh = await open(filePath, 'r')
+    const buf = Buffer.allocUnsafe(maxBytes)
+    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0)
+    return buf.subarray(0, bytesRead).toString('utf8')
+  } catch {
+    return ''
+  } finally {
+    if (fh) await fh.close().catch(() => {})
+  }
+}
+
+async function readFileHeadAndTail(
+  filePath: string,
+  headBytes: number,
+  tailBytes: number
+): Promise<{ head: string; tail: string }> {
+  let fh: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    fh = await open(filePath, 'r')
+    const info = await fh.stat()
+    if (info.size <= headBytes + tailBytes) {
+      const buf = Buffer.allocUnsafe(info.size)
+      const { bytesRead } = await fh.read(buf, 0, info.size, 0)
+      const all = buf.subarray(0, bytesRead).toString('utf8')
+      return { head: all, tail: '' }
+    }
+    const headBuf = Buffer.allocUnsafe(headBytes)
+    const headRes = await fh.read(headBuf, 0, headBytes, 0)
+    const tailBuf = Buffer.allocUnsafe(tailBytes)
+    const tailRes = await fh.read(tailBuf, 0, tailBytes, Math.max(0, info.size - tailBytes))
+    return {
+      head: headBuf.subarray(0, headRes.bytesRead).toString('utf8'),
+      tail: tailBuf.subarray(0, tailRes.bytesRead).toString('utf8')
+    }
+  } catch {
+    return { head: '', tail: '' }
+  } finally {
+    if (fh) await fh.close().catch(() => {})
+  }
+}
+
+async function mapBatched<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = []
+  for (let i = 0; i < items.length; i += concurrency) {
+    const slice = items.slice(i, i + concurrency)
+    const chunk = await Promise.all(slice.map(fn))
+    results.push(...chunk)
+  }
+  return results
+}
+
+function cleanUserPromptText(raw: string): string | null {
+  let text = raw.trim()
+  if (!text) return null
+  // Unwrap <USER_REQUEST>...</USER_REQUEST>
+  const userReqMatch = text.match(/<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|$)/i)
+  if (userReqMatch) text = userReqMatch[1].trim()
+  // If this is a dispatched Orca worker prompt, focus on the === TASK === section
+  const taskIdx = text.indexOf('=== TASK ===')
+  if (taskIdx >= 0) {
+    text = text.slice(taskIdx + '=== TASK ==='.length).trim()
+  }
+  // Remove leading XML-like wrapper tags
+  text = text.replace(/^<[a-zA-Z0-9_-]+>\s*/g, '').trim()
+  if (!text) return null
+  return truncateSingleLine(text, 240)
+}
+
+function extractOrcaSessionIdFromText(text: string): string | null {
+  const m = text.match(/Your Orca session ID is:\s*orca_session_id:([0-9a-f-]{8,64})/i)
+  return m?.[1]?.trim() || null
+}
+
+function extractCwdFromText(text: string): string | null {
+  const patterns = [
+    /Command Working Directory:\s*([^\r\n]+)/i,
+    /Active Workspaces:\s*\r?\n\s*-\s*([^\r\n]+)/i,
+    /<cwd>([^<\r\n]+)<\/cwd>/i
+  ]
+  for (const re of patterns) {
+    const m = text.match(re)
+    if (m && m[1]?.trim()) return m[1].trim()
+  }
+  return null
+}
+
+function parseJsonLines(chunk: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  for (const line of chunk.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed[0] !== '{') continue
+    try {
+      const obj = JSON.parse(trimmed) as unknown
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        out.push(obj as Record<string, unknown>)
+      }
+    } catch {
+      // ignore truncated line at chunk boundary
+    }
+  }
+  return out
+}
+
+function parseIsoOrEpoch(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw)
+    if (Number.isFinite(ms)) return ms
+  }
+  return null
+}
+
+function extractTextFromContentField(content: unknown): string | null {
+  if (typeof content === 'string') return cleanOptionalText(content)
+  if (Array.isArray(content)) {
+    const parts: string[] = []
+    for (const block of content) {
+      if (typeof block === 'string') {
+        parts.push(block)
+      } else if (block && typeof block === 'object') {
+        const b = block as Record<string, unknown>
+        if (typeof b.text === 'string') parts.push(b.text)
+        else if (typeof b.content === 'string') parts.push(b.content)
+      }
+    }
+    return cleanOptionalText(parts.join('\n'))
+  }
+  return null
+}
+
+function isCodexBoilerplatePrompt(text: string): boolean {
+  const t = text.trim()
+  return (
+    t.startsWith('# AGENTS.md instructions') ||
+    t.startsWith('<INSTRUCTIONS>') ||
+    t.startsWith('<environment_context>') ||
+    t.startsWith('<permissions instructions>')
+  )
+}
+
+export async function discoverAgySessions(
+  agyBaseDir: string,
+  maxSessions: number
+): Promise<DiscoveredExternalSession[]> {
+  const brainDir = join(agyBaseDir, 'brain')
+  const convDir = join(agyBaseDir, 'conversations')
+
+  const mtimeById = new Map<string, { mtimeMs: number; hasBrainDir: boolean }>()
+
+  try {
+    const brainEntries = await readdir(brainDir, { withFileTypes: true })
+    const uuidDirs = brainEntries.filter((e) => e.isDirectory() && UUID_RE.test(e.name))
+    const stats = await mapBatched(uuidDirs, STAT_CONCURRENCY, async (entry) => {
+      try {
+        const st = await stat(join(brainDir, entry.name))
+        return { id: entry.name, mtimeMs: st.mtimeMs }
+      } catch {
+        return null
+      }
+    })
+    for (const item of stats) {
+      if (!item) continue
+      mtimeById.set(item.id, { mtimeMs: item.mtimeMs, hasBrainDir: true })
+    }
+  } catch {
+    // brain dir missing or unreadable
+  }
+
+  try {
+    const convEntries = await readdir(convDir, { withFileTypes: true })
+    const dbFiles = convEntries.filter((e) => e.isFile() && e.name.endsWith('.db'))
+    const stats = await mapBatched(dbFiles, STAT_CONCURRENCY, async (entry) => {
+      const id = entry.name.slice(0, -3)
+      if (!UUID_RE.test(id)) return null
+      try {
+        const st = await stat(join(convDir, entry.name))
+        return { id, mtimeMs: st.mtimeMs }
+      } catch {
+        return null
+      }
+    })
+    for (const item of stats) {
+      if (!item) continue
+      const existing = mtimeById.get(item.id)
+      if (!existing) {
+        mtimeById.set(item.id, { mtimeMs: item.mtimeMs, hasBrainDir: false })
+      } else if (item.mtimeMs > existing.mtimeMs) {
+        existing.mtimeMs = item.mtimeMs
+      }
+    }
+  } catch {
+    // conversations dir missing or unreadable
+  }
+
+  const topCandidates = [...mtimeById.entries()]
+    .sort((a, b) => b[1].mtimeMs - a[1].mtimeMs)
+    .slice(0, maxSessions)
+
+  return mapBatched(topCandidates, 16, async ([id, info]): Promise<DiscoveredExternalSession> => {
+    let title: string | null = null
+    let prompt: string | null = null
+    let cwd: string | null = null
+    let linkedOrcaSessionId: string | null = null
+    let updatedAt = Math.round(info.mtimeMs)
+
+    if (info.hasBrainDir) {
+      const sessionDir = join(brainDir, id)
+      // 1. Optional lightweight metadata.json / session.json
+      for (const metaName of ['metadata.json', 'session.json']) {
+        const head = await readFileHead(join(sessionDir, metaName), 16 * 1024)
+        if (!head) continue
+        try {
+          const obj = JSON.parse(head) as Record<string, unknown>
+          if (!title && typeof obj.title === 'string') title = cleanOptionalText(obj.title)
+          if (!title && typeof obj.summary === 'string') title = cleanOptionalText(obj.summary)
+          if (!prompt && typeof obj.prompt === 'string') prompt = cleanUserPromptText(obj.prompt)
+          if (!cwd && typeof obj.cwd === 'string') cwd = cleanOptionalText(obj.cwd)
+          if (!cwd && typeof obj.workspace === 'string') cwd = cleanOptionalText(obj.workspace)
+          const ts = parseIsoOrEpoch(obj.updatedAt ?? obj.updated_at)
+          if (ts && ts > updatedAt) updatedAt = ts
+        } catch {
+          // ignore invalid JSON
+        }
+      }
+
+      // 2. Bounded head of .system_generated/logs/transcript.jsonl (and bounded transcript_full.jsonl if line 0 truncated)
+      if (!prompt || !cwd) {
+        const transcriptPath = join(sessionDir, '.system_generated', 'logs', 'transcript.jsonl')
+        const head = await readFileHead(transcriptPath, 16 * 1024)
+        let firstInputTruncated = false
+        if (head) {
+          for (const obj of parseJsonLines(head)) {
+            const contentStr = typeof obj.content === 'string' ? obj.content : ''
+            if (!linkedOrcaSessionId && contentStr) {
+              linkedOrcaSessionId = extractOrcaSessionIdFromText(contentStr)
+            }
+            if (!cwd && contentStr) {
+              const maybeCwd = extractCwdFromText(contentStr)
+              if (maybeCwd) cwd = maybeCwd
+            }
+            if (!prompt && obj.type === 'USER_INPUT' && contentStr) {
+              if (
+                Array.isArray(obj.truncated_fields) &&
+                obj.truncated_fields.includes('content')
+              ) {
+                firstInputTruncated = true
+              }
+              prompt = cleanUserPromptText(contentStr)
+            }
+            if (prompt && cwd && !firstInputTruncated) break
+          }
+        }
+        if (firstInputTruncated) {
+          const fullHead = await readFileHead(
+            join(sessionDir, '.system_generated', 'logs', 'transcript_full.jsonl'),
+            24 * 1024
+          )
+          if (fullHead) {
+            for (const obj of parseJsonLines(fullHead)) {
+              const contentStr = typeof obj.content === 'string' ? obj.content : ''
+              if (!linkedOrcaSessionId && contentStr) {
+                linkedOrcaSessionId = extractOrcaSessionIdFromText(contentStr)
+              }
+              if (!cwd && contentStr) {
+                const maybeCwd = extractCwdFromText(contentStr)
+                if (maybeCwd) cwd = maybeCwd
+              }
+              if (obj.type === 'USER_INPUT' && contentStr) {
+                const better = cleanUserPromptText(contentStr)
+                if (better) prompt = better
+                break
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Fallback title from task.md / implementation_plan.md heading
+      if (!title && !prompt) {
+        for (const mdName of ['task.md', 'implementation_plan.md']) {
+          const mdHead = await readFileHead(join(sessionDir, mdName), 4096)
+          if (!mdHead) continue
+          const headingMatch = mdHead.match(/^#\s+(.+)$/m)
+          if (headingMatch?.[1]?.trim()) {
+            title = truncateSingleLine(headingMatch[1].trim(), 90)
+            break
+          }
+        }
+      }
+    }
+
+    const finalTitle =
+      (title && truncateSingleLine(title, 90)) ||
+      (prompt && truncateSingleLine(prompt, 80)) ||
+      `agy (${id.slice(0, 8)})`
+
+    return {
+      sessionId: id,
+      linkedOrcaSessionId,
+      agentBucket: 'agy',
+      agentType: 'antigravity',
+      title: finalTitle,
+      prompt,
+      cwd,
+      gitBranch: null,
+      updatedAt,
+      resumeCommand: buildExternalResumeCommand('agy', id)
+    }
+  })
+}
+
+export async function discoverClaudeSessions(
+  claudeProjectsDir: string,
+  maxSessions: number
+): Promise<DiscoveredExternalSession[]> {
+  const candidates: string[] = []
+  try {
+    const projectDirs = await readdir(claudeProjectsDir, { withFileTypes: true })
+    for (const dir of projectDirs) {
+      if (!dir.isDirectory()) continue
+      const subPath = join(claudeProjectsDir, dir.name)
+      try {
+        const files = await readdir(subPath, { withFileTypes: true })
+        for (const file of files) {
+          if (!file.isFile() || !file.name.endsWith('.jsonl')) continue
+          if (file.name.startsWith('agent-')) continue
+          candidates.push(join(subPath, file.name))
+        }
+      } catch {
+        // skip unreadable subdir
+      }
+    }
+  } catch {
+    return []
+  }
+
+  const statted = (
+    await mapBatched(candidates, STAT_CONCURRENCY, async (filePath) => {
+      try {
+        const st = await stat(filePath)
+        return { filePath, mtimeMs: st.mtimeMs }
+      } catch {
+        return null
+      }
+    })
+  ).filter((x): x is { filePath: string; mtimeMs: number } => x !== null)
+
+  statted.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const top = statted.slice(0, maxSessions)
+
+  const parsed = await mapBatched(top, 16, async ({ filePath, mtimeMs }) => {
+    const { head, tail } = await readFileHeadAndTail(filePath, 48 * 1024, 8 * 1024)
+    const headObjs = parseJsonLines(head)
+    const tailObjs = tail ? parseJsonLines(tail) : []
+    const allObjs = [...headObjs, ...tailObjs]
+
+    let sessionId = basename(filePath, '.jsonl')
+    let cwd: string | null = null
+    let gitBranch: string | null = null
+    let customTitle: string | null = null
+    let summary: string | null = null
+    let prompt: string | null = null
+    let updatedAt = Math.round(mtimeMs)
+
+    for (const obj of allObjs) {
+      if (typeof obj.sessionId === 'string' && obj.sessionId.trim()) {
+        sessionId = obj.sessionId.trim()
+      }
+      if (!cwd && typeof obj.cwd === 'string' && obj.cwd.trim()) {
+        cwd = obj.cwd.trim()
+      }
+      if (
+        !gitBranch &&
+        typeof obj.gitBranch === 'string' &&
+        obj.gitBranch.trim() &&
+        obj.gitBranch.trim() !== 'HEAD'
+      ) {
+        gitBranch = normalizeBranch(obj.gitBranch.trim())
+      }
+      if (obj.type === 'custom-title' && typeof obj.customTitle === 'string') {
+        const cleaned = cleanOptionalText(obj.customTitle)
+        if (cleaned) customTitle = cleaned
+      }
+      if (obj.type === 'summary' && typeof obj.summary === 'string') {
+        const cleaned = cleanOptionalText(obj.summary)
+        if (cleaned) summary = cleaned
+      }
+      if (!prompt && obj.type === 'user' && obj.isSidechain !== true) {
+        const msg = obj.message as Record<string, unknown> | undefined
+        const text = extractTextFromContentField(msg?.content ?? obj.content)
+        if (text) {
+          const cleaned = cleanUserPromptText(text)
+          if (cleaned) prompt = cleaned
+        }
+      }
+      const ts = parseIsoOrEpoch(obj.timestamp)
+      if (ts && ts > updatedAt) updatedAt = ts
+    }
+
+    const title =
+      (customTitle && truncateSingleLine(customTitle, 90)) ||
+      (summary && truncateSingleLine(summary, 90)) ||
+      (prompt && truncateSingleLine(prompt, 80)) ||
+      `claude (${sessionId.slice(0, 8)})`
+
+    return {
+      sessionId,
+      agentBucket: 'claude' as const,
+      agentType: 'claude',
+      title,
+      prompt,
+      cwd,
+      gitBranch,
+      updatedAt,
+      resumeCommand: buildExternalResumeCommand('claude', sessionId)
+    }
+  })
+
+  return parsed
+}
+
+async function collectCodexRolloutFiles(
+  dir: string,
+  depth: number,
+  out: string[]
+): Promise<void> {
+  if (depth > 4) return
+  try {
+    const entries = await readdir(dir, { withFileTypes: true })
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        await collectCodexRolloutFiles(fullPath, depth + 1, out)
+      } else if (
+        entry.isFile() &&
+        entry.name.startsWith('rollout-') &&
+        entry.name.endsWith('.jsonl')
+      ) {
+        out.push(fullPath)
+      }
+    }
+  } catch {
+    // skip missing or unreadable dir
+  }
+}
+
+export async function discoverCodexSessions(
+  codexSessionsDir: string,
+  maxSessions: number
+): Promise<DiscoveredExternalSession[]> {
+  const candidates: string[] = []
+  await collectCodexRolloutFiles(codexSessionsDir, 0, candidates)
+  if (candidates.length === 0) return []
+
+  const statted = (
+    await mapBatched(candidates, STAT_CONCURRENCY, async (filePath) => {
+      try {
+        const st = await stat(filePath)
+        return { filePath, mtimeMs: st.mtimeMs }
+      } catch {
+        return null
+      }
+    })
+  ).filter((x): x is { filePath: string; mtimeMs: number } => x !== null)
+
+  statted.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const top = statted.slice(0, maxSessions)
+
+  return mapBatched(top, 16, async ({ filePath, mtimeMs }) => {
+    const head = await readFileHead(filePath, 112 * 1024)
+    const objs = parseJsonLines(head)
+
+    const filenameUuidMatch = basename(filePath).match(EMBEDDED_UUID_RE)
+    let sessionId = filenameUuidMatch?.[1] || basename(filePath, '.jsonl')
+    let cwd: string | null = null
+    let prompt: string | null = null
+    let updatedAt = Math.round(mtimeMs)
+
+    for (const obj of objs) {
+      const payload =
+        obj.payload && typeof obj.payload === 'object'
+          ? (obj.payload as Record<string, unknown>)
+          : null
+
+      if (obj.type === 'session_meta' && payload) {
+        if (typeof payload.id === 'string' && payload.id.trim()) {
+          sessionId = payload.id.trim()
+        }
+        if (!cwd && typeof payload.cwd === 'string' && payload.cwd.trim()) {
+          cwd = payload.cwd.trim()
+        }
+      } else if (obj.type === 'turn_context' && payload) {
+        if (!cwd && typeof payload.cwd === 'string' && payload.cwd.trim()) {
+          cwd = payload.cwd.trim()
+        }
+      } else if (obj.type === 'event_msg' && payload && payload.type === 'user_message') {
+        if (!prompt && typeof payload.message === 'string') {
+          const cleaned = cleanUserPromptText(payload.message)
+          if (cleaned && !isCodexBoilerplatePrompt(cleaned)) prompt = cleaned
+        }
+      } else if (obj.type === 'response_item' && payload && payload.role === 'user') {
+        const text = extractTextFromContentField(payload.content)
+        if (text) {
+          if (!cwd) {
+            const maybeCwd = extractCwdFromText(text)
+            if (maybeCwd) cwd = maybeCwd
+          }
+          if (!prompt && !isCodexBoilerplatePrompt(text)) {
+            prompt = cleanUserPromptText(text)
+          }
+        }
+      }
+    }
+
+    const title = (prompt && truncateSingleLine(prompt, 80)) || `codex (${sessionId.slice(0, 8)})`
+
+    return {
+      sessionId,
+      agentBucket: 'codex' as const,
+      agentType: 'codex',
+      title,
+      prompt,
+      cwd,
+      gitBranch: null,
+      updatedAt,
+      resumeCommand: buildExternalResumeCommand('codex', sessionId)
+    }
+  })
+}
+
+export async function discoverExternalSessions(opts?: {
+  enabled?: boolean
+  maxPerProvider?: number
+  dirs?: ExternalSessionDirConfig
+}): Promise<DiscoveredExternalSession[]> {
+  if (opts?.enabled === false) return []
+  const maxPerProvider = Math.max(
+    1,
+    Math.min(MAX_EXTERNAL_SESSIONS_CAP, opts?.maxPerProvider ?? DEFAULT_MAX_EXTERNAL_SESSIONS)
+  )
+  const home = homedir()
+  const agyDir = opts?.dirs?.agy || join(home, '.gemini', 'antigravity-cli')
+  const claudeDir = opts?.dirs?.claude || join(home, '.claude', 'projects')
+  const codexDir = opts?.dirs?.codex || join(home, '.codex', 'sessions')
+
+  const [agy, claude, codex] = await Promise.all([
+    discoverAgySessions(agyDir, maxPerProvider),
+    discoverClaudeSessions(claudeDir, maxPerProvider),
+    discoverCodexSessions(codexDir, maxPerProvider)
+  ])
+
+  return [...agy, ...claude, ...codex].sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+interface WorktreeMatchTarget {
+  worktreeId: string
+  worktreeName: string
+  repo: string
+  branch: string | null
+  path: string
+  normalizedPath: string
+  botName: string | null
+  isBotHome: boolean
+}
+
+function buildWorktreeMatchTargets(snapshot: BoardSnapshot): WorktreeMatchTarget[] {
+  const targets: WorktreeMatchTarget[] = []
+  for (const bot of snapshot.bots) {
+    if (bot.path && bot.workspaceId) {
+      const normalizedPath = normalizePathForMatch(bot.path)
+      if (normalizedPath) {
+        targets.push({
+          worktreeId: bot.workspaceId,
+          worktreeName: bot.name,
+          repo: 'Bots',
+          branch: null,
+          path: bot.path,
+          normalizedPath,
+          botName: bot.name,
+          isBotHome: true
+        })
+      }
+    }
+    for (const wt of bot.projects) {
+      const normalizedPath = normalizePathForMatch(wt.path)
+      if (!normalizedPath) continue
+      targets.push({
+        worktreeId: wt.id,
+        worktreeName: wt.name,
+        repo: wt.repo,
+        branch: wt.branch,
+        path: wt.path,
+        normalizedPath,
+        botName: bot.name,
+        isBotHome: false
+      })
+    }
+  }
+  for (const wt of snapshot.unassigned) {
+    const normalizedPath = normalizePathForMatch(wt.path)
+    if (!normalizedPath) continue
+    targets.push({
+      worktreeId: wt.id,
+      worktreeName: wt.name,
+      repo: wt.repo,
+      branch: wt.branch,
+      path: wt.path,
+      normalizedPath,
+      botName: null,
+      isBotHome: false
+    })
+  }
+  // Longest paths first so nested worktrees win over parent directories
+  targets.sort((a, b) => b.normalizedPath.length - a.normalizedPath.length)
+  return targets
+}
+
+export function matchCwdToWorktree(
+  cwd: string | null | undefined,
+  targets: WorktreeMatchTarget[]
+): WorktreeMatchTarget | null {
+  const normCwd = normalizePathForMatch(cwd)
+  if (!normCwd) return null
+  for (const target of targets) {
+    if (
+      normCwd === target.normalizedPath ||
+      normCwd.startsWith(`${target.normalizedPath}/`)
+    ) {
+      return target
+    }
+  }
+  return null
+}
+
+function collectLiveSessionIds(
+  sessions: BoardAgentSession[],
+  byId: Map<string, BoardAgentSession>
+): void {
+  for (const s of sessions) {
+    if (s.orcaSessionId) byId.set(s.orcaSessionId, s)
+    if (s.id) byId.set(s.id, s)
+    if (s.address && s.address.startsWith('orca_session_id:')) {
+      byId.set(s.address.slice('orca_session_id:'.length), s)
+    }
+    if (s.children.length > 0) collectLiveSessionIds(s.children, byId)
+  }
+}
+
+export function enrichSnapshotWithExternalAndClassification(
+  snapshot: BoardSnapshot,
+  discoveredExternal: DiscoveredExternalSession[],
+  metaStore: SessionMetaStore,
+  settingsCustomCategories: SessionCategoryDef[],
+  externalDiscoveryEnabled: boolean
+): BoardSnapshot {
+  const metaSessions = metaStore.sessions
+
+  // 1. Apply classification + user meta to all Orca sessions inside bots & unassigned
+  const bots = snapshot.bots.map((bot) => {
+    const homeSessions = bot.homeSessions.map((s) => applySessionClassification(s, metaSessions))
+    const projects = bot.projects.map((p) => ({
+      ...p,
+      sessions: p.sessions.map((s) => applySessionClassification(s, metaSessions))
+    }))
+    return { ...bot, homeSessions, projects }
+  })
+
+  const unassigned = snapshot.unassigned.map((w) => ({
+    ...w,
+    sessions: w.sessions.map((s) => applySessionClassification(s, metaSessions))
+  }))
+
+  const liveOrcaSessions: BoardAgentSession[] = [
+    ...bots.flatMap((b) => [...b.homeSessions, ...b.projects.flatMap((p) => p.sessions)]),
+    ...unassigned.flatMap((w) => w.sessions)
+  ]
+
+  const liveById = new Map<string, BoardAgentSession>()
+  collectLiveSessionIds(liveOrcaSessions, liveById)
+
+  const matchTargets = buildWorktreeMatchTargets({ ...snapshot, bots, unassigned })
+  const externalSessions: BoardAgentSession[] = []
+
+  for (const ext of discoveredExternal) {
+    const liveMatch =
+      liveById.get(ext.sessionId) ||
+      (ext.linkedOrcaSessionId ? liveById.get(ext.linkedOrcaSessionId) : undefined)
+    if (liveMatch) {
+      // Deduplicate: link external session ID onto the live Orca session without duplicating
+      liveMatch.externalSessionId = ext.sessionId
+      liveMatch.resumeCommand = liveMatch.resumeCommand || ext.resumeCommand
+      if (!liveMatch.cwd && ext.cwd) liveMatch.cwd = ext.cwd
+      if (!liveMatch.prompt && ext.prompt) liveMatch.prompt = ext.prompt
+      continue
+    }
+
+    const matched = matchCwdToWorktree(ext.cwd, matchTargets)
+    const fallbackRepo = ext.cwd ? basename(normalizePathForMatch(ext.cwd)) || 'External' : 'External'
+    const baseSession: BoardAgentSession = {
+      id: ext.sessionId,
+      source: 'external',
+      orcaSessionId: null,
+      externalSessionId: ext.sessionId,
+      address: null,
+      paneKey: null,
+      parentPaneKey: null,
+      agentType: ext.agentType,
+      agentBucket: ext.agentBucket,
+      agentLabel: ext.agentBucket,
+      state: 'idle',
+      interrupted: false,
+      title: ext.title,
+      prompt: ext.prompt,
+      lastAssistantMessage: null,
+      toolName: null,
+      stateStartedAt: null,
+      updatedAt: ext.updatedAt,
+      subagentCount: 0,
+      children: [],
+      category: 'inbox',
+      categorySource: 'auto',
+      tags: [],
+      note: null,
+      assignedBot: null,
+      resumeCommand: ext.resumeCommand,
+      cwd: ext.cwd,
+      matchedWorktreeId: matched?.worktreeId ?? null,
+      matchedRepo: matched?.repo ?? null,
+      matchedBotName: matched?.botName ?? null,
+      botName: matched?.botName ?? null,
+      worktreeId: matched?.worktreeId ?? `external:${ext.agentBucket}:${ext.sessionId}`,
+      worktreeName: matched?.worktreeName ?? fallbackRepo,
+      repo: matched?.repo ?? fallbackRepo,
+      branch: matched?.branch ?? ext.gitBranch,
+      path: ext.cwd || matched?.path || '',
+      isBotHome: matched?.isBotHome ?? false
+    }
+    externalSessions.push(applySessionClassification(baseSession, metaSessions))
+  }
+
+  // Recompute per-bot session stats (Orca sessions owned by bot; keep bot stats clean & accurate)
+  const finalBots = bots.map((bot) => {
+    const botSessions = [...bot.homeSessions, ...bot.projects.flatMap((p) => p.sessions)]
+    return {
+      ...bot,
+      sessionStats: computeSessionStats(botSessions)
+    }
+  })
+
+  const allSessions = sortSessions([...liveOrcaSessions, ...externalSessions])
+  const usedCategories = new Set<string>()
+  for (const s of allSessions) {
+    usedCategories.add(s.category)
+  }
+
+  const categories = mergeSessionCategories(
+    settingsCustomCategories,
+    metaStore.customCategories,
+    usedCategories
+  )
+
+  return {
+    ...snapshot,
+    bots: finalBots,
+    unassigned,
+    sessions: allSessions,
+    sessionStats: computeSessionStats(allSessions),
+    categories,
+    externalDiscoveryEnabled,
+    externalSessionCount: externalSessions.length
+  }
+}
+
+// ============================================================================
+// Takeover Command Builders & Target Selection
+// ============================================================================
+
+export function buildTakeoverWorktreeArgs(
+  worktreeId: string,
+  parentWorktreeId: string,
+  environment?: string | null
+): string[] {
+  const args = [
+    'worktree',
+    'set',
+    '--worktree',
+    worktreeId,
+    '--parent-worktree',
+    parentWorktreeId
+  ]
+  if (environment && environment !== 'local') {
+    args.push('--environment', environment)
+  }
+  args.push('--json')
+  return args
+}
+
+export function buildHandoffSendArgs(
+  address: string,
+  prompt: string,
+  environment?: string | null
+): string[] {
+  const args = [
+    'orchestration',
+    'send',
+    '--to',
+    address,
+    '--subject',
+    '接管会话',
+    '--body',
+    prompt
+  ]
+  if (environment && environment !== 'local') {
+    args.push('--on', environment)
+  }
+  args.push('--json')
+  return args
+}
+
+export function pickTargetWorktreeForExternal(
+  snapshot: BoardSnapshot,
+  opts: {
+    cwd?: string | null
+    targetWorktreeId?: string | null
+    targetBotName?: string | null
+  }
+): {
+  worktreeId: string | null
+  worktreePath: string | null
+  isUnassignedWorktree: boolean
+  botHomeId: string | null
+  botName: string | null
+} {
+  const targetBot =
+    (opts.targetBotName
+      ? snapshot.bots.find((b) => b.name === opts.targetBotName)
+      : null) ||
+    (snapshot.activeBotName
+      ? snapshot.bots.find((b) => b.name === snapshot.activeBotName)
+      : null) ||
+    snapshot.bots[0] ||
+    null
+
+  const findById = (id: string) => {
+    for (const bot of snapshot.bots) {
+      if (bot.workspaceId === id) {
+        return {
+          worktreeId: bot.workspaceId,
+          worktreePath: bot.path,
+          isUnassignedWorktree: false,
+          botHomeId: bot.workspaceId,
+          botName: bot.name
+        }
+      }
+      for (const p of bot.projects) {
+        if (p.id === id) {
+          return {
+            worktreeId: p.id,
+            worktreePath: p.path,
+            isUnassignedWorktree: false,
+            botHomeId: bot.workspaceId,
+            botName: bot.name
+          }
+        }
+      }
+    }
+    for (const u of snapshot.unassigned) {
+      if (u.id === id) {
+        return {
+          worktreeId: u.id,
+          worktreePath: u.path,
+          isUnassignedWorktree: u.kind === 'worktree',
+          botHomeId: targetBot?.workspaceId ?? null,
+          botName: targetBot?.name ?? null
+        }
+      }
+    }
+    return null
+  }
+
+  // 1. Explicit targetWorktreeId (ignore synthetic `external:...` IDs)
+  if (opts.targetWorktreeId && !opts.targetWorktreeId.startsWith('external:')) {
+    const explicit = findById(opts.targetWorktreeId)
+    if (explicit) return explicit
+    return {
+      worktreeId: opts.targetWorktreeId,
+      worktreePath: null,
+      isUnassignedWorktree: false,
+      botHomeId: targetBot?.workspaceId ?? null,
+      botName: targetBot?.name ?? null
+    }
+  }
+
+  // 2. Match by cwd
+  if (opts.cwd) {
+    const matched = matchCwdToWorktree(opts.cwd, buildWorktreeMatchTargets(snapshot))
+    if (matched) {
+      const resolved = findById(matched.worktreeId)
+      if (resolved) return resolved
+    }
+  }
+
+  // 3. Target Bot's home workspace
+  if (targetBot?.workspaceId) {
+    return {
+      worktreeId: targetBot.workspaceId,
+      worktreePath: targetBot.path,
+      isUnassignedWorktree: false,
+      botHomeId: targetBot.workspaceId,
+      botName: targetBot.name
+    }
+  }
+
+  // 4. First unassigned worktree if any
+  const firstUnassigned = snapshot.unassigned[0]
+  if (firstUnassigned) {
+    return {
+      worktreeId: firstUnassigned.id,
+      worktreePath: firstUnassigned.path,
+      isUnassignedWorktree: firstUnassigned.kind === 'worktree',
+      botHomeId: null,
+      botName: null
+    }
+  }
+
+  return {
+    worktreeId: null,
+    worktreePath: null,
+    isUnassignedWorktree: false,
+    botHomeId: null,
+    botName: null
+  }
+}
+
+export function buildTakeoverExternalArgs(opts: {
+  sessionId: string
+  agentBucket: ExternalAgentBucket
+  cwd?: string | null
+  targetWorktreeId?: string | null
+  targetWorktreePath?: string | null
+  cwdExists?: boolean
+  environment?: string | null
+}): { args: string[]; command: string; title: string } {
+  const sessionId = opts.sessionId.trim()
+  if (!isSafeSessionId(sessionId)) {
+    throw new Error(`Invalid external session ID: ${opts.sessionId}`)
+  }
+
+  const resumeCmd = buildExternalResumeCommand(opts.agentBucket, sessionId)
+  const normCwd = normalizePathForMatch(opts.cwd)
+  const normTargetPath = normalizePathForMatch(opts.targetWorktreePath)
+  const needCd = Boolean(normCwd && opts.cwdExists && normCwd !== normTargetPath)
+  const finalCommand = needCd ? `cd ${shellQuote(normCwd)} && ${resumeCmd}` : resumeCmd
+  const title = `${opts.agentBucket}:${sessionId.slice(0, 8)}`
+
+  const args = ['terminal', 'create']
+  if (opts.targetWorktreeId) {
+    args.push('--worktree', opts.targetWorktreeId)
+  }
+  args.push('--title', title, '--command', finalCommand, '--focus', '--keep-open')
+  if (opts.environment && opts.environment !== 'local') {
+    args.push('--environment', opts.environment)
+  }
+  args.push('--json')
+
+  return { args, command: finalCommand, title }
+}
+
+// ============================================================================
+// Settings, Host & CLI Helpers
+// ============================================================================
 
 async function readLocalBotBoardJson(botPath: string | null): Promise<BotBoardConfig | null> {
   if (!botPath) return null
@@ -639,7 +2074,6 @@ async function enrichLocalBotConfigs(bots: BotGroup[]): Promise<void> {
       if (bot.hostId !== 'local' || !bot.path) return
       const fileConfig = await readLocalBotBoardJson(bot.path)
       if (!fileConfig) return
-      // Settings config overrides file config field-by-field if both exist.
       bot.config = bot.config ? { ...fileConfig, ...bot.config } : fileConfig
     })
   )
@@ -669,25 +2103,65 @@ function parseSettingsBotConfigs(raw: string): {
 
 async function readSettings(orca: OrcaWorkerApi): Promise<{
   showUnassigned: boolean
+  discoverExternalSessions: boolean
+  maxExternalSessions: number
+  externalSessionDirs: string
+  customCategoriesJson: string
   environment: string
   orcaCliPath: string
   botConfigsJson: string
 }> {
   try {
-    const [showUnassigned, environment, orcaCliPath, botConfigsJson] = await Promise.all([
+    const [
+      showUnassigned,
+      discoverExternalSessions,
+      maxExternalSessionsRaw,
+      externalSessionDirs,
+      customCategoriesJson,
+      environment,
+      orcaCliPath,
+      botConfigsJson
+    ] = await Promise.all([
       orca.settings.get('showUnassigned'),
+      orca.settings.get('discoverExternalSessions'),
+      orca.settings.get('maxExternalSessions'),
+      orca.settings.get('externalSessionDirs'),
+      orca.settings.get('customCategoriesJson'),
       orca.settings.get('environment'),
       orca.settings.get('orcaCliPath'),
       orca.settings.get('botConfigsJson')
     ])
+
+    const parsedMax = Number.parseInt(String(maxExternalSessionsRaw ?? ''), 10)
+    const maxExternalSessions =
+      Number.isFinite(parsedMax) && parsedMax > 0
+        ? Math.min(MAX_EXTERNAL_SESSIONS_CAP, parsedMax)
+        : DEFAULT_MAX_EXTERNAL_SESSIONS
+
     return {
       showUnassigned: typeof showUnassigned === 'boolean' ? showUnassigned : true,
+      discoverExternalSessions:
+        typeof discoverExternalSessions === 'boolean' ? discoverExternalSessions : true,
+      maxExternalSessions,
+      externalSessionDirs:
+        typeof externalSessionDirs === 'string' ? externalSessionDirs : '',
+      customCategoriesJson:
+        typeof customCategoriesJson === 'string' ? customCategoriesJson : '',
       environment: typeof environment === 'string' ? environment.trim() : '',
       orcaCliPath: typeof orcaCliPath === 'string' ? orcaCliPath.trim() : '',
       botConfigsJson: typeof botConfigsJson === 'string' ? botConfigsJson : ''
     }
   } catch {
-    return { showUnassigned: true, environment: '', orcaCliPath: '', botConfigsJson: '' }
+    return {
+      showUnassigned: true,
+      discoverExternalSessions: true,
+      maxExternalSessions: DEFAULT_MAX_EXTERNAL_SESSIONS,
+      externalSessionDirs: '',
+      customCategoriesJson: '',
+      environment: '',
+      orcaCliPath: '',
+      botConfigsJson: ''
+    }
   }
 }
 
@@ -757,9 +2231,13 @@ interface SavedEnvironmentRow {
   displayName?: string
 }
 
-async function listSavedEnvironments(bin: string, env: NodeJS.ProcessEnv): Promise<{ id: string; label: string }[]> {
+async function listSavedEnvironments(
+  bin: string,
+  env: NodeJS.ProcessEnv,
+  runner: CliRunner
+): Promise<{ id: string; label: string }[]> {
   try {
-    const { stdout } = await execFileAsync(bin, ['environment', 'list', '--json'], {
+    const { stdout } = await runner(bin, ['environment', 'list', '--json'], {
       timeout: 10000,
       maxBuffer: 2 * 1024 * 1024,
       env
@@ -788,14 +2266,15 @@ async function querySingleEnvWorktrees(
   bin: string,
   env: NodeJS.ProcessEnv,
   environment: string | null,
-  hostLabel: string | null
+  hostLabel: string | null,
+  runner: CliRunner
 ): Promise<{ rows: CliWorktreeRow[] } | { error: string }> {
   const args = ['worktree', 'ps', '--json', '--limit', '200']
   if (environment) {
     args.push('--environment', environment)
   }
   try {
-    const { stdout } = await execFileAsync(bin, args, {
+    const { stdout } = await runner(bin, args, {
       timeout: 15000,
       maxBuffer: 8 * 1024 * 1024,
       env
@@ -840,7 +2319,8 @@ export function mergeCliWorktreeRows(rowGroups: CliWorktreeRow[][]): CliWorktree
 
 async function queryCliWorktrees(
   cliPath: string,
-  environmentSetting: string
+  environmentSetting: string,
+  runner: CliRunner
 ): Promise<{ rows: CliWorktreeRow[]; partialNote: string | null } | { error: string }> {
   const bin = await resolveOrcaBinary(cliPath)
   const env = buildCliEnv()
@@ -857,7 +2337,8 @@ async function queryCliWorktrees(
           bin,
           env,
           target === 'local' ? null : target,
-          target === 'local' ? null : target
+          target === 'local' ? null : target,
+          runner
         )
       )
     )
@@ -878,16 +2359,15 @@ async function queryCliWorktrees(
     }
   }
 
-  // Default (blank environment): query local AND all saved paired environments in parallel.
   const [localRes, savedEnvs] = await Promise.all([
-    querySingleEnvWorktrees(bin, env, null, null),
-    listSavedEnvironments(bin, env)
+    querySingleEnvWorktrees(bin, env, null, null, runner),
+    listSavedEnvironments(bin, env, runner)
   ])
 
   const remoteResults = await Promise.all(
     savedEnvs.map(async (target) => ({
       target,
-      res: await querySingleEnvWorktrees(bin, env, target.id, target.label)
+      res: await querySingleEnvWorktrees(bin, env, target.id, target.label, runner)
     }))
   )
 
@@ -912,56 +2392,131 @@ async function queryCliWorktrees(
   }
 }
 
-export async function collectBoardSnapshot(orca: OrcaWorkerApi): Promise<BoardSnapshot> {
-  const settings = await readSettings(orca)
-  const { configs, warning } = parseSettingsBotConfigs(settings.botConfigsJson)
-  const [hostRows, focused] = await Promise.all([
-    loadHostWorkspaces(orca),
-    loadFocusedContext(orca)
-  ])
-  const hostById = new Map<string, HostWorkspaceRow>(hostRows.map((w) => [w.id, w]))
+async function runOrcaCliJson(
+  cliPath: string,
+  args: string[],
+  runner: CliRunner
+): Promise<{ ok: true; stdout: string } | { ok: false; error: string }> {
+  const bin = await resolveOrcaBinary(cliPath)
+  const env = buildCliEnv()
+  try {
+    const { stdout } = await runner(bin, args, {
+      timeout: 20000,
+      maxBuffer: 4 * 1024 * 1024,
+      env
+    })
+    try {
+      const parsed = JSON.parse(stdout) as { ok?: boolean; error?: { message?: string } }
+      if (parsed && parsed.ok === false) {
+        return { ok: false, error: parsed.error?.message || `orca ${args[0]} failed` }
+      }
+    } catch {
+      // non-JSON stdout still ok if exit code 0
+    }
+    return { ok: true, stdout }
+  } catch (err) {
+    const e = err as Error & { stderr?: string; stdout?: string }
+    const detail = (e.stderr || e.stdout || '').trim().split('\n').slice(0, 3).join(' | ')
+    return { ok: false, error: detail || e.message || String(err) }
+  }
+}
 
-  const cliResult = await queryCliWorktrees(settings.orcaCliPath, settings.environment)
+async function pathExists(p: string | null | undefined): Promise<boolean> {
+  if (!p) return false
+  try {
+    await access(resolve(p))
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function collectBoardSnapshot(
+  orca: OrcaWorkerApi,
+  deps: WorkerRuntimeDeps = {}
+): Promise<BoardSnapshot> {
+  const runner: CliRunner = deps.cliRunner ?? execFileAsync
+  const settings = await readSettings(orca)
+  const { configs, warning: botCfgWarning } = parseSettingsBotConfigs(settings.botConfigsJson)
+  const { categories: settingsCustomCats, warning: catWarning } = parseCustomCategoriesJson(
+    settings.customCategoriesJson
+  )
+  const { dirs: parsedExternalDirs, warning: dirsWarning } = parseExternalSessionDirsJson(
+    settings.externalSessionDirs
+  )
+  const externalDirs: ExternalSessionDirConfig = {
+    ...parsedExternalDirs,
+    ...deps.externalDirs
+  }
+
+  const [hostRows, focused, cliResult, metaStore, discoveredExternal] = await Promise.all([
+    loadHostWorkspaces(orca),
+    loadFocusedContext(orca),
+    queryCliWorktrees(settings.orcaCliPath, settings.environment, runner),
+    loadSessionMetaStore(deps.sessionMetaPath),
+    discoverExternalSessions({
+      enabled: settings.discoverExternalSessions,
+      maxPerProvider: settings.maxExternalSessions,
+      dirs: externalDirs
+    })
+  ])
+
+  const hostById = new Map<string, HostWorkspaceRow>(hostRows.map((w) => [w.id, w]))
+  const warnings = [botCfgWarning, catWarning, dirsWarning].filter(Boolean) as string[]
+
   let snapshot: BoardSnapshot
   if ('rows' in cliResult) {
-    const combinedNote = [warning, cliResult.partialNote].filter(Boolean).join('；') || null
+    if (cliResult.partialNote) warnings.push(cliResult.partialNote)
     snapshot = buildSnapshotFromCliRows(
       cliResult.rows,
       hostById,
       settings.showUnassigned,
       focused,
       configs,
-      combinedNote
+      warnings.join('；') || null
     )
   } else {
-    const cliNote = `未能通过 orca CLI 读取 Bot 归属与 Agent 会话（可在插件设置里填写 Orca CLI 路径）：${cliResult.error}`
+    warnings.push(
+      `未能通过 orca CLI 读取 Bot 归属与 Agent 会话（可在插件设置里填写 Orca CLI 路径）：${cliResult.error}`
+    )
     snapshot = buildSnapshotFromHostOnly(
       hostRows,
       settings.showUnassigned,
       focused,
       configs,
-      warning ? `${warning}；${cliNote}` : cliNote
+      warnings.join('；')
     )
   }
 
   await enrichLocalBotConfigs(snapshot.bots)
-  return snapshot
+  return enrichSnapshotWithExternalAndClassification(
+    snapshot,
+    discoveredExternal,
+    metaStore,
+    settingsCustomCats,
+    settings.discoverExternalSessions
+  )
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
+export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = {}): void {
+  const runner: CliRunner = deps.cliRunner ?? execFileAsync
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
+
+  const refreshAndBroadcast = async (): Promise<BoardSnapshot> => {
+    const snapshot = await collectBoardSnapshot(orca, deps)
+    orca.panels.post('board.updated', snapshot)
+    return snapshot
+  }
 
   const scheduleBroadcast = () => {
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = setTimeout(() => {
       refreshTimer = null
-      void collectBoardSnapshot(orca).then((snapshot) => {
-        orca.panels.post('board.updated', snapshot)
-      })
+      void refreshAndBroadcast()
     }, 250)
   }
 
-  orca.panels.handle('board.get', async () => collectBoardSnapshot(orca))
+  orca.panels.handle('board.get', async () => collectBoardSnapshot(orca, deps))
 
   orca.panels.handle('board.open', async ({ workspaceId }) => {
     await orca.host.call('workspace.open', { workspaceId })
@@ -983,6 +2538,241 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     return { ok: true, focusedTerminal }
   })
+
+  orca.panels.handle(
+    'board.takeoverWorktree',
+    async (input: TakeoverWorktreeInput): Promise<TakeoverWorktreeOutput> => {
+      const settings = await readSettings(orca)
+      const currentSnap = await collectBoardSnapshot(orca, deps)
+      const targetBot = currentSnap.bots.find((b) => b.name === input.targetBotName)
+      if (!targetBot?.workspaceId) {
+        return {
+          ok: false,
+          command: '',
+          worktreeId: input.worktreeId,
+          targetBotName: input.targetBotName,
+          message: `未找到目标 Bot「${input.targetBotName}」或其主目录工作区`
+        }
+      }
+      const envArg = input.environment || (settings.environment.includes(',') ? null : settings.environment || null)
+      const args = buildTakeoverWorktreeArgs(input.worktreeId, targetBot.workspaceId, envArg)
+      const cmdPreview = `orca ${args.join(' ')}`
+      const res = await runOrcaCliJson(settings.orcaCliPath, args, runner)
+      if (!res.ok) {
+        return {
+          ok: false,
+          command: cmdPreview,
+          worktreeId: input.worktreeId,
+          targetBotName: input.targetBotName,
+          message: `接管 worktree 失败：${res.error}`
+        }
+      }
+      const nextSnap = await refreshAndBroadcast()
+      return {
+        ok: true,
+        command: cmdPreview,
+        worktreeId: input.worktreeId,
+        targetBotName: input.targetBotName,
+        message: `已将工作区接管挂载到 Bot「${input.targetBotName}」`,
+        snapshot: nextSnap
+      }
+    }
+  )
+
+  orca.panels.handle(
+    'board.takeoverSession',
+    async (input: TakeoverSessionInput): Promise<TakeoverSessionOutput> => {
+      const settings = await readSettings(orca)
+      let adoptedWorktree = false
+      let sentHandoff = false
+      const notes: string[] = []
+
+      if (input.adoptWorktree && input.targetBotName && input.workspaceId) {
+        const currentSnap = await collectBoardSnapshot(orca, deps)
+        const targetBot = currentSnap.bots.find((b) => b.name === input.targetBotName)
+        if (!targetBot?.workspaceId) {
+          return {
+            ok: false,
+            focusedTerminal: false,
+            adoptedWorktree: false,
+            sentHandoff: false,
+            message: `未找到目标 Bot「${input.targetBotName}」`
+          }
+        }
+        const envArg =
+          input.environment || (settings.environment.includes(',') ? null : settings.environment || null)
+        const args = buildTakeoverWorktreeArgs(input.workspaceId, targetBot.workspaceId, envArg)
+        const adoptRes = await runOrcaCliJson(settings.orcaCliPath, args, runner)
+        if (!adoptRes.ok) {
+          return {
+            ok: false,
+            focusedTerminal: false,
+            adoptedWorktree: false,
+            sentHandoff: false,
+            message: `接管工作区到「${input.targetBotName}」失败：${adoptRes.error}`
+          }
+        }
+        adoptedWorktree = true
+        notes.push(`已将所属工作区接管到「${input.targetBotName}」`)
+      }
+
+      if (input.handoffPrompt?.trim() && input.address) {
+        const envArg =
+          input.environment || (settings.environment.includes(',') ? null : settings.environment || null)
+        const sendArgs = buildHandoffSendArgs(input.address, input.handoffPrompt.trim(), envArg)
+        const sendRes = await runOrcaCliJson(settings.orcaCliPath, sendArgs, runner)
+        if (!sendRes.ok) {
+          return {
+            ok: false,
+            focusedTerminal: false,
+            adoptedWorktree,
+            sentHandoff: false,
+            message: `发送接管提示失败：${sendRes.error}`
+          }
+        }
+        sentHandoff = true
+        notes.push('已向会话发送接管提示')
+      }
+
+      let focusedTerminal = false
+      if (input.paneKey && orca.host.has('terminal.focus')) {
+        try {
+          const res = await orca.host.call('terminal.focus', { terminalId: input.paneKey })
+          focusedTerminal = Boolean(res?.focused)
+        } catch {
+          focusedTerminal = false
+        }
+      }
+      if (!focusedTerminal && input.workspaceId) {
+        try {
+          await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
+        } catch {
+          // ignore open error if already adopted
+        }
+      }
+      notes.push(focusedTerminal ? '已聚焦会话终端' : '已打开对应工作区')
+
+      const nextSnap = await refreshAndBroadcast()
+      return {
+        ok: true,
+        focusedTerminal,
+        adoptedWorktree,
+        sentHandoff,
+        message: notes.join('；'),
+        snapshot: nextSnap
+      }
+    }
+  )
+
+  orca.panels.handle(
+    'board.takeoverExternalSession',
+    async (input: TakeoverExternalSessionInput): Promise<TakeoverExternalSessionOutput> => {
+      const settings = await readSettings(orca)
+      const currentSnap = await collectBoardSnapshot(orca, deps)
+      const picked = pickTargetWorktreeForExternal(currentSnap, {
+        cwd: input.cwd,
+        targetWorktreeId: input.targetWorktreeId,
+        targetBotName: input.targetBotName
+      })
+
+      const cwdExists = await pathExists(input.cwd)
+      const envArg =
+        input.environment || (settings.environment.includes(',') ? null : settings.environment || null)
+
+      let built: { args: string[]; command: string; title: string }
+      try {
+        built = buildTakeoverExternalArgs({
+          sessionId: input.sessionId,
+          agentBucket: input.agentBucket,
+          cwd: input.cwd,
+          targetWorktreeId: picked.worktreeId,
+          targetWorktreePath: picked.worktreePath,
+          cwdExists,
+          environment: envArg
+        })
+      } catch (err) {
+        return {
+          ok: false,
+          command: '',
+          targetWorktreeId: picked.worktreeId,
+          message: err instanceof Error ? err.message : String(err)
+        }
+      }
+
+      let adoptedWorktree = false
+      if (
+        input.adoptWorktree &&
+        picked.isUnassignedWorktree &&
+        picked.worktreeId &&
+        picked.botHomeId
+      ) {
+        const adoptArgs = buildTakeoverWorktreeArgs(picked.worktreeId, picked.botHomeId, envArg)
+        const adoptRes = await runOrcaCliJson(settings.orcaCliPath, adoptArgs, runner)
+        if (adoptRes.ok) adoptedWorktree = true
+      }
+
+      const launchRes = await runOrcaCliJson(settings.orcaCliPath, built.args, runner)
+      if (!launchRes.ok) {
+        return {
+          ok: false,
+          command: built.command,
+          targetWorktreeId: picked.worktreeId,
+          adoptedWorktree,
+          message: `启动外部会话接管失败：${launchRes.error}`
+        }
+      }
+
+      // Persist optional category or targetBot assignment so metadata carries over smoothly
+      if (input.category || input.targetBotName) {
+        await updateSessionMeta(
+          {
+            sessionKey: input.sessionId.trim(),
+            category: input.category ?? undefined,
+            assignedBot: input.targetBotName ?? undefined
+          },
+          deps.sessionMetaPath
+        ).catch(() => {})
+      }
+
+      const nextSnap = await refreshAndBroadcast()
+      return {
+        ok: true,
+        command: built.command,
+        targetWorktreeId: picked.worktreeId,
+        adoptedWorktree,
+        message: `已在 Orca 中拉起 ${input.agentBucket} 接管终端（${built.title}）${adoptedWorktree && picked.botName ? `，并挂载到 ${picked.botName}` : ''}`,
+        snapshot: nextSnap
+      }
+    }
+  )
+
+  orca.panels.handle(
+    'board.setSessionCategory',
+    async (input: SetSessionCategoryInput): Promise<SetSessionCategoryOutput> => {
+      try {
+        await updateSessionMeta(input, deps.sessionMetaPath)
+        const nextSnap = await refreshAndBroadcast()
+        const savedCategory = input.category ?? null
+        return {
+          ok: true,
+          sessionKey: input.sessionKey,
+          category: savedCategory,
+          message:
+            savedCategory === null
+              ? '已恢复自动分类'
+              : `已更新会话分类为「${input.customCategoryLabel || savedCategory}」`,
+          snapshot: nextSnap
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          sessionKey: input.sessionKey,
+          category: input.category ?? null,
+          message: `保存分类失败：${err instanceof Error ? err.message : String(err)}`
+        }
+      }
+    }
+  )
 
   orca.events.on('workspace.created', scheduleBroadcast)
   orca.events.on('workspace.removed', scheduleBroadcast)

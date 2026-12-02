@@ -1,53 +1,88 @@
 # Bot Projects Board (`bot-projects-board`)
 
-Orca 右边侧栏常驻插件：自动跟随当前切换的 Bot 展示专属看板，完整呈现 **Bot → 挂载项目/Worktree → Agent 会话（Antigravity/agy、Claude、Codex 等）** 层级视图，并提供专门的 **会话分析** 视图、结构化 JSON 导出、一键跳转和按 Bot 自定义模块。
+Orca 右边侧栏常驻插件：自动跟随当前切换的 Bot 展示专属看板，完整呈现 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 Antigravity/agy、Claude Code、Codex）**，并支持**一键接管会话/工作区**、**自动 + 手动持久化分类**、**多维度分组视图**和**结构化 JSON 分析导出**。
 
-## 功能（v0.3.0）
+## 功能（v0.4.0）
 
-- **自动跟随当前 Bot（`当前 Bot` Tab）**：
-  - 在 Orca 左侧切到任意 Bot（或其名下的某个 worktree）时，右边侧栏自动切换为该 Bot 的专属看板。
-  - 顶部汇总卡片一目了然展示：挂载项目数、总会话数、运行中会话数，以及按 Agent 类型分布（`agy` / `claude` / `codex` / `其他`）与子代理数量。
-  - **Bot 主会话 & 挂载项目会话树**：在 Bot 主目录（`botHome`）和每个挂载项目下直接展示启动的 Agent 会话，包含 Agent 类型标签、状态标记、标题/Prompt 摘要、当前工具（`toolName`）、子代理数、短 `orcaSessionId` 与相对活跃时间；点击任意会话可优先聚焦对应终端（支持 `terminal.focus` 时）或自动跳转到对应工作区。
-- **Agent 会话分析（`会话分析` Tab）**：
-  - 支持在 **当前 Bot** 与 **全部 Bot** 之间切换范围。
-  - 支持按 Agent 类型筛选（`全部` / `agy` / `claude` / `codex` / `其他`）、按状态筛选（`全部` / `运行中` / `已完成`），以及按 `orcaSessionId`、Prompt、项目/仓库名、Worktree 名或 `toolName`（含子代理）实时搜索。
-  - 按最近活跃时间倒序展示会话分布汇总与列表；点击任意会话可打开内联 **会话详情分析面板**（结构化元数据键值表、Prompt/最近回复摘要、嵌套子代理树和 JSON 视图），并支持将单条或当前筛选范围内的全部会话元数据导出为标准 JSON 文件（供后续 agy/claude/codex 轨迹分析使用）。
-- **按 Bot 定制不同看板**：支持两种配置方式（可叠加，插件设置优先）：
-  1. **插件设置 `Per-bot custom board config (JSON)`**（推荐，同时支持本地和远端配对服务器上的 Bot）：
-     ```json
-     {
-       "rsi-kaggle": {
-         "title": "RSI Kaggle 看板",
-         "subtitle": "Kaggle 自动化竞赛与实验",
-         "metrics": [
-           { "label": "主项目", "value": "kaggle-auto", "tone": "accent" }
-         ],
-         "sections": [
-           {
-             "title": "快捷入口",
-             "items": [
-               { "title": "Kaggle Dashboard", "description": "查看本地缓存榜单", "url": "https://kaggle.egguo.com/" }
-             ]
-           }
-         ]
-       },
-       "系统看板": {
-         "title": "系统运维看板",
-         "subtitle": "GPU 节点与任务状态",
-         "sections": [
-           {
-             "title": "运维入口",
-             "items": [
-               { "title": "GPU Ops", "description": "多机 GPU 池监控", "url": "https://ops.egguo.com/" }
-             ]
-           }
-         ]
-       }
-     }
-     ```
-  2. **本地 Bot 目录下的 `board.json`**（`~/.orca/bots/<bot>/board.json`），结构与上面单个 Bot 对象完全一致。
-- **全部 Bot 总览（`全部 Bot` Tab）**：展示所有 Bot 及各自名下项目和会话统计，支持按 Bot/项目/分支/会话关键词过滤与未归属工作区折叠列表。
-- **Host 降级兼容 & 实时刷新**：当本机无法调用 `orca` CLI 时自动降级为 `host-only` 模式，不崩溃并保留工作区跳转能力；监听 `workspace.created` / `workspace.removed` / `workspace.changed` 自动刷新。
+### 1. 会话与工作区一键接管（Orca 内部 + 外部 agy / claude / codex）
+
+- **Orca 内部接管**：
+  - 在 `全部 Bot` 视图中，针对未归属工作区或其他 Bot 名下的 git worktree，支持一键 **接管到当前 Bot**（底层执行 `orca worktree set --worktree <id> --parent-worktree <botHomeId> --json`）。
+  - 在 `会话分析` 详情面板中，对 Orca 托管会话支持：
+    - **跳转会话/工作区**（优先 `terminal.focus`，回退 `workspace.open`）
+    - **接管到当前 Bot**（将其所属 worktree 挂载到当前 Bot 并刷新看板）
+    - **发送接管提示**（通过 `orca orchestration send --to <address> --subject "接管会话" --body ...` 向目标会话发送交接提示）
+- **外部 `agy` / `claude` / `codex` 会话发现与一键 Resume 接管**：
+  - 快速、有界、非阻塞扫描本机外部会话（默认每个 provider 仅扫描最近 60 条，仅读取文件头/尾小块，不读取多 MB 完整日志，目录缺失时安全跳过）：
+    - **Antigravity (`agy`)**：扫描 `~/.gemini/antigravity-cli/brain/` 与 `conversations/`，提取 UUID、mtime、Prompt 与工作目录；接管命令 `agy --resume <id>`。
+    - **Claude Code (`claude`)**：扫描 `~/.claude/projects/*/*.jsonl`（有界头尾分块读取），提取 `sessionId`、`cwd`、`gitBranch`、`customTitle` / `summary` 与首个用户 Prompt；接管命令 `claude --resume <id>`。
+    - **Codex (`codex`)**：扫描 `~/.codex/sessions/**/rollout-*.jsonl`（有界头部读取），提取 UUID、`cwd` 与首个用户 Prompt；接管命令 `codex resume <id>`。
+  - **自动去重与工作区匹配**：若外部会话 ID 已存在于活跃的 Orca 会话中，则自动关联而不重复显示；其余外部会话按 `cwd` 自动最长前缀匹配到已有 Orca worktree / Repo / Bot。
+  - **一键接管到 Orca**：点击 **在 Orca 中接管 (Resume)** 后，自动选择最佳目标 worktree（显式指定 → `cwd` 匹配 → 当前/目标 Bot 主目录），通过 `orca terminal create --worktree <selector> --title "<agent>:<shortId>" --command "<resumeCmd>" --focus --keep-open --json` 在 Orca 内启动接管终端（当 `cwd` 与 worktree 目录不同且存在时自动安全拼接 `cd '<cwd>' && <resumeCmd>`）。
+
+### 2. 会话自动分类、手动持久化分类与分组视图
+
+- **内置 7 个分类**（支持在设置或详情面板新增自定义分类）：
+  - `dev`（开发实现）
+  - `debug`（排查修复）
+  - `review`（评审审查）
+  - `research`（调研分析）
+  - `ops`（运维监控）
+  - `inbox`（待接管）
+  - `archive`（已归档）
+- **自动分类（`categorySource: 'auto'`）**：无手动覆盖时，根据 `source`、标题/Prompt、`toolName`、`repo` 与分支关键词自动归类（如报错/修复 → `debug`、PR/评审/审计 → `review`、GPU/监控/运维 → `ops`、调研/分析/实验 → `research`、未归类外部会话 → `inbox`、其余 Orca 会话 → `dev`）。
+- **手动分类与持久化（`categorySource: 'manual'`）**：
+  - 在会话详情面板一键点击任意分类按钮即可重新归类，或点击 **恢复自动分类** 清除覆盖；还支持自定义新分类名、标签（`tags`）和备注（`note`）。
+  - 元数据原子写入 `~/.orca/plugin-data/bot-projects-board/session-meta.json`，外部会话接管进入 Orca 后按 canonical session ID 自动继承原有分类与备注。
+- **多维度筛选与分组（`会话分析` Tab）**：
+  - **来源筛选**：`全部` / `Orca 托管` / `外部待接管`
+  - **Agent 筛选**：`全部` / `agy` / `claude` / `codex` / `其他`
+  - **分类筛选**：`全部分类` + 各分类实时计数
+  - **分组视图**：`按分类`（默认）/ `按项目` / `按 Agent` / `按来源` / `不分组`
+
+### 3. 结构化 JSON 分析导出
+
+点击 **导出分析 JSON**（或单条会话的 **导出此会话 JSON**）通过 `files.saveAs` 导出标准 JSON，兼容 Orca 托管与外部会话，每条记录包含：
+
+```json
+{
+  "source": "external",
+  "category": "inbox",
+  "categorySource": "auto",
+  "tags": ["gpu"],
+  "note": "Started outside Orca",
+  "assignedBot": null,
+  "sessionId": "extc5555-6666-7777-8888-999900001111",
+  "orcaSessionId": null,
+  "externalSessionId": "extc5555-6666-7777-8888-999900001111",
+  "bot": "rsi-kaggle",
+  "botName": "rsi-kaggle",
+  "repo": "kaggle-auto",
+  "matchedRepo": "kaggle-auto",
+  "matchedWorktreeId": "repo::/tmp/kaggle-auto",
+  "worktree": "kaggle-auto",
+  "worktreeId": "repo::/tmp/kaggle-auto",
+  "cwd": "/tmp/kaggle-auto",
+  "agentType": "claude",
+  "agentBucket": "claude",
+  "takeoverCommand": "claude --resume extc5555-6666-7777-8888-999900001111",
+  "state": "idle",
+  "title": "External CLI backlog task",
+  "updatedAt": 1700000480000,
+  "prompt": "Continue investigating pipeline bottleneck"
+}
+```
+
+### 4. 自动跟随 Bot、多环境汇总 & 自定义看板
+
+- **自动跟随当前 Bot（`当前 Bot` Tab）**：切换任意 Bot 或其名下 worktree 时自动切换看板，展示挂载项目、主会话、匹配到的外部待接管会话及按 Bot 自定义模块。
+- **插件设置项**：
+  - `showUnassigned`：是否在 `全部 Bot` 显示未归属工作区
+  - `discoverExternalSessions`：是否开启外部 `agy / claude / codex` 会话扫描（默认开启）
+  - `maxExternalSessions`：每个 provider 最多扫描的最近会话数（默认 `60`）
+  - `externalSessionDirs`：可选 JSON 覆盖扫描目录（`{"agy":"...","claude":"...","codex":"..."}`）
+  - `customCategoriesJson`：可选 JSON 数组添加自定义分类（`[{"id":"kaggle","label":"Kaggle 实验","tone":"accent"}]`）
+  - `environment` / `orcaCliPath` / `botConfigsJson`：远端配对环境、CLI 路径及按 Bot 自定义看板配置（本地 Bot 亦支持 `<bot-home>/board.json`）。
 
 ## 在本地 Orca 桌面端安装 & 更新
 
