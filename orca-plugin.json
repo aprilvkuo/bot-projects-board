@@ -1,0 +1,73 @@
+{
+  "manifestVersion": 2,
+  "id": "bot-projects-board",
+  "name": "Bot Projects Board",
+  "version": "0.1.0",
+  "description": "Right-sidebar dashboard showing each Orca bot and the projects/worktrees attached under it.",
+  "repository": "https://github.com/aprilvkuo/bot-projects-board",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "bot-projects-board",
+        "title": "Bot 项目看板",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "showUnassigned",
+        "title": "Show unassigned workspaces",
+        "description": "Include git worktrees that are not attached under any bot.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "environment",
+        "title": "Target Orca environment",
+        "description": "Optional paired server name or id (e.g. a remote Linux host). Leave blank to show all reachable hosts.",
+        "type": "string",
+        "default": "",
+        "placeholder": "local or paired environment name"
+      },
+      {
+        "key": "orcaCliPath",
+        "title": "Orca CLI path",
+        "description": "Optional path to the orca CLI executable if it is not on PATH.",
+        "type": "string",
+        "default": "",
+        "placeholder": "orca"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
