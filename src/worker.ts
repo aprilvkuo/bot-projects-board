@@ -757,11 +757,71 @@ export function computeSessionStats(sessions: BoardAgentSession[]): SessionStats
   return stats
 }
 
-function sortWorktrees(items: BoardWorktree[]): BoardWorktree[] {
+export function sortWorktrees(items: BoardWorktree[]): BoardWorktree[] {
   return [...items].sort((a, b) => {
     const repoCmp = a.repo.localeCompare(b.repo)
     if (repoCmp !== 0) return repoCmp
-    return a.name.localeCompare(b.name)
+    const nameCmp = a.name.localeCompare(b.name)
+    if (nameCmp !== 0) return nameCmp
+    return a.id.localeCompare(b.id)
+  })
+}
+
+export function sortBots(items: BotGroup[]): BotGroup[] {
+  return [...items].sort((a, b) => {
+    const nameCmp = a.name.localeCompare(b.name)
+    if (nameCmp !== 0) return nameCmp
+    const hostCmp = a.hostId.localeCompare(b.hostId)
+    if (hostCmp !== 0) return hostCmp
+    return (a.workspaceId || '').localeCompare(b.workspaceId || '')
+  })
+}
+
+export function snapshotStructuralFingerprint(snapshot: BoardSnapshot): string {
+  const summarizeWorktree = (w: BoardWorktree) => ({
+    id: w.id,
+    name: w.name,
+    repo: w.repo,
+    branch: w.branch,
+    hostId: w.hostId,
+    kind: w.kind,
+    status: w.status,
+    unread: w.unread,
+    sessionIds: w.sessions.map((s) => `${s.id}:${s.state}:${s.category}`)
+  })
+  return JSON.stringify({
+    activeBotName: snapshot.activeBotName,
+    focusedWorkspaceId: snapshot.focusedWorkspaceId,
+    showUnassigned: snapshot.showUnassigned,
+    source: snapshot.source,
+    note: snapshot.note,
+    externalDiscoveryEnabled: snapshot.externalDiscoveryEnabled,
+    externalSessionCount: snapshot.externalSessionCount,
+    categories: snapshot.categories.map((c) => `${c.id}:${c.label}:${c.tone}`),
+    bots: snapshot.bots.map((b) => ({
+      name: b.name,
+      workspaceId: b.workspaceId,
+      hostId: b.hostId,
+      status: b.status,
+      projects: b.projects.map(summarizeWorktree),
+      homeSessions: b.homeSessions.map((s) => `${s.id}:${s.state}:${s.category}`),
+      configTitle: b.config?.title ?? null
+    })),
+    unassigned: snapshot.unassigned.map(summarizeWorktree),
+    sessions: snapshot.sessions.map((s) => ({
+      id: s.id,
+      source: s.source,
+      state: s.state,
+      interrupted: s.interrupted,
+      title: s.title,
+      category: s.category,
+      categorySource: s.categorySource,
+      tags: s.tags,
+      note: s.note,
+      botName: s.botName,
+      worktreeId: s.worktreeId,
+      subagentCount: s.subagentCount
+    }))
   })
 }
 
@@ -968,8 +1028,8 @@ export function buildSnapshotFromCliRows(
     }
   }
 
-  const bots = [...botsByName.values()]
-    .map((group) => {
+  const bots = sortBots(
+    [...botsByName.values()].map((group) => {
       const projects = sortWorktrees(group.projects)
       const homeSessions = sortSessions(group.homeSessions)
       const botSessions = [...homeSessions, ...projects.flatMap((p) => p.sessions)]
@@ -980,13 +1040,7 @@ export function buildSnapshotFromCliRows(
         sessionStats: computeSessionStats(botSessions)
       }
     })
-    .sort((a, b) => {
-      if (b.projects.length !== a.projects.length) return b.projects.length - a.projects.length
-      if (b.sessionStats.total !== a.sessionStats.total) {
-        return b.sessionStats.total - a.sessionStats.total
-      }
-      return a.name.localeCompare(b.name)
-    })
+  )
 
   const sortedUnassigned = sortWorktrees(unassigned)
   const allSessions = sortSessions([
@@ -1057,16 +1111,16 @@ export function buildSnapshotFromHostOnly(
     }
   }
 
-  bots.sort((a, b) => a.name.localeCompare(b.name))
+  const sortedBots = sortBots(bots)
   return {
-    bots,
+    bots: sortedBots,
     unassigned: sortWorktrees(unassigned),
     sessions: [],
     sessionStats: emptySessionStats(),
     categories: BUILTIN_SESSION_CATEGORIES.map((c) => ({ ...c })),
     externalDiscoveryEnabled: true,
     externalSessionCount: 0,
-    activeBotName: resolveActiveBotName(bots, focused),
+    activeBotName: resolveActiveBotName(sortedBots, focused),
     focusedWorkspaceId: focused?.workspaceId ?? null,
     showUnassigned,
     source: 'host-only',
@@ -2501,10 +2555,15 @@ export async function collectBoardSnapshot(
 export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = {}): void {
   const runner: CliRunner = deps.cliRunner ?? execFileAsync
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
+  let lastBroadcastFingerprint: string | null = null
 
-  const refreshAndBroadcast = async (): Promise<BoardSnapshot> => {
+  const refreshAndBroadcast = async (force = true): Promise<BoardSnapshot> => {
     const snapshot = await collectBoardSnapshot(orca, deps)
-    orca.panels.post('board.updated', snapshot)
+    const fp = snapshotStructuralFingerprint(snapshot)
+    if (force || fp !== lastBroadcastFingerprint) {
+      lastBroadcastFingerprint = fp
+      orca.panels.post('board.updated', snapshot)
+    }
     return snapshot
   }
 
@@ -2512,11 +2571,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = setTimeout(() => {
       refreshTimer = null
-      void refreshAndBroadcast()
-    }, 250)
+      void refreshAndBroadcast(false)
+    }, 650)
   }
 
-  orca.panels.handle('board.get', async () => collectBoardSnapshot(orca, deps))
+  orca.panels.handle('board.get', async () => {
+    const snapshot = await collectBoardSnapshot(orca, deps)
+    lastBroadcastFingerprint = snapshotStructuralFingerprint(snapshot)
+    return snapshot
+  })
 
   orca.panels.handle('board.open', async ({ workspaceId }) => {
     await orca.host.call('workspace.open', { workspaceId })

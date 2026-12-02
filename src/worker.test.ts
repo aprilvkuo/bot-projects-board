@@ -19,6 +19,9 @@ import activate, {
   pickTargetWorktreeForExternal,
   sanitizeBotConfig,
   shellQuote,
+  snapshotStructuralFingerprint,
+  sortBots,
+  sortWorktrees,
   updateSessionMeta
 } from './worker'
 
@@ -315,6 +318,114 @@ test('preserves graceful host-only fallback with empty sessions and stats', () =
   assert.deepEqual(snap.sessions, [])
   assert.equal(snap.sessionStats.total, 0)
   assert.equal(snap.note, 'CLI unavailable')
+})
+
+test('sorts bots and worktrees deterministically without jitter on timestamp or status ticks', () => {
+  const snapA = buildSnapshotFromCliRows(
+    [
+      {
+        displayName: 'system_dashboard',
+        workspaceKind: 'folder-workspace',
+        worktreeId: 'folder:bot-sys',
+        repo: 'Bots',
+        bot: 'system_dashboard',
+        botHome: true,
+        status: 'working',
+        lastActivityAt: 1700000900000,
+        hostId: 'local'
+      },
+      {
+        displayName: 'alpha-bot',
+        workspaceKind: 'folder-workspace',
+        worktreeId: 'folder:bot-alpha',
+        repo: 'Bots',
+        bot: 'alpha-bot',
+        botHome: true,
+        status: 'inactive',
+        lastActivityAt: 1700000100000,
+        hostId: 'local'
+      },
+      {
+        displayName: 'sessions-view',
+        workspaceKind: 'git',
+        worktreeId: 'wt-b',
+        repo: 'bot-projects-board',
+        bot: 'system_dashboard',
+        status: 'inactive',
+        lastActivityAt: 1700000200000,
+        hostId: 'local'
+      },
+      {
+        displayName: 'main',
+        workspaceKind: 'git',
+        worktreeId: 'wt-a',
+        repo: 'bot-projects-board',
+        bot: 'system_dashboard',
+        status: 'working',
+        lastActivityAt: 1700000800000,
+        hostId: 'local'
+      },
+      {
+        displayName: 'main',
+        workspaceKind: 'git',
+        worktreeId: 'wt-a-remote',
+        repo: 'bot-projects-board',
+        bot: 'system_dashboard',
+        status: 'active',
+        lastActivityAt: 1700000950000,
+        hostId: 'remote-1'
+      }
+    ],
+    new Map(),
+    true
+  )
+
+  // Bots sorted strictly by name regardless of project count or lastActivityAt
+  assert.deepEqual(
+    snapA.bots.map((b) => b.name),
+    ['alpha-bot', 'system_dashboard']
+  )
+  assert.deepEqual(
+    sortBots([...snapA.bots].reverse()).map((b) => b.name),
+    ['alpha-bot', 'system_dashboard']
+  )
+
+  // Worktrees sorted strictly by repo -> name -> id
+  const sysBotA = snapA.bots.find((b) => b.name === 'system_dashboard')!
+  assert.deepEqual(
+    sysBotA.projects.map((p) => p.id),
+    ['wt-a', 'wt-a-remote', 'wt-b']
+  )
+
+  // Flipping lastActivityAt & transient updatedAt keeps exact order AND identical structural fingerprint
+  const snapB = {
+    ...snapA,
+    updatedAt: snapA.updatedAt + 50_000,
+    bots: snapA.bots.map((b) => ({
+      ...b,
+      lastActivityAt: (b.lastActivityAt ?? 0) + 99_999,
+      projects: sortWorktrees(
+        b.projects.map((p, idx) => ({
+          ...p,
+          lastActivityAt: 1700009999999 - idx * 1000
+        }))
+      )
+    }))
+  }
+  assert.deepEqual(
+    snapB.bots[1].projects.map((p) => p.id),
+    ['wt-a', 'wt-a-remote', 'wt-b']
+  )
+  assert.equal(snapshotStructuralFingerprint(snapA), snapshotStructuralFingerprint(snapB))
+
+  // Structural status change alters fingerprint so UI refreshes cleanly
+  const snapC = {
+    ...snapA,
+    bots: snapA.bots.map((b) =>
+      b.name === 'system_dashboard' ? { ...b, status: 'done' as const } : b
+    )
+  }
+  assert.ok(snapshotStructuralFingerprint(snapA) !== snapshotStructuralFingerprint(snapC))
 })
 
 test('auto-classifies sessions by source, prompt, title, toolName, and repo heuristics', () => {

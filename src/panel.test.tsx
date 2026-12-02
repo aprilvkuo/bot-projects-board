@@ -3,10 +3,12 @@ import * as panel from './panel'
 import {
   buildSessionAnalysisRecord,
   buildSessionsAnalysisPayload,
+  groupBotProjects,
   groupSessions,
-  matchesSessionFilter
+  matchesSessionFilter,
+  partitionBotWorktrees
 } from './panel'
-import type { BoardAgentSession, BoardSnapshot, SessionCategoryDef } from './protocol'
+import type { BoardAgentSession, BoardSnapshot, BoardWorktree, SessionCategoryDef } from './protocol'
 
 const now = 1700000500000
 
@@ -297,40 +299,159 @@ const sampleSnapshot: BoardSnapshot = {
   updatedAt: now
 }
 
-test('auto-follows active bot and renders custom title, projects, and launched agent sessions', async () => {
+test('auto-follows active bot, shows unique project count, avoids inline session clutter, and navigates to Sessions tab', async () => {
   const opened: string[] = []
-  const focused: { workspaceId: string; paneKey?: string | null }[] = []
   const host = mockHost({
     requests: {
       'board.get': () => sampleSnapshot,
       'board.open': ({ workspaceId }) => {
         opened.push(workspaceId)
         return { ok: true }
-      },
-      'board.focusSession': (input) => {
-        focused.push(input)
-        return { ok: true, focusedTerminal: true }
       }
     }
   })
 
   const view = await mount(panel, { host })
   assert.ok(view.find({ text: 'RSI Kaggle 看板' }))
+  assert.ok(view.find({ text: '名下项目 (1)' }))
   assert.ok(view.find({ text: 'kaggle-auto' }))
   assert.ok(view.find({ text: '3 个会话' }))
   assert.ok(view.find({ text: 'agy: 1' }))
   assert.ok(view.find({ text: 'claude: 1' }))
   assert.ok(view.find({ text: 'codex: 1' }))
-  assert.ok(view.find({ text: '[agy] 协调 Bot 插件开发' }))
-  assert.ok(view.find({ text: '[claude] Train GBDT baseline' }))
+  // Detailed inline session items are kept out of Current Bot view to avoid clutter & height jitter
+  assert.equal(view.find({ text: '[claude] Train GBDT baseline' }), null)
 
   await view.press({ text: 'kaggle-auto' })
   assert.deepEqual(opened, ['repo::/tmp/kaggle-auto'])
 
-  await view.press({ text: '[claude] Train GBDT baseline' })
-  assert.deepEqual(focused, [
-    { workspaceId: 'repo::/tmp/kaggle-auto', paneKey: 'pane-claude-kaggle' }
-  ])
+  // Quick button jumps directly to Sessions tab
+  await view.press({ text: '打开会话视图', type: 'Button' })
+  assert.ok(view.find({ text: '会话分布汇总' }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('groups multi-worktree bot by unique repos and collapses idle/historical worktrees by default', async () => {
+  const multiWorktrees: BoardWorktree[] = [
+    {
+      id: 'wt-takeover',
+      name: 'session-takeover',
+      repo: 'bot-projects-board',
+      branch: 'aprilvkuo/session-takeover',
+      path: '/work/bot-projects-board/session-takeover',
+      hostId: 'local',
+      kind: 'worktree',
+      status: 'working',
+      unread: false,
+      lastActivityAt: now,
+      sessions: [projectClaudeSession]
+    },
+    {
+      id: 'wt-sessions-view',
+      name: 'sessions-view',
+      repo: 'bot-projects-board',
+      branch: 'aprilvkuo/sessions-view',
+      path: '/work/bot-projects-board/sessions-view',
+      hostId: 'local',
+      kind: 'worktree',
+      status: 'inactive',
+      unread: false,
+      lastActivityAt: now - 10_000,
+      sessions: []
+    },
+    {
+      id: 'wt-board-main',
+      name: 'main',
+      repo: 'bot-projects-board',
+      branch: 'main',
+      path: '/work/bot-projects-board/main',
+      hostId: 'local',
+      kind: 'worktree',
+      status: 'inactive',
+      unread: false,
+      lastActivityAt: now - 20_000,
+      sessions: []
+    },
+    {
+      id: 'wt-litellm',
+      name: 'litellm-admin-lan',
+      repo: 'system_dashboard',
+      branch: 'aprilvkuo/litellm-admin-lan',
+      path: '/work/system_dashboard/litellm-admin-lan',
+      hostId: 'local',
+      kind: 'worktree',
+      status: 'working',
+      unread: false,
+      lastActivityAt: now - 5_000,
+      sessions: []
+    },
+    {
+      id: 'wt-razorbill',
+      name: 'razorbill',
+      repo: 'system_dashboard',
+      branch: 'aprilvkuo/razorbill',
+      path: '/work/system_dashboard/razorbill',
+      hostId: 'local',
+      kind: 'worktree',
+      status: 'inactive',
+      unread: false,
+      lastActivityAt: now - 30_000,
+      sessions: []
+    }
+  ]
+
+  const partitioned = partitionBotWorktrees(multiWorktrees)
+  assert.equal(partitioned.uniqueRepoCount, 2)
+  assert.deepEqual(
+    groupBotProjects(multiWorktrees).map((g) => `${g.repo}:${g.worktrees.length}`),
+    ['bot-projects-board:3', 'system_dashboard:2']
+  )
+  assert.deepEqual(
+    partitioned.active.map((w) => w.id),
+    ['wt-takeover', 'wt-litellm']
+  )
+  assert.deepEqual(
+    partitioned.idle.map((w) => w.id),
+    ['wt-board-main', 'wt-sessions-view', 'wt-razorbill']
+  )
+
+  const multiSnap: BoardSnapshot = {
+    ...sampleSnapshot,
+    activeBotName: 'system_dashboard',
+    bots: [
+      {
+        name: 'system_dashboard',
+        workspaceId: 'folder:bot-sys',
+        path: '/tmp/.orca/bots/bot',
+        hostId: 'local',
+        status: 'working',
+        lastActivityAt: now,
+        projects: multiWorktrees,
+        homeSessions: [homeAgySession],
+        sessionStats: sampleSnapshot.bots[0].sessionStats,
+        config: null
+      }
+    ]
+  }
+
+  const host = mockHost({
+    requests: {
+      'board.get': () => multiSnap
+    }
+  })
+
+  const view = await mount(panel, { host })
+  // Shows unique repo count (2) instead of flat 5 worktrees
+  assert.ok(view.find({ text: '名下项目 (2)' }))
+  assert.ok(view.find({ text: '2 活跃 / 5 工作区' }))
+  assert.ok(view.find({ text: 'bot-projects-board / session-takeover' }))
+  assert.ok(view.find({ text: 'system_dashboard / litellm-admin-lan' }))
+  const idleCollapsible: any = view.find({ text: '空闲/历史工作区 (3)', type: 'Collapsible' })
+  assert.ok(idleCollapsible)
+  assert.equal(idleCollapsible.props.defaultOpen, false)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

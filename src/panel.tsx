@@ -18,7 +18,6 @@ import {
   KeyValue,
   List,
   ListItem,
-  on,
   plugin,
   read,
   RelativeTime,
@@ -810,23 +809,109 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('board.updated', (next) => {
       set(snapshot, next)
-      if (next.activeBotName) {
+      if (next.activeBotName && next.activeBotName !== read(manualBot)) {
         set(manualBot, next.activeBotName)
       }
       set(errorText, null)
     })
   )
-  ctx.subscriptions.push(
-    on('workspace.changed', () => {
-      void refresh()
-    })
-  )
   void refresh()
 }
 
+export function isWorktreeActive(item: BoardWorktree): boolean {
+  if (
+    item.status === 'working' ||
+    item.status === 'permission' ||
+    item.status === 'active' ||
+    item.unread
+  ) {
+    return true
+  }
+  return item.sessions.some(
+    (s) => s.state === 'working' || s.state === 'permission' || s.state === 'active'
+  )
+}
+
+export function compareWorktreesStable(a: BoardWorktree, b: BoardWorktree): number {
+  const repoCmp = a.repo.localeCompare(b.repo)
+  if (repoCmp !== 0) return repoCmp
+  const nameCmp = a.name.localeCompare(b.name)
+  if (nameCmp !== 0) return nameCmp
+  return a.id.localeCompare(b.id)
+}
+
+export interface BotRepoGroup {
+  repo: string
+  worktrees: BoardWorktree[]
+  activeWorktrees: BoardWorktree[]
+  idleWorktrees: BoardWorktree[]
+  sessionCount: number
+  workingSessionCount: number
+}
+
+export function groupBotProjects(worktrees: BoardWorktree[]): BotRepoGroup[] {
+  const sorted = [...worktrees].sort(compareWorktreesStable)
+  const map = new Map<string, BotRepoGroup>()
+  for (const item of sorted) {
+    let group = map.get(item.repo)
+    if (!group) {
+      group = {
+        repo: item.repo,
+        worktrees: [],
+        activeWorktrees: [],
+        idleWorktrees: [],
+        sessionCount: 0,
+        workingSessionCount: 0
+      }
+      map.set(item.repo, group)
+    }
+    group.worktrees.push(item)
+    if (isWorktreeActive(item)) group.activeWorktrees.push(item)
+    else group.idleWorktrees.push(item)
+    group.sessionCount += item.sessions.length
+    group.workingSessionCount += item.sessions.filter(
+      (s) => s.state === 'working' || s.state === 'permission'
+    ).length
+  }
+  return [...map.values()].sort((a, b) => a.repo.localeCompare(b.repo))
+}
+
+export function partitionBotWorktrees(worktrees: BoardWorktree[]): {
+  uniqueRepoCount: number
+  repoGroups: BotRepoGroup[]
+  active: BoardWorktree[]
+  idle: BoardWorktree[]
+} {
+  const sorted = [...worktrees].sort(compareWorktreesStable)
+  const repoGroups = groupBotProjects(sorted)
+  const active: BoardWorktree[] = []
+  const idle: BoardWorktree[] = []
+  for (const item of sorted) {
+    if (isWorktreeActive(item)) active.push(item)
+    else idle.push(item)
+  }
+  return {
+    uniqueRepoCount: repoGroups.length,
+    repoGroups,
+    active,
+    idle
+  }
+}
+
+export function countUniqueRepos(worktrees: BoardWorktree[]): number {
+  return new Set(worktrees.map((w) => w.repo)).size
+}
+
+function compactWorktreeTitle(item: BoardWorktree): string {
+  if (!item.repo || item.repo === 'Workspace' || item.name === item.repo) {
+    return item.name
+  }
+  return `${item.repo} / ${item.name}`
+}
+
 function worktreeDescription(item: BoardWorktree): string {
-  const parts = [item.repo]
-  if (item.branch) parts.push(item.branch)
+  const parts: string[] = []
+  if (item.branch && item.branch !== item.name) parts.push(item.branch)
   parts.push(statusLabel(item.status))
   if (item.sessions.length > 0) parts.push(`${item.sessions.length} 会话`)
   if (item.hostId && item.hostId !== 'local') parts.push(item.hostId)
@@ -933,14 +1018,10 @@ function renderSessionItem(
         )}
         <Badge tone={agentBucketTone(session.agentBucket)}>{session.agentLabel}</Badge>
         <Badge tone={catDef.tone}>{catDef.label}</Badge>
-        {session.toolName ? <Badge tone="neutral">{session.toolName}</Badge> : null}
         {session.subagentCount > 0 ? (
-          <Badge tone="neutral">+{session.subagentCount} 子代理</Badge>
+          <Badge tone="neutral">+{session.subagentCount}</Badge>
         ) : null}
         <Code>{shortSessionId(session)}</Code>
-        {session.updatedAt !== null ? (
-          <RelativeTime at={session.updatedAt} format="short" muted />
-        ) : null}
       </Row>
     </ListItem>
   )
@@ -1269,16 +1350,49 @@ function renderSessionInspector(
   )
 }
 
+function renderWorktreeListItem(item: BoardWorktree, focusedWorkspaceId: string | null) {
+  return (
+    <ListItem
+      title={compactWorktreeTitle(item)}
+      description={worktreeDescription(item)}
+      icon={item.kind === 'folder' ? 'folder' : 'branch'}
+      current={focusedWorkspaceId === item.id}
+      onPress={() => openWorkspace(item.id)}
+    >
+      <Row gap="xs" align="center">
+        <Badge tone={statusTone(item.status)}>{statusLabel(item.status)}</Badge>
+        {item.sessions.length > 0 ? (
+          <Badge tone="neutral">{item.sessions.length} 会话</Badge>
+        ) : null}
+      </Row>
+    </ListItem>
+  )
+}
+
 function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
   const cfg = bot.config
-  const categories = getCategories(data)
   const isAutoFollowed = data.activeBotName === bot.name
   const showProjects = cfg?.showProjects !== false
-  const matchedExternal = data.sessions.filter(
+  const { uniqueRepoCount, active, idle } = partitionBotWorktrees(bot.projects)
+  const matchedExternalCount = data.sessions.filter(
     (s) =>
       s.source === 'external' &&
       (s.botName === bot.name || s.matchedBotName === bot.name || s.assignedBot === bot.name)
-  )
+  ).length
+
+  const headerSubtitle =
+    cfg?.subtitle ||
+    [
+      statusLabel(bot.status),
+      bot.hostId && bot.hostId !== 'local' ? bot.hostId : null,
+      isAutoFollowed ? '自动跟随' : null
+    ]
+      .filter(Boolean)
+      .join(' · ')
+
+  const showIdleInline = active.length === 0 && idle.length <= 3
+  const primaryWorktrees = showIdleInline ? idle : active
+  const collapsedIdle = showIdleInline ? [] : idle
 
   return (
     <Stack gap="md">
@@ -1288,32 +1402,24 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
           value={bot.name}
           options={data.bots.map((b) => ({
             value: b.name,
-            label: `${b.name} (${b.projects.length} 项目 · ${b.sessionStats.total} 会话)${data.activeBotName === b.name ? ' · 当前' : ''}`
+            label: `${b.name} (${countUniqueRepos(b.projects)} 项目 · ${b.sessionStats.total} 会话)${data.activeBotName === b.name ? ' · 当前' : ''}`
           }))}
           onChange={(value) => set(manualBot, value)}
         />
       ) : null}
 
-      <Card
-        title={cfg?.title || bot.name}
-        description={
-          cfg?.subtitle ||
-          `${statusLabel(bot.status)}${bot.hostId && bot.hostId !== 'local' ? ` · ${bot.hostId}` : ''}`
-        }
-      >
-        <Stack gap="sm">
+      <Card title={cfg?.title || bot.name} description={headerSubtitle}>
+        <Stack gap="xs">
           <Row justify="between" align="center" wrap>
             <Row gap="xs" align="center" wrap>
               <Badge tone={statusTone(bot.status)}>{statusLabel(bot.status)}</Badge>
-              <Badge tone="neutral">{bot.projects.length} 个项目</Badge>
-              <Badge tone="neutral">{bot.sessionStats.total} 个会话</Badge>
-              {bot.sessionStats.working > 0 ? (
-                <Badge tone="accent">{bot.sessionStats.working} 运行中</Badge>
-              ) : null}
-              {matchedExternal.length > 0 ? (
-                <Badge tone="warning">{matchedExternal.length} 外部待接管</Badge>
-              ) : null}
-              {isAutoFollowed ? <Badge tone="accent">自动跟随中</Badge> : null}
+              <Badge tone="neutral">
+                {uniqueRepoCount} 项目 · {bot.projects.length} 工作区
+              </Badge>
+              <Badge tone={bot.sessionStats.working > 0 ? 'accent' : 'neutral'}>
+                {bot.sessionStats.total} 个会话
+                {bot.sessionStats.working > 0 ? ` (${bot.sessionStats.working} 运行中)` : ''}
+              </Badge>
             </Row>
             {bot.workspaceId ? (
               <Button
@@ -1327,8 +1433,6 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
             ) : null}
           </Row>
 
-          {renderBucketBadges(bot.sessionStats)}
-
           {cfg?.metrics && cfg.metrics.length > 0 ? (
             <Row gap="xs" wrap>
               {cfg.metrics.map((m) => (
@@ -1341,45 +1445,17 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
         </Stack>
       </Card>
 
-      {bot.homeSessions.length > 0 ? (
-        <Collapsible
-          title={`Bot 主会话 (${bot.homeSessions.length})`}
-          description={
-            formatBucketBreakdown(summarizeSessions(bot.homeSessions)) || 'Bot 主目录 Agent 会话'
-          }
-          defaultOpen
-        >
-          <List label={`${bot.name} 主会话`}>
-            {bot.homeSessions.map((session) =>
-              renderSessionItem(session, categories, {
-                includeContext: false,
-                onPress: () => focusSession(session)
-              })
-            )}
-          </List>
-        </Collapsible>
-      ) : null}
-
-      {matchedExternal.length > 0 ? (
-        <Collapsible
-          title={`可接管的外部会话 (${matchedExternal.length})`}
-          description="匹配到本 Bot 目录或项目的本地 agy / claude / codex 会话"
-          defaultOpen={false}
-        >
-          <List label={`${bot.name} 外部可接管会话`}>
-            {matchedExternal.map((session) =>
-              renderSessionItem(session, categories, {
-                includeContext: false,
-                onPress: () => focusSession(session)
-              })
-            )}
-          </List>
-        </Collapsible>
-      ) : null}
-
       {showProjects ? (
         <Stack gap="sm">
-          <Heading level={3}>名下项目 ({bot.projects.length})</Heading>
+          <Row justify="between" align="center">
+            <Heading level={3}>名下项目 ({uniqueRepoCount})</Heading>
+            {bot.projects.length > 0 ? (
+              <Text muted size="xs">
+                {active.length} 活跃 / {bot.projects.length} 工作区
+              </Text>
+            ) : null}
+          </Row>
+
           {bot.projects.length === 0 ? (
             <EmptyState
               icon="branch"
@@ -1388,49 +1464,69 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
             />
           ) : (
             <Stack gap="sm">
-              {bot.projects.map((item) => {
-                const projSessionSummary =
-                  item.sessions.length > 0
-                    ? formatBucketBreakdown(summarizeSessions(item.sessions))
-                    : ''
-                return (
-                  <Stack gap="xs">
-                    <List label={item.name}>
-                      <ListItem
-                        title={item.name}
-                        description={worktreeDescription(item)}
-                        icon={item.kind === 'folder' ? 'folder' : 'branch'}
-                        current={data.focusedWorkspaceId === item.id}
-                        onPress={() => openWorkspace(item.id)}
-                      />
-                    </List>
-                    {item.sessions.length > 0 ? (
-                      <Collapsible
-                        title={`Agent 会话 (${item.sessions.length})`}
-                        description={projSessionSummary || undefined}
-                        defaultOpen
-                      >
-                        <List label={`${item.name} Agent 会话`}>
-                          {item.sessions.map((session) =>
-                            renderSessionItem(session, categories, {
-                              includeContext: false,
-                              onPress: () => focusSession(session)
-                            })
-                          )}
-                        </List>
-                      </Collapsible>
-                    ) : null}
-                  </Stack>
-                )
-              })}
+              {primaryWorktrees.length > 0 ? (
+                <List label={showIdleInline ? `${bot.name} 名下项目` : `${bot.name} 活跃工作区`}>
+                  {primaryWorktrees.map((item) =>
+                    renderWorktreeListItem(item, data.focusedWorkspaceId)
+                  )}
+                </List>
+              ) : null}
+
+              {collapsedIdle.length > 0 ? (
+                <Collapsible
+                  title={`空闲/历史工作区 (${collapsedIdle.length})`}
+                  description="点击展开查看空闲或已完成的历史 worktree"
+                  defaultOpen={false}
+                >
+                  <List label={`${bot.name} 空闲与历史工作区`}>
+                    {collapsedIdle.map((item) =>
+                      renderWorktreeListItem(item, data.focusedWorkspaceId)
+                    )}
+                  </List>
+                </Collapsible>
+              ) : null}
             </Stack>
           )}
         </Stack>
       ) : null}
 
+      <Card
+        title="Agent 会话概览"
+        description={
+          formatBucketBreakdown(bot.sessionStats) || '详细会话列表、分类与接管请在「会话分析」查看'
+        }
+      >
+        <Stack gap="xs">
+          <Row justify="between" align="center" wrap>
+            <Row gap="xs" align="center" wrap>
+              {renderBucketBadges(bot.sessionStats)}
+              {matchedExternalCount > 0 ? (
+                <Badge tone="warning">外部待接管: {matchedExternalCount}</Badge>
+              ) : null}
+              {bot.sessionStats.total === 0 && matchedExternalCount === 0 ? (
+                <Text muted size="xs">
+                  暂无活跃 Agent 会话
+                </Text>
+              ) : null}
+            </Row>
+            <Button
+              size="xs"
+              variant="outline"
+              icon="activity"
+              onPress={() => {
+                set(sessionScope, 'current')
+                set(activeTab, 'sessions')
+              }}
+            >
+              打开会话视图
+            </Button>
+          </Row>
+        </Stack>
+      </Card>
+
       {cfg?.sections && cfg.sections.length > 0
         ? cfg.sections.map((section) => (
-            <Collapsible title={section.title} description={section.description} defaultOpen>
+            <Collapsible title={section.title} description={section.description} defaultOpen={false}>
               <List label={section.title}>
                 {section.items.map((item) => (
                   <ListItem
@@ -1788,79 +1884,77 @@ function renderAllBotsView(
         />
       ) : null}
 
-      {bots.map((bot) => (
-        <Collapsible
-          title={`${bot.config?.title || bot.name} (${bot.projects.length})`}
-          description={`${statusLabel(bot.status)} · ${bot.sessionStats.total} 会话${data.activeBotName === bot.name ? ' · 当前' : ''}`}
-          defaultOpen
-        >
-          <Stack gap="xs">
-            <Row justify="between" align="center" wrap>
-              <Row gap="xs" align="center" wrap>
-                <Badge tone={statusTone(bot.status)}>{statusLabel(bot.status)}</Badge>
-                {bot.sessionStats.total > 0 ? (
+      {bots.map((bot) => {
+        const repoCount = countUniqueRepos(bot.projects)
+        return (
+          <Collapsible
+            title={`${bot.config?.title || bot.name} (${repoCount} 项目 · ${bot.projects.length} 工作区)`}
+            description={`${statusLabel(bot.status)} · ${bot.sessionStats.total} 会话${data.activeBotName === bot.name ? ' · 当前' : ''}`}
+            defaultOpen
+          >
+            <Stack gap="xs">
+              <Row justify="between" align="center" wrap>
+                <Row gap="xs" align="center" wrap>
+                  <Badge tone={statusTone(bot.status)}>{statusLabel(bot.status)}</Badge>
                   <Badge tone="neutral">{bot.sessionStats.total} 会话</Badge>
-                ) : null}
-                {bot.sessionStats.working > 0 ? (
-                  <Badge tone="accent">{bot.sessionStats.working} 运行中</Badge>
+                </Row>
+                {bot.workspaceId ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    icon="open-external"
+                    onPress={() => openWorkspace(bot.workspaceId)}
+                  >
+                    打开 Bot
+                  </Button>
                 ) : null}
               </Row>
-              {bot.workspaceId ? (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  icon="open-external"
-                  onPress={() => openWorkspace(bot.workspaceId)}
-                >
-                  打开 Bot
-                </Button>
-              ) : null}
-            </Row>
 
-            {bot.projects.length === 0 ? (
-              <Text muted size="xs">
-                暂未挂载项目 worktree
-              </Text>
-            ) : (
-              <List label={`${bot.name} 名下项目`}>
-                {bot.projects.map((item) => (
-                  <ListItem
-                    title={item.name}
-                    description={worktreeDescription(item)}
-                    icon={item.kind === 'folder' ? 'folder' : 'branch'}
-                    current={data.focusedWorkspaceId === item.id}
-                    onPress={() => openWorkspace(item.id)}
-                  >
-                    {currentBot && currentBot.name !== bot.name && item.kind === 'worktree' ? (
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        icon="upload"
-                        disabled={isBusy}
-                        onPress={() => takeoverWorktree(item.id, currentBot.name)}
-                      >
-                        接管到 {currentBot.name}
-                      </Button>
-                    ) : null}
-                  </ListItem>
-                ))}
-              </List>
-            )}
-          </Stack>
-        </Collapsible>
-      ))}
+              {bot.projects.length === 0 ? (
+                <Text muted size="xs">
+                  暂未挂载项目 worktree
+                </Text>
+              ) : (
+                <List label={`${bot.name} 名下项目`}>
+                  {[...bot.projects].sort(compareWorktreesStable).map((item) => (
+                    <ListItem
+                      title={compactWorktreeTitle(item)}
+                      description={worktreeDescription(item)}
+                      icon={item.kind === 'folder' ? 'folder' : 'branch'}
+                      current={data.focusedWorkspaceId === item.id}
+                      onPress={() => openWorkspace(item.id)}
+                    >
+                      {currentBot && currentBot.name !== bot.name && item.kind === 'worktree' ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          icon="upload"
+                          disabled={isBusy}
+                          onPress={() => takeoverWorktree(item.id, currentBot.name)}
+                        >
+                          接管到 {currentBot.name}
+                        </Button>
+                      ) : null}
+                    </ListItem>
+                  ))}
+                </List>
+              )}
+            </Stack>
+          </Collapsible>
+        )
+      })}
 
       {data.showUnassigned && unassigned.length > 0 ? (
         <>
           <Separator />
           <Collapsible
             title={`未归属 Bot 的工作区 (${unassigned.length})`}
-            defaultOpen={bots.length === 0 || unassigned.length <= 10}
+            defaultOpen={bots.length === 0}
           >
             <List label="未归属工作区">
-              {unassigned.map((item) => (
+              {[...unassigned].sort(compareWorktreesStable).map((item) => (
                 <ListItem
-                  title={item.name}
+                  title={compactWorktreeTitle(item)}
                   description={worktreeDescription(item)}
                   icon={item.kind === 'folder' ? 'folder' : 'branch'}
                   current={data.focusedWorkspaceId === item.id}
@@ -1901,7 +1995,9 @@ export default function Panel() {
   const sessions = read(filteredSessions)
   const inspected = read(inspectedSession)
 
-  const totalAttached = data ? data.bots.reduce((sum, b) => sum + b.projects.length, 0) : 0
+  const totalUniqueRepos = data
+    ? data.bots.reduce((sum, b) => sum + countUniqueRepos(b.projects), 0)
+    : 0
 
   return (
     <Stack gap="md">
@@ -1910,7 +2006,7 @@ export default function Panel() {
           <Heading level={2}>Bot 项目看板</Heading>
           {data ? (
             <Badge tone="accent">
-              {data.bots.length} Bot · {totalAttached} 项目 · {data.sessionStats.total} 会话
+              {data.bots.length} Bot · {totalUniqueRepos} 项目 · {data.sessionStats.total} 会话
             </Badge>
           ) : null}
         </Row>
