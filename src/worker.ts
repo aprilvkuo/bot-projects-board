@@ -189,6 +189,9 @@ const SAVED_ENVS_TIMEOUT_MS = 3500
 const WORKTREE_PS_TIMEOUT_MS = 5000
 const HOST_RPC_TIMEOUT_MS = 3000
 const DEFAULT_BOOTSTRAP_WAIT_MS = 1500
+const MAX_SESSION_TEXT_CHARS = 400
+const MAX_POST_PAYLOAD_BYTES = 220 * 1024
+const MAX_RESPONSE_PAYLOAD_BYTES = 850 * 1024
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -705,8 +708,12 @@ export function parseAgentRows(
     const state = normalizeSessionState(row.state ?? row.mainAgent?.state)
     const stateStartedAt = cleanTimestamp(row.stateStartedAt ?? row.mainAgent?.stateStartedAt)
     const updatedAt = cleanTimestamp(row.updatedAt) ?? stateStartedAt
-    const prompt = cleanOptionalText(row.prompt)
-    const lastAssistantMessage = cleanOptionalText(row.lastAssistantMessage)
+    const rawPrompt = cleanOptionalText(row.prompt)
+    const prompt = rawPrompt ? truncateSingleLine(rawPrompt, MAX_SESSION_TEXT_CHARS) : null
+    const rawLastAssistantMessage = cleanOptionalText(row.lastAssistantMessage)
+    const lastAssistantMessage = rawLastAssistantMessage
+      ? truncateSingleLine(rawLastAssistantMessage, MAX_SESSION_TEXT_CHARS)
+      : null
     const toolName = cleanOptionalText(row.toolName)
     const title = resolveSessionTitle(row, agentLabel, id)
     const children = parseAgentRows(row.children, context, depth + 1)
@@ -1113,7 +1120,7 @@ export function buildSnapshotFromHostOnly(
   configsByBot: Record<string, BotBoardConfig>,
   note: string
 ): BoardSnapshot {
-  const bots: BotGroup[] = []
+  const botsByName = new Map<string, BotGroup>()
   const unassigned: BoardWorktree[] = []
 
   for (const row of hostRows) {
@@ -1123,18 +1130,20 @@ export function buildSnapshotFromHostOnly(
         row.path.includes('/.orca/bots/') ||
         row.path.includes('\\.orca\\bots\\'))
     if (isBotHome) {
-      bots.push({
-        name: row.name,
-        workspaceId: row.id,
-        path: row.path,
-        hostId: row.hostId || 'local',
-        status: row.status?.state ?? 'unknown',
-        lastActivityAt: row.status?.lastActivityAt ?? null,
-        projects: [],
-        homeSessions: [],
-        sessionStats: emptySessionStats(),
-        config: configsByBot[row.name] ?? null
-      })
+      if (!botsByName.has(row.name)) {
+        botsByName.set(row.name, {
+          name: row.name,
+          workspaceId: row.id,
+          path: row.path,
+          hostId: row.hostId || 'local',
+          status: row.status?.state ?? 'unknown',
+          lastActivityAt: row.status?.lastActivityAt ?? null,
+          projects: [],
+          homeSessions: [],
+          sessionStats: emptySessionStats(),
+          config: configsByBot[row.name] ?? null
+        })
+      }
     } else {
       unassigned.push({
         id: row.id,
@@ -1152,7 +1161,7 @@ export function buildSnapshotFromHostOnly(
     }
   }
 
-  const sortedBots = sortBots(bots)
+  const sortedBots = sortBots([...botsByName.values()])
   return {
     bots: sortedBots,
     unassigned: sortWorktrees(unassigned),
@@ -2227,7 +2236,32 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
   orcaCliPath: string
   botConfigsJson: string
 }> {
+  const defaults = {
+    showUnassigned: true,
+    discoverExternalSessions: true,
+    maxExternalSessions: DEFAULT_MAX_EXTERNAL_SESSIONS,
+    externalSessionDirs: '',
+    customCategoriesJson: '',
+    environment: '',
+    orcaCliPath: '',
+    botConfigsJson: ''
+  }
   try {
+    const raw = await withTimeout(
+      Promise.all([
+        orca.settings.get('showUnassigned'),
+        orca.settings.get('discoverExternalSessions'),
+        orca.settings.get('maxExternalSessions'),
+        orca.settings.get('externalSessionDirs'),
+        orca.settings.get('customCategoriesJson'),
+        orca.settings.get('environment'),
+        orca.settings.get('orcaCliPath'),
+        orca.settings.get('botConfigsJson')
+      ]),
+      HOST_RPC_TIMEOUT_MS,
+      null
+    )
+    if (!raw) return defaults
     const [
       showUnassigned,
       discoverExternalSessions,
@@ -2237,16 +2271,7 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
       environment,
       orcaCliPath,
       botConfigsJson
-    ] = await Promise.all([
-      orca.settings.get('showUnassigned'),
-      orca.settings.get('discoverExternalSessions'),
-      orca.settings.get('maxExternalSessions'),
-      orca.settings.get('externalSessionDirs'),
-      orca.settings.get('customCategoriesJson'),
-      orca.settings.get('environment'),
-      orca.settings.get('orcaCliPath'),
-      orca.settings.get('botConfigsJson')
-    ])
+    ] = raw
 
     const parsedMax = Number.parseInt(String(maxExternalSessionsRaw ?? ''), 10)
     const maxExternalSessions =
@@ -2268,16 +2293,7 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
       botConfigsJson: typeof botConfigsJson === 'string' ? botConfigsJson : ''
     }
   } catch {
-    return {
-      showUnassigned: true,
-      discoverExternalSessions: true,
-      maxExternalSessions: DEFAULT_MAX_EXTERNAL_SESSIONS,
-      externalSessionDirs: '',
-      customCategoriesJson: '',
-      environment: '',
-      orcaCliPath: '',
-      botConfigsJson: ''
-    }
+    return defaults
   }
 }
 
@@ -2663,27 +2679,137 @@ export async function collectBoardSnapshot(
   )
 }
 
+function trimSessionVerboseFields(
+  session: BoardAgentSession,
+  promptChars: number
+): BoardAgentSession {
+  return {
+    ...session,
+    prompt:
+      promptChars > 0 && session.prompt
+        ? truncateSingleLine(session.prompt, promptChars)
+        : null,
+    lastAssistantMessage:
+      promptChars > 0 && session.lastAssistantMessage
+        ? truncateSingleLine(session.lastAssistantMessage, promptChars)
+        : null,
+    children: session.children.map((c) => trimSessionVerboseFields(c, promptChars))
+  }
+}
+
+export function fitSnapshotForTransport(
+  snapshot: BoardSnapshot,
+  maxBytes = MAX_POST_PAYLOAD_BYTES
+): BoardSnapshot {
+  const byteSize = (snap: BoardSnapshot): number => Buffer.byteLength(JSON.stringify(snap), 'utf8')
+  if (byteSize(snapshot) <= maxBytes) return snapshot
+
+  // Pass 1: tighten prompt/lastAssistantMessage previews (keep titles & metadata intact)
+  let trimmed: BoardSnapshot = {
+    ...snapshot,
+    bots: snapshot.bots.map((b) => ({
+      ...b,
+      homeSessions: b.homeSessions.map((s) => trimSessionVerboseFields(s, 96)),
+      projects: b.projects.map((p) => ({
+        ...p,
+        sessions: p.sessions.map((s) => trimSessionVerboseFields(s, 96))
+      }))
+    })),
+    unassigned: snapshot.unassigned.map((w) => ({
+      ...w,
+      sessions: w.sessions.map((s) => trimSessionVerboseFields(s, 96))
+    })),
+    sessions: snapshot.sessions.map((s) => trimSessionVerboseFields(s, 96))
+  }
+  if (byteSize(trimmed) <= maxBytes) return trimmed
+
+  // Pass 2: drop prompt/lastAssistantMessage bodies from embedded copies & keep concise top-level sessions
+  trimmed = {
+    ...trimmed,
+    bots: trimmed.bots.map((b) => ({
+      ...b,
+      homeSessions: b.homeSessions.map((s) => trimSessionVerboseFields(s, 0)),
+      projects: b.projects.map((p) => ({
+        ...p,
+        sessions: p.sessions.map((s) => trimSessionVerboseFields(s, 0))
+      }))
+    })),
+    unassigned: trimmed.unassigned.map((w) => ({
+      ...w,
+      sessions: w.sessions.map((s) => trimSessionVerboseFields(s, 0))
+    })),
+    sessions: trimmed.sessions.map((s) => trimSessionVerboseFields(s, 0))
+  }
+  if (byteSize(trimmed) <= maxBytes) return trimmed
+
+  // Pass 3: progressively trim oldest external sessions while preserving all live Orca sessions
+  const orcaSessions = trimmed.sessions.filter((s) => s.source !== 'external')
+  const externalSessions = trimmed.sessions.filter((s) => s.source === 'external')
+  let keepExt = externalSessions.length
+  while (keepExt > 0) {
+    keepExt = Math.floor(keepExt * 0.65)
+    const nextSessions = sortSessions([...orcaSessions, ...externalSessions.slice(0, keepExt)])
+    const candidate: BoardSnapshot = {
+      ...trimmed,
+      sessions: nextSessions,
+      sessionStats: computeSessionStats(nextSessions),
+      externalSessionCount: keepExt
+    }
+    if (byteSize(candidate) <= maxBytes) return candidate
+  }
+
+  const orcaOnly: BoardSnapshot = {
+    ...trimmed,
+    sessions: orcaSessions,
+    sessionStats: computeSessionStats(orcaSessions),
+    externalSessionCount: 0
+  }
+  return orcaOnly
+}
+
 export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = {}): void {
   const runner: CliRunner = deps.cliRunner ?? execFileAsync
   const bootstrapWaitMs = deps.bootstrapWaitMs ?? DEFAULT_BOOTSTRAP_WAIT_MS
+  const log = (msg: string) => {
+    try {
+      orca.log?.(`[bot-projects-board] ${msg}`)
+    } catch {
+      // ignore logging errors in minimal mocks
+    }
+  }
+  const safePostSnapshot = (snapshot: BoardSnapshot): void => {
+    try {
+      const fitted = fitSnapshotForTransport(snapshot, MAX_POST_PAYLOAD_BYTES)
+      orca.panels.post('board.updated', fitted)
+    } catch (err) {
+      log(`board.updated post failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let lastBroadcastFingerprint: string | null = null
   let cachedSnapshot: BoardSnapshot | null = null
   let cachedAt = 0
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
 
+  log('worker activated (v0.4.2)')
+
   const runFullRefresh = (forceBroadcast: boolean): Promise<BoardSnapshot> => {
     if (inFlightRefresh) return inFlightRefresh
+    const startedAt = Date.now()
     const p = collectBoardSnapshot(orca, deps)
       .then((snapshot) => {
-        cachedSnapshot = snapshot
+        const fitted = fitSnapshotForTransport(snapshot, MAX_RESPONSE_PAYLOAD_BYTES)
+        cachedSnapshot = fitted
         cachedAt = Date.now()
-        const fp = snapshotStructuralFingerprint(snapshot)
+        const fp = snapshotStructuralFingerprint(fitted)
         if (forceBroadcast || fp !== lastBroadcastFingerprint) {
           lastBroadcastFingerprint = fp
-          orca.panels.post('board.updated', snapshot)
+          safePostSnapshot(fitted)
         }
-        return snapshot
+        log(
+          `full refresh ok in ${Date.now() - startedAt}ms (source=${fitted.source}, bots=${fitted.bots.length}, sessions=${fitted.sessions.length})`
+        )
+        return fitted
       })
       .finally(() => {
         inFlightRefresh = null
@@ -2692,14 +2818,23 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     return p
   }
 
+  const triggerBackgroundRefresh = (forceBroadcast: boolean): void => {
+    void runFullRefresh(forceBroadcast).catch((err) => {
+      log(`background refresh failed: ${err instanceof Error ? err.message : String(err)}`)
+    })
+  }
+
   const refreshAndBroadcast = async (force = true): Promise<BoardSnapshot> => {
     // Explicit user mutation should run a fresh collect even if a background refresh is in flight
     if (force) {
-      const snapshot = await collectBoardSnapshot(orca, deps)
+      const snapshot = fitSnapshotForTransport(
+        await collectBoardSnapshot(orca, deps),
+        MAX_RESPONSE_PAYLOAD_BYTES
+      )
       cachedSnapshot = snapshot
       cachedAt = Date.now()
       lastBroadcastFingerprint = snapshotStructuralFingerprint(snapshot)
-      orca.panels.post('board.updated', snapshot)
+      safePostSnapshot(snapshot)
       return snapshot
     }
     return runFullRefresh(false)
@@ -2709,15 +2844,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = setTimeout(() => {
       refreshTimer = null
-      void runFullRefresh(false)
+      triggerBackgroundRefresh(false)
     }, 650)
   }
 
   orca.panels.handle('board.get', async () => {
+    const startedAt = Date.now()
     // Warm path: return cached snapshot immediately and refresh in background if >1.5s old
     if (cachedSnapshot) {
       if (Date.now() - cachedAt > 1500) {
-        void runFullRefresh(false)
+        triggerBackgroundRefresh(false)
       }
       return cachedSnapshot
     }
@@ -2725,19 +2861,33 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     // Cold path: start full collect in background, wait at most bootstrapWaitMs,
     // and fall back to instant host-only bootstrap snapshot if remote CLI / disk is slow.
     const fullPromise = runFullRefresh(true)
+    // Prevent unhandled rejection if fullPromise fails after bootstrapWaitMs wins the race
+    fullPromise.catch((err) => {
+      log(`cold full refresh failed: ${err instanceof Error ? err.message : String(err)}`)
+    })
     const FAST_SENTINEL = Symbol('fast-timeout')
     let timer: ReturnType<typeof setTimeout> | null = null
-    const raced = await Promise.race([
-      fullPromise,
-      new Promise<typeof FAST_SENTINEL>((res) => {
-        timer = setTimeout(() => res(FAST_SENTINEL), bootstrapWaitMs)
-      })
-    ])
-    if (timer) clearTimeout(timer)
-    if (raced !== FAST_SENTINEL) {
-      return raced
+    try {
+      const raced = await Promise.race([
+        fullPromise,
+        new Promise<typeof FAST_SENTINEL>((res) => {
+          timer = setTimeout(() => res(FAST_SENTINEL), bootstrapWaitMs)
+        })
+      ])
+      if (raced !== FAST_SENTINEL) {
+        return raced
+      }
+    } catch (err) {
+      log(`cold board.get fell back to bootstrap after error: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      if (timer) clearTimeout(timer)
     }
-    return collectFastBootstrapSnapshot(orca, deps)
+    const fast = fitSnapshotForTransport(
+      await collectFastBootstrapSnapshot(orca, deps),
+      MAX_RESPONSE_PAYLOAD_BYTES
+    )
+    log(`board.get returned fast bootstrap in ${Date.now() - startedAt}ms (bots=${fast.bots.length})`)
+    return fast
   })
 
   orca.panels.handle('board.open', async ({ workspaceId }) => {

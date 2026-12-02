@@ -697,3 +697,164 @@ test('renders gracefully in host-only fallback mode with no sessions', async () 
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+const ORCA_FORBIDDEN_IN_PRESSABLE = new Set([
+  'Button',
+  'IconButton',
+  'Input',
+  'Switch',
+  'Select',
+  'Link',
+  'ListItem',
+  'Textarea',
+  'Checkbox',
+  'RadioGroup',
+  'Slider',
+  'Tabs',
+  'Collapsible',
+  'Table',
+  'Tree',
+  'Markdown'
+])
+
+function assertOrcaRenderTreeValid(root: any): { nodes: number } {
+  let nodes = 0
+  function walk(node: any, inPressable: boolean, path: string): void {
+    if (node === null || node === undefined || typeof node === 'boolean') return
+    if (typeof node === 'string' || typeof node === 'number') {
+      nodes += 1
+      assert.ok(String(node).length <= 16384, `${path}: text exceeds 16 KiB`)
+      return
+    }
+    if (Array.isArray(node)) {
+      node.forEach((child, i) => walk(child, inPressable, `${path}[${i}]`))
+      return
+    }
+    nodes += 1
+    const type = typeof node.type === 'string' ? node.type : ''
+    const props = node.props || {}
+    if (inPressable && ORCA_FORBIDDEN_IN_PRESSABLE.has(type)) {
+      throw new Error(`${path}: a ListItem with onPress cannot contain a ${type}`)
+    }
+    for (const labelKey of ['label', 'title', 'description', 'placeholder', 'tooltip']) {
+      if (typeof props[labelKey] === 'string') {
+        assert.ok(
+          props[labelKey].length <= 1024,
+          `${path}.${labelKey} exceeds 1024 chars (${props[labelKey].length})`
+        )
+      }
+    }
+    if (type === 'CodeView' && typeof props.code === 'string') {
+      assert.ok(props.code.length <= 65536, `${path}.code exceeds 64 KiB`)
+    }
+    const nextInPressable = inPressable || (type === 'ListItem' && props.onPress !== undefined)
+    const children = Array.isArray(node.children) ? node.children : []
+    children.forEach((child: any, i: number) => walk(child, nextInPressable, `${path}.${type}[${i}]`))
+  }
+  walk(root, false, 'root')
+  assert.ok(nodes <= 5000, `tree has ${nodes} nodes (> 5000 limit)`)
+  return { nodes }
+}
+
+test('regression v0.4.2: never nests interactive Button inside ListItem with onPress across all tabs & paginates large session lists', async () => {
+  const manySessions: BoardAgentSession[] = Array.from({ length: 140 }, (_, i) => ({
+    ...externalClaudeSession,
+    id: `ext-session-${String(i).padStart(4, '0')}`,
+    externalSessionId: `ext-session-${String(i).padStart(4, '0')}`,
+    title: `External session #${i} ${'long-title-'.repeat(20)}`,
+    updatedAt: now - i * 1000
+  }))
+
+  const multiBotSnap: BoardSnapshot = {
+    ...sampleSnapshot,
+    bots: [
+      sampleSnapshot.bots[0],
+      {
+        name: 'other-bot',
+        workspaceId: 'folder:bot-other',
+        path: '/tmp/.orca/bots/other-bot',
+        hostId: 'remote-gpu',
+        status: 'active',
+        lastActivityAt: now - 5000,
+        projects: [
+          {
+            id: 'repo::/tmp/other-proj',
+            name: 'other-proj',
+            repo: 'other-proj',
+            branch: 'main',
+            path: '/tmp/other-proj',
+            hostId: 'remote-gpu',
+            kind: 'worktree',
+            status: 'working',
+            unread: false,
+            lastActivityAt: now - 5000,
+            sessions: []
+          }
+        ],
+        homeSessions: [],
+        sessionStats: sampleSnapshot.bots[0].sessionStats,
+        config: null
+      }
+    ],
+    sessions: [projectClaudeSession, ...manySessions],
+    sessionStats: {
+      total: 141,
+      working: 1,
+      subagents: 1,
+      orca: 1,
+      external: 140,
+      byBucket: { agy: 0, claude: 141, codex: 0, other: 0 },
+      byCategory: { research: 1, inbox: 140 }
+    },
+    externalSessionCount: 140
+  }
+
+  const opened: string[] = []
+  const takenOver: any[] = []
+  const host = mockHost({
+    requests: {
+      'board.get': () => multiBotSnap,
+      'board.open': ({ workspaceId }) => {
+        opened.push(workspaceId)
+        return { ok: true }
+      },
+      'board.takeoverWorktree': (input) => {
+        takenOver.push(input)
+        return {
+          ok: true,
+          command: 'orca worktree set',
+          worktreeId: input.worktreeId,
+          targetBotName: input.targetBotName,
+          message: '接管成功',
+          snapshot: multiBotSnap
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  const getTree = () => (typeof view.tree === 'function' ? view.tree() : (view as any).tree)
+
+  // 1. Current tab tree must pass strict Orca validator & stay compact (lazy tabs)
+  const currentStats = assertOrcaRenderTreeValid(getTree())
+  assert.ok(currentStats.nodes < 500)
+
+  // 2. All Bots tab (other-bot worktree + unassigned worktree takeover buttons) must pass strict validator
+  await view.press({ text: '全部 Bot' })
+  assertOrcaRenderTreeValid(getTree())
+  assert.ok(view.find({ text: '接管到 rsi-kaggle', type: 'Button' }))
+  assert.ok(view.find({ text: '接管到当前 Bot', type: 'Button' }))
+  await view.press({ text: '接管到 rsi-kaggle', type: 'Button' })
+  assert.equal(takenOver.length, 1)
+  assert.equal(takenOver[0].worktreeId, 'repo::/tmp/other-proj')
+
+  // 3. Sessions tab paginates 141 sessions so tree stays well under 5000 nodes
+  await view.press({ text: '会话分析' })
+  const sessionsStats = assertOrcaRenderTreeValid(getTree())
+  assert.ok(sessionsStats.nodes < 2000)
+  assert.ok(view.find({ text: '加载更多（剩余 81）', type: 'Button' }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})

@@ -89,6 +89,32 @@ const tagsDraft = atom<string>('')
 const noteDraft = atom<string>('')
 const showBulkJson = atom(false)
 const exportNotice = atom<string | null>(null)
+const sessionVisibleLimit = atom(60)
+
+const MAX_LABEL_PROP_CHARS = 240
+const MAX_TEXT_CHARS = 4000
+const MAX_CODE_VIEW_CHARS = 60_000
+const SESSION_PAGE_SIZE = 60
+
+function clipProp(text: string | null | undefined, maxLen = MAX_LABEL_PROP_CHARS): string {
+  if (!text) return ''
+  const oneLine = text.replace(/\s+/g, ' ').trim()
+  if (oneLine.length <= maxLen) return oneLine
+  return `${oneLine.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+}
+
+function clipOptionalProp(
+  text: string | null | undefined,
+  maxLen = MAX_LABEL_PROP_CHARS
+): string | undefined {
+  const clipped = clipProp(text, maxLen)
+  return clipped ? clipped : undefined
+}
+
+function clipCodeView(code: string): string {
+  if (code.length <= MAX_CODE_VIEW_CHARS) return code
+  return `${code.slice(0, MAX_CODE_VIEW_CHARS - 80)}\n/* ... 已截断以符合面板展示上限，完整数据请点击「导出分析 JSON」 ... */`
+}
 
 function statusLabel(state: WorkspaceState): string {
   switch (state) {
@@ -592,15 +618,22 @@ async function refresh(): Promise<void> {
   set(errorText, null)
   let timer: ReturnType<typeof setTimeout> | null = null
   try {
-    const next = await Promise.race([
-      plugin.request('board.get'),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error('读取看板超时（10s），请点击重试或检查 Orca CLI / 远端环境连接')),
-          BOARD_GET_TIMEOUT_MS
-        )
-      })
-    ])
+    const req = plugin.request('board.get')
+    const next =
+      typeof setTimeout === 'function'
+        ? await Promise.race([
+            req,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () =>
+                  reject(
+                    new Error('读取看板超时（10s），请点击重试或检查 Orca CLI / 远端环境连接')
+                  ),
+                BOARD_GET_TIMEOUT_MS
+              )
+            })
+          ])
+        : await req
     set(snapshot, next)
     if (next.activeBotName) {
       set(manualBot, next.activeBotName)
@@ -608,7 +641,7 @@ async function refresh(): Promise<void> {
   } catch (err) {
     set(errorText, err instanceof Error ? err.message : String(err))
   } finally {
-    if (timer) clearTimeout(timer)
+    if (timer && typeof clearTimeout === 'function') clearTimeout(timer)
     set(loading, false)
   }
 }
@@ -825,6 +858,7 @@ export function setup(ctx: PanelContext): void {
         set(manualBot, next.activeBotName)
       }
       set(errorText, null)
+      set(loading, false)
     })
   )
   void refresh()
@@ -1016,8 +1050,8 @@ function renderSessionItem(
   const catDef = findCategoryDef(session.category, categories)
   return (
     <ListItem
-      title={`[${session.agentLabel}] ${session.title}`}
-      description={formatSessionDescription(session, categories, opts.includeContext)}
+      title={clipProp(`[${session.agentLabel}] ${session.title}`)}
+      description={clipOptionalProp(formatSessionDescription(session, categories, opts.includeContext))}
       icon={session.source === 'external' ? 'terminal' : 'agent'}
       current={opts.current}
       onPress={opts.onPress}
@@ -1073,19 +1107,21 @@ function renderSessionInspector(
     { label: '来源', value: sourceLabel(session.source), tone: sourceTone(session.source) },
     {
       label: '分类',
-      value: `${catDef.label} (${session.categorySource === 'manual' ? '手动' : '自动'})`,
+      value: clipProp(`${catDef.label} (${session.categorySource === 'manual' ? '手动' : '自动'})`),
       tone: catDef.tone
     },
-    { label: 'Bot', value: session.botName || session.matchedBotName || '未归属' },
+    { label: 'Bot', value: clipProp(session.botName || session.matchedBotName || '未归属') },
     {
       label: '位置',
-      value: session.isBotHome
-        ? 'Bot 主目录'
-        : `${session.matchedRepo || session.repo} / ${session.worktreeName}`
+      value: clipProp(
+        session.isBotHome
+          ? 'Bot 主目录'
+          : `${session.matchedRepo || session.repo} / ${session.worktreeName}`
+      )
     },
     {
       label: 'Agent',
-      value: `${session.agentLabel} (${session.agentType})`,
+      value: clipProp(`${session.agentLabel} (${session.agentType})`),
       tone: agentBucketTone(session.agentBucket)
     },
     {
@@ -1093,17 +1129,17 @@ function renderSessionInspector(
       value: `${sessionStateLabel(session.state)}${session.interrupted ? ' (已中断)' : ''}`,
       tone: sessionStateTone(session.state)
     },
-    { label: 'Session ID', value: canonicalSessionKey(session), code: true },
-    { label: 'CWD / Path', value: session.cwd || session.path || '-', code: true },
-    { label: 'Branch', value: session.branch || '-', code: true },
+    { label: 'Session ID', value: clipProp(canonicalSessionKey(session)), code: true },
+    { label: 'CWD / Path', value: clipProp(session.cwd || session.path || '-'), code: true },
+    { label: 'Branch', value: clipProp(session.branch || '-'), code: true },
     ...(session.resumeCommand
-      ? [{ label: '接管命令', value: session.resumeCommand, code: true }]
+      ? [{ label: '接管命令', value: clipProp(session.resumeCommand), code: true }]
       : []),
     ...(session.tags.length > 0
-      ? [{ label: '标签', value: session.tags.join(', ') }]
+      ? [{ label: '标签', value: clipProp(session.tags.join(', ')) }]
       : []),
-    ...(session.note ? [{ label: '备注', value: session.note }] : []),
-    { label: 'Tool', value: session.toolName || '-' },
+    ...(session.note ? [{ label: '备注', value: clipProp(session.note) }] : []),
+    { label: 'Tool', value: clipProp(session.toolName || '-') },
     { label: '子代理数', value: session.subagentCount },
     {
       label: '更新时间',
@@ -1114,8 +1150,10 @@ function renderSessionInspector(
 
   return (
     <Card
-      title={`会话详情 · ${session.title}`}
-      description={`${sourceLabel(session.source)} · ${session.agentLabel} · ${catDef.label} · #${shortSessionId(session)}`}
+      title={clipProp(`会话详情 · ${session.title}`)}
+      description={clipOptionalProp(
+        `${sourceLabel(session.source)} · ${session.agentLabel} · ${catDef.label} · #${shortSessionId(session)}`
+      )}
     >
       <Stack gap="sm">
         <Row justify="between" align="center" wrap>
@@ -1351,7 +1389,7 @@ function renderSessionInspector(
         ) : null}
 
         <CodeView
-          code={analysisJson}
+          code={clipCodeView(analysisJson)}
           language="json"
           label="结构化分析元数据 (JSON)"
           wrap
@@ -1375,8 +1413,8 @@ function renderWorktreeListItem(item: BoardWorktree, focusedWorkspaceId: string 
   const agentBuckets = uniqueWorktreeAgentBuckets(item)
   return (
     <ListItem
-      title={compactWorktreeTitle(item)}
-      description={worktreeDescription(item)}
+      title={clipProp(compactWorktreeTitle(item))}
+      description={clipOptionalProp(worktreeDescription(item))}
       icon={item.kind === 'folder' ? 'folder' : 'branch'}
       current={focusedWorkspaceId === item.id}
       onPress={() => openWorkspace(item.id)}
@@ -1543,6 +1581,7 @@ function renderSessionsAnalysisView(
   const groupBy = read(sessionGroupBy)
   const bulkJsonOpen = read(showBulkJson)
   const notice = read(exportNotice)
+  const visibleLimit = read(sessionVisibleLimit)
 
   const effectiveScope: SessionScope = scope === 'current' && currentBot ? 'current' : 'all'
   const scopeLabel = effectiveScope === 'current' && currentBot ? currentBot.name : 'all-bots'
@@ -1553,7 +1592,9 @@ function renderSessionsAnalysisView(
 
   const preCategoryStats = summarizeSessions(preCategorySessions)
   const filteredStats = summarizeSessions(sessions)
-  const grouped = groupSessions(sessions, groupBy, categories)
+  const visibleSessions = sessions.slice(0, visibleLimit)
+  const remainingSessions = Math.max(0, sessions.length - visibleSessions.length)
+  const grouped = groupSessions(visibleSessions, groupBy, categories)
 
   const categoryOptions = [
     { value: 'all', label: `全部分类 (${preCategoryStats.total})` },
@@ -1752,7 +1793,9 @@ function renderSessionsAnalysisView(
 
           {bulkJsonOpen && sessions.length > 0 ? (
             <CodeView
-              code={JSON.stringify(buildSessionsAnalysisPayload(sessions, scopeLabel), null, 2)}
+              code={clipCodeView(
+                JSON.stringify(buildSessionsAnalysisPayload(sessions, scopeLabel), null, 2)
+              )}
               language="json"
               label="会话分析汇总 (JSON)"
               wrap
@@ -1791,7 +1834,7 @@ function renderSessionsAnalysisView(
 
           {groupBy === 'none' ? (
             <List label="Agent 会话分析列表">
-              {sessions.map((session) => {
+              {visibleSessions.map((session) => {
                 const key = sessionCompositeKey(session)
                 const isSelected =
                   inspected !== null && sessionCompositeKey(inspected) === key
@@ -1809,11 +1852,11 @@ function renderSessionsAnalysisView(
           ) : (
             grouped.map((group) => (
               <Collapsible
-                title={`${group.title} (${group.sessions.length})`}
-                description={group.description}
+                title={clipProp(`${group.title} (${group.sessions.length})`)}
+                description={clipOptionalProp(group.description)}
                 defaultOpen
               >
-                <List label={group.title}>
+                <List label={clipProp(group.title)}>
                   {group.sessions.map((session) => {
                     const key = sessionCompositeKey(session)
                     const isSelected =
@@ -1832,6 +1875,21 @@ function renderSessionsAnalysisView(
               </Collapsible>
             ))
           )}
+
+          {remainingSessions > 0 ? (
+            <Row justify="between" align="center" wrap>
+              <Text muted size="xs">
+                已显示前 {visibleSessions.length} / {sessions.length} 条会话
+              </Text>
+              <Button
+                size="xs"
+                variant="outline"
+                onPress={() => set(sessionVisibleLimit, visibleLimit + SESSION_PAGE_SIZE)}
+              >
+                加载更多（剩余 {remainingSessions}）
+              </Button>
+            </Row>
+          ) : null}
         </Stack>
       )}
     </Stack>
@@ -1897,28 +1955,52 @@ function renderAllBotsView(
                   暂未挂载项目 worktree
                 </Text>
               ) : (
-                <List label={`${bot.name} 名下项目`}>
-                  {[...bot.projects].sort(compareWorktreesStable).map((item) => (
-                    <ListItem
-                      title={compactWorktreeTitle(item)}
-                      description={worktreeDescription(item)}
-                      icon={item.kind === 'folder' ? 'folder' : 'branch'}
-                      current={data.focusedWorkspaceId === item.id}
-                      onPress={() => openWorkspace(item.id)}
-                    >
-                      {currentBot && currentBot.name !== bot.name && item.kind === 'worktree' ? (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          icon="upload"
-                          disabled={isBusy}
-                          onPress={() => takeoverWorktree(item.id, currentBot.name)}
+                <List label={clipProp(`${bot.name} 名下项目`)}>
+                  {[...bot.projects].sort(compareWorktreesStable).map((item) => {
+                    const canTakeover =
+                      Boolean(currentBot) &&
+                      currentBot!.name !== bot.name &&
+                      item.kind === 'worktree'
+                    if (canTakeover && currentBot) {
+                      return (
+                        <ListItem
+                          title={clipProp(compactWorktreeTitle(item))}
+                          description={clipOptionalProp(worktreeDescription(item))}
+                          icon={item.kind === 'folder' ? 'folder' : 'branch'}
+                          current={data.focusedWorkspaceId === item.id}
                         >
-                          接管到 {currentBot.name}
-                        </Button>
-                      ) : null}
-                    </ListItem>
-                  ))}
+                          <Row gap="xs" align="center" wrap>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              icon="open-external"
+                              onPress={() => openWorkspace(item.id)}
+                            >
+                              打开
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              icon="upload"
+                              disabled={isBusy}
+                              onPress={() => takeoverWorktree(item.id, currentBot.name)}
+                            >
+                              接管到 {currentBot.name}
+                            </Button>
+                          </Row>
+                        </ListItem>
+                      )
+                    }
+                    return (
+                      <ListItem
+                        title={clipProp(compactWorktreeTitle(item))}
+                        description={clipOptionalProp(worktreeDescription(item))}
+                        icon={item.kind === 'folder' ? 'folder' : 'branch'}
+                        current={data.focusedWorkspaceId === item.id}
+                        onPress={() => openWorkspace(item.id)}
+                      />
+                    )
+                  })}
                 </List>
               )}
             </Stack>
@@ -1934,28 +2016,49 @@ function renderAllBotsView(
             defaultOpen={bots.length === 0}
           >
             <List label="未归属工作区">
-              {[...unassigned].sort(compareWorktreesStable).map((item) => (
-                <ListItem
-                  title={compactWorktreeTitle(item)}
-                  description={worktreeDescription(item)}
-                  icon={item.kind === 'folder' ? 'folder' : 'branch'}
-                  current={data.focusedWorkspaceId === item.id}
-                  onPress={() => openWorkspace(item.id)}
-                >
-                  {currentBot && item.kind === 'worktree' ? (
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      tone="accent"
-                      icon="upload"
-                      disabled={isBusy}
-                      onPress={() => takeoverWorktree(item.id, currentBot.name)}
+              {[...unassigned].sort(compareWorktreesStable).map((item) => {
+                const canTakeover = Boolean(currentBot) && item.kind === 'worktree'
+                if (canTakeover && currentBot) {
+                  return (
+                    <ListItem
+                      title={clipProp(compactWorktreeTitle(item))}
+                      description={clipOptionalProp(worktreeDescription(item))}
+                      icon={item.kind === 'folder' ? 'folder' : 'branch'}
+                      current={data.focusedWorkspaceId === item.id}
                     >
-                      接管到当前 Bot
-                    </Button>
-                  ) : null}
-                </ListItem>
-              ))}
+                      <Row gap="xs" align="center" wrap>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          icon="open-external"
+                          onPress={() => openWorkspace(item.id)}
+                        >
+                          打开
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          tone="accent"
+                          icon="upload"
+                          disabled={isBusy}
+                          onPress={() => takeoverWorktree(item.id, currentBot.name)}
+                        >
+                          接管到当前 Bot
+                        </Button>
+                      </Row>
+                    </ListItem>
+                  )
+                }
+                return (
+                  <ListItem
+                    title={clipProp(compactWorktreeTitle(item))}
+                    description={clipOptionalProp(worktreeDescription(item))}
+                    icon={item.kind === 'folder' ? 'folder' : 'branch'}
+                    current={data.focusedWorkspaceId === item.id}
+                    onPress={() => openWorkspace(item.id)}
+                  />
+                )
+              })}
             </List>
           </Collapsible>
         </>
@@ -2005,17 +2108,17 @@ export default function Panel() {
 
       {err ? (
         <Text tone="danger" size="xs">
-          操作提示：{err}
+          操作提示：{clipProp(err, MAX_TEXT_CHARS)}
         </Text>
       ) : null}
       {feedback && !err ? (
         <Text tone="success" size="xs">
-          {feedback}
+          {clipProp(feedback, MAX_TEXT_CHARS)}
         </Text>
       ) : null}
       {data?.note ? (
         <Text tone="warning" size="xs">
-          {data.note}
+          {clipProp(data.note, MAX_TEXT_CHARS)}
         </Text>
       ) : null}
 
@@ -2049,21 +2152,25 @@ export default function Panel() {
           }}
         >
           <Tab value="current" label="当前 Bot" icon="bot">
-            {currentBot ? (
-              renderSingleBotView(data, currentBot)
-            ) : (
-              <EmptyState
-                icon="bot"
-                title="未发现 Bot"
-                description="创建 Bot 后即可在此自动切换对应看板。"
-              />
-            )}
+            {tab === 'current' ? (
+              currentBot ? (
+                renderSingleBotView(data, currentBot)
+              ) : (
+                <EmptyState
+                  icon="bot"
+                  title="未发现 Bot"
+                  description="创建 Bot 后即可在此自动切换对应看板。"
+                />
+              )
+            ) : null}
           </Tab>
           <Tab value="sessions" label="会话分析" icon="activity">
-            {renderSessionsAnalysisView(data, currentBot, preCatSessions, sessions, inspected)}
+            {tab === 'sessions'
+              ? renderSessionsAnalysisView(data, currentBot, preCatSessions, sessions, inspected)
+              : null}
           </Tab>
           <Tab value="all" label="全部 Bot" icon="layers">
-            {renderAllBotsView(data, currentBot, bots, unassigned)}
+            {tab === 'all' ? renderAllBotsView(data, currentBot, bots, unassigned) : null}
           </Tab>
         </Tabs>
       ) : null}
