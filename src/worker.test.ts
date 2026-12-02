@@ -12,6 +12,7 @@ import activate, {
   classifySessionAuto,
   discoverExternalSessions,
   enrichSnapshotWithExternalAndClassification,
+  fitSnapshotForTransport,
   loadSessionMetaStore,
   normalizeAgentBucket,
   normalizeSessionState,
@@ -1056,4 +1057,101 @@ test('board.get returns fast bootstrap snapshot when CLI is slow and hydrates vi
   const second = await handlers.get('board.get')!(undefined)
   assert.equal(second.source, 'cli+host')
   assert.equal(cliCount, prevCliCount)
+})
+
+test('fitSnapshotForTransport trims oversized snapshots below Orca 256 KiB post limit while preserving Orca sessions', () => {
+  const base = buildSnapshotFromCliRows(
+    [
+      {
+        displayName: 'rsi-kaggle',
+        workspaceKind: 'folder-workspace',
+        worktreeId: 'folder:bot-rsi',
+        repo: 'Bots',
+        bot: 'rsi-kaggle',
+        botHome: true,
+        status: 'working',
+        hostId: 'local',
+        agents: [
+          {
+            orcaSessionId: 'live-orca-1',
+            agentType: 'antigravity',
+            state: 'working',
+            prompt: 'A'.repeat(2000),
+            lastAssistantMessage: 'B'.repeat(2000),
+            updatedAt: 1700000900000
+          }
+        ]
+      }
+    ],
+    new Map(),
+    true
+  )
+
+  // parseAgentRows should already cap prompt & lastAssistantMessage to 400 chars
+  assert.ok((base.sessions[0].prompt?.length ?? 0) <= 400)
+  assert.ok((base.sessions[0].lastAssistantMessage?.length ?? 0) <= 400)
+
+  const hugeExternal = Array.from({ length: 220 }, (_, i) => ({
+    sessionId: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+    agentBucket: 'codex' as const,
+    agentType: 'codex',
+    title: `External Codex session ${i} ${'x'.repeat(60)}`,
+    prompt: `Prompt payload ${i} ${'p'.repeat(220)}`,
+    cwd: `/Users/demo/work/project-${i}/nested/path`,
+    gitBranch: 'main',
+    updatedAt: 1700000000000 - i * 1000,
+    resumeCommand: `codex resume 00000000-0000-4000-8000-${String(i).padStart(12, '0')}`
+  }))
+
+  const enriched = enrichSnapshotWithExternalAndClassification(
+    base,
+    hugeExternal,
+    { version: 1, sessions: {}, customCategories: [] },
+    [],
+    true
+  )
+
+  const rawBytes = Buffer.byteLength(JSON.stringify(enriched), 'utf8')
+  assert.ok(rawBytes > 120 * 1024)
+
+  const fitted = fitSnapshotForTransport(enriched, 90 * 1024)
+  const fittedBytes = Buffer.byteLength(JSON.stringify(fitted), 'utf8')
+  assert.ok(fittedBytes <= 90 * 1024, `expected <= 90 KiB, got ${fittedBytes}`)
+  assert.ok(fitted.sessions.some((s) => s.id === 'live-orca-1'))
+  assert.equal(fitted.sessionStats.total, fitted.sessions.length)
+  assert.equal(
+    fitted.externalSessionCount,
+    fitted.sessions.filter((s) => s.source === 'external').length
+  )
+})
+
+test('buildSnapshotFromHostOnly deduplicates duplicate bot names across hosts', () => {
+  const snap = buildSnapshotFromHostOnly(
+    [
+      {
+        id: 'folder:bot-local',
+        kind: 'folder',
+        name: 'dashboard',
+        project: 'Bots',
+        path: '/Users/demo/.orca/bots/dashboard',
+        branch: null,
+        hostId: 'local'
+      },
+      {
+        id: 'folder:bot-remote',
+        kind: 'folder',
+        name: 'dashboard',
+        project: 'Bots',
+        path: '/home/demo/.orca/bots/dashboard',
+        branch: null,
+        hostId: 'gpu-1'
+      }
+    ],
+    true,
+    null,
+    {},
+    'bootstrap'
+  )
+  assert.equal(snap.bots.length, 1)
+  assert.equal(snap.bots[0].name, 'dashboard')
 })
