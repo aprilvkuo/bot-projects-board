@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-projects-board",
   "name": "Bot Projects Board",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Right-sidebar dashboard that follows the active Orca bot, shows its attached projects/worktrees and launched Agent Sessions (agy/claude/codex), and supports per-bot custom views and session analysis.",
   "repository": "https://github.com/aprilvkuo/bot-projects-board",
   "license": "MIT",

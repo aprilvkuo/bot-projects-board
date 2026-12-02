@@ -750,11 +750,46 @@ function buildCliEnv(): NodeJS.ProcessEnv {
   return { ...process.env, PATH: merged }
 }
 
-async function queryCliWorktrees(
-  cliPath: string,
-  environment: string
+interface SavedEnvironmentRow {
+  id?: string
+  environmentId?: string
+  name?: string
+  displayName?: string
+}
+
+async function listSavedEnvironments(bin: string, env: NodeJS.ProcessEnv): Promise<{ id: string; label: string }[]> {
+  try {
+    const { stdout } = await execFileAsync(bin, ['environment', 'list', '--json'], {
+      timeout: 10000,
+      maxBuffer: 2 * 1024 * 1024,
+      env
+    })
+    const parsed = JSON.parse(stdout) as {
+      ok?: boolean
+      result?: { environments?: SavedEnvironmentRow[] }
+    }
+    const list = Array.isArray(parsed.result?.environments) ? parsed.result.environments : []
+    const out: { id: string; label: string }[] = []
+    const seen = new Set<string>()
+    for (const item of list) {
+      const selector = (item.name || item.id || item.environmentId || '').trim()
+      if (!selector || selector === 'local' || seen.has(selector)) continue
+      seen.add(selector)
+      const label = (item.displayName || item.name || item.id || selector).trim()
+      out.push({ id: selector, label })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+async function querySingleEnvWorktrees(
+  bin: string,
+  env: NodeJS.ProcessEnv,
+  environment: string | null,
+  hostLabel: string | null
 ): Promise<{ rows: CliWorktreeRow[] } | { error: string }> {
-  const bin = await resolveOrcaBinary(cliPath)
   const args = ['worktree', 'ps', '--json', '--limit', '200']
   if (environment) {
     args.push('--environment', environment)
@@ -763,7 +798,7 @@ async function queryCliWorktrees(
     const { stdout } = await execFileAsync(bin, args, {
       timeout: 15000,
       maxBuffer: 8 * 1024 * 1024,
-      env: buildCliEnv()
+      env
     })
     const parsed = JSON.parse(stdout) as {
       ok?: boolean
@@ -773,13 +808,107 @@ async function queryCliWorktrees(
     if (parsed.ok === false) {
       return { error: parsed.error?.message || 'orca worktree ps returned an error' }
     }
-    return { rows: Array.isArray(parsed.result?.worktrees) ? parsed.result.worktrees : [] }
+    const rawRows = Array.isArray(parsed.result?.worktrees) ? parsed.result.worktrees : []
+    const rows = rawRows.map((row) => {
+      if (hostLabel && (!row.hostId || row.hostId === 'local')) {
+        return { ...row, hostId: hostLabel }
+      }
+      return row
+    })
+    return { rows }
   } catch (err) {
     const e = err as Error & { stderr?: string; stdout?: string; code?: string | number }
     const detail = (e.stderr || e.stdout || '').trim().split('\n').slice(0, 3).join(' | ')
     const base = detail || e.message || String(err)
-    const hint = environment ? '（提示：也可把 Target Orca environment 留空试试）' : ''
-    return { error: `[${bin}] ${base}${hint}` }
+    return { error: `[${bin}${environment ? ` --environment ${environment}` : ''}] ${base}` }
+  }
+}
+
+export function mergeCliWorktreeRows(rowGroups: CliWorktreeRow[][]): CliWorktreeRow[] {
+  const merged: CliWorktreeRow[] = []
+  const seen = new Set<string>()
+  for (const group of rowGroups) {
+    for (const row of group) {
+      const key = `${row.hostId || 'local'}::${row.worktreeId || row.path || row.displayName || ''}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      merged.push(row)
+    }
+  }
+  return merged
+}
+
+async function queryCliWorktrees(
+  cliPath: string,
+  environmentSetting: string
+): Promise<{ rows: CliWorktreeRow[]; partialNote: string | null } | { error: string }> {
+  const bin = await resolveOrcaBinary(cliPath)
+  const env = buildCliEnv()
+
+  const explicitTargets = environmentSetting
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  if (explicitTargets.length > 0) {
+    const results = await Promise.all(
+      explicitTargets.map((target) =>
+        querySingleEnvWorktrees(
+          bin,
+          env,
+          target === 'local' ? null : target,
+          target === 'local' ? null : target
+        )
+      )
+    )
+    const okGroups: CliWorktreeRow[][] = []
+    const errors: string[] = []
+    for (const res of results) {
+      if ('rows' in res) okGroups.push(res.rows)
+      else errors.push(res.error)
+    }
+    if (okGroups.length === 0) {
+      return {
+        error: `${errors.join('；')}（提示：也可把 Target Orca environment 留空以自动汇总本机及所有配对服务器）`
+      }
+    }
+    return {
+      rows: mergeCliWorktreeRows(okGroups),
+      partialNote: errors.length > 0 ? `部分环境查询失败：${errors.join('；')}` : null
+    }
+  }
+
+  // Default (blank environment): query local AND all saved paired environments in parallel.
+  const [localRes, savedEnvs] = await Promise.all([
+    querySingleEnvWorktrees(bin, env, null, null),
+    listSavedEnvironments(bin, env)
+  ])
+
+  const remoteResults = await Promise.all(
+    savedEnvs.map(async (target) => ({
+      target,
+      res: await querySingleEnvWorktrees(bin, env, target.id, target.label)
+    }))
+  )
+
+  const okGroups: CliWorktreeRow[][] = []
+  const errors: string[] = []
+
+  if ('rows' in localRes) okGroups.push(localRes.rows)
+  else errors.push(localRes.error)
+
+  for (const { target, res } of remoteResults) {
+    if ('rows' in res) okGroups.push(res.rows)
+    else errors.push(`${target.label}: ${res.error}`)
+  }
+
+  if (okGroups.length === 0) {
+    return { error: errors.join('；') || 'orca worktree ps failed' }
+  }
+
+  return {
+    rows: mergeCliWorktreeRows(okGroups),
+    partialNote: errors.length > 0 ? `部分配对主机暂不可达：${errors.join('；')}` : null
   }
 }
 
@@ -795,13 +924,14 @@ export async function collectBoardSnapshot(orca: OrcaWorkerApi): Promise<BoardSn
   const cliResult = await queryCliWorktrees(settings.orcaCliPath, settings.environment)
   let snapshot: BoardSnapshot
   if ('rows' in cliResult) {
+    const combinedNote = [warning, cliResult.partialNote].filter(Boolean).join('；') || null
     snapshot = buildSnapshotFromCliRows(
       cliResult.rows,
       hostById,
       settings.showUnassigned,
       focused,
       configs,
-      warning
+      combinedNote
     )
   } else {
     const cliNote = `未能通过 orca CLI 读取 Bot 归属与 Agent 会话（可在插件设置里填写 Orca CLI 路径）：${cliResult.error}`
