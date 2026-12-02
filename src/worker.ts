@@ -1,7 +1,8 @@
 // Worker for Bot Projects Board: combines Orca host workspace.list / workspace.readContext
 // with `orca worktree ps --json` and per-bot board configs (board.json or plugin settings).
 import { execFile } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
+import { access, readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -431,19 +432,59 @@ async function loadFocusedContext(orca: OrcaWorkerApi): Promise<FocusedContext |
   }
 }
 
+async function resolveOrcaBinary(configuredPath: string): Promise<string> {
+  if (configuredPath) return configuredPath
+  if (process.env.ORCA_CLI_COMMAND) return process.env.ORCA_CLI_COMMAND
+
+  const home = homedir()
+  const candidates = [
+    join(home, '.local', 'bin', 'orca'),
+    join(home, '.orca', 'bin', 'orca'),
+    '/opt/homebrew/bin/orca',
+    '/usr/local/bin/orca',
+    '/Applications/Orca.app/Contents/Resources/bin/orca',
+    '/Applications/Orca.app/Contents/MacOS/orca'
+  ]
+  for (const candidate of candidates) {
+    try {
+      await access(candidate)
+      return candidate
+    } catch {
+      // try next candidate
+    }
+  }
+  return 'orca'
+}
+
+function buildCliEnv(): NodeJS.ProcessEnv {
+  const home = homedir()
+  const extraPaths = [
+    join(home, '.local', 'bin'),
+    join(home, '.orca', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin'
+  ]
+  const existing = process.env.PATH ? process.env.PATH.split(':') : []
+  const merged = [...new Set([...extraPaths, ...existing])].join(':')
+  return { ...process.env, PATH: merged }
+}
+
 async function queryCliWorktrees(
   cliPath: string,
   environment: string
 ): Promise<{ rows: CliWorktreeRow[] } | { error: string }> {
-  const bin = cliPath || process.env.ORCA_CLI_COMMAND || 'orca'
+  const bin = await resolveOrcaBinary(cliPath)
   const args = ['worktree', 'ps', '--json', '--limit', '200']
   if (environment) {
     args.push('--environment', environment)
   }
   try {
     const { stdout } = await execFileAsync(bin, args, {
-      timeout: 10000,
-      maxBuffer: 4 * 1024 * 1024
+      timeout: 15000,
+      maxBuffer: 4 * 1024 * 1024,
+      env: buildCliEnv()
     })
     const parsed = JSON.parse(stdout) as {
       ok?: boolean
@@ -455,8 +496,11 @@ async function queryCliWorktrees(
     }
     return { rows: Array.isArray(parsed.result?.worktrees) ? parsed.result.worktrees : [] }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
-    return { error: message }
+    const e = err as Error & { stderr?: string; stdout?: string; code?: string | number }
+    const detail = (e.stderr || e.stdout || '').trim().split('\n').slice(0, 3).join(' | ')
+    const base = detail || e.message || String(err)
+    const hint = environment ? '（提示：也可把 Target Orca environment 留空试试）' : ''
+    return { error: `[${bin}] ${base}${hint}` }
   }
 }
 
