@@ -1,5 +1,5 @@
 // Worker for Bot Projects Board: combines Orca host workspace.list / workspace.readContext
-// with `orca worktree ps --json` and per-bot board configs (board.json or plugin settings).
+// with `orca worktree ps --json` (including launched Agent Sessions) and per-bot board configs.
 import { execFile } from 'node:child_process'
 import { access, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -7,6 +7,9 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
+  AgentBucket,
+  AgentSessionState,
+  BoardAgentSession,
   BoardSnapshot,
   BoardTone,
   BoardWorktree,
@@ -15,12 +18,37 @@ import type {
   BotBoardMetric,
   BotBoardSection,
   BotGroup,
+  SessionStats,
   WorkspaceState
 } from './protocol'
 
 const execFileAsync = promisify(execFile)
 
-interface CliWorktreeRow {
+export interface CliAgentRow {
+  paneKey?: string | null
+  address?: string | null
+  orcaSessionId?: string | null
+  parentPaneKey?: string | null
+  state?: string | null
+  agentType?: string | null
+  prompt?: string | null
+  taskTitle?: string | null
+  displayName?: string | null
+  conversationName?: string | null
+  lastAssistantMessage?: string | null
+  toolName?: string | null
+  interrupted?: boolean | null
+  stateStartedAt?: number | null
+  updatedAt?: number | null
+  children?: CliAgentRow[] | null
+  mainAgent?: {
+    state?: string | null
+    outcome?: string | null
+    stateStartedAt?: number | null
+  } | null
+}
+
+export interface CliWorktreeRow {
   workspaceKind?: string
   worktreeId?: string
   repo?: string | null
@@ -33,6 +61,7 @@ interface CliWorktreeRow {
   hostId?: string | null
   unread?: boolean
   lastActivityAt?: number | null
+  agents?: CliAgentRow[] | null
   parent?: {
     selector?: string | null
     address?: { worktree?: string | null } | null
@@ -42,7 +71,7 @@ interface CliWorktreeRow {
   } | null
 }
 
-interface HostWorkspaceRow {
+export interface HostWorkspaceRow {
   id: string
   kind: 'worktree' | 'folder'
   name: string
@@ -63,6 +92,16 @@ interface FocusedContext {
   branch?: string
 }
 
+interface AgentParentContext {
+  botName: string | null
+  worktreeId: string
+  worktreeName: string
+  repo: string
+  branch: string | null
+  path: string
+  isBotHome: boolean
+}
+
 const VALID_TONES = new Set<BoardTone>(['neutral', 'accent', 'success', 'warning', 'danger'])
 const VALID_ICONS = new Set<NonNullable<BotBoardItem['icon']>>([
   'link',
@@ -75,6 +114,7 @@ const VALID_ICONS = new Set<NonNullable<BotBoardItem['icon']>>([
   'activity',
   'star'
 ])
+const MAX_AGENT_DEPTH = 8
 
 function normalizeBranch(branch: string | null | undefined): string | null {
   if (!branch) return null
@@ -92,6 +132,183 @@ function normalizeState(raw: string | null | undefined): WorkspaceState {
     default:
       return 'unknown'
   }
+}
+
+export function normalizeSessionState(raw: string | null | undefined): AgentSessionState {
+  const normalized = (raw || '').trim().toLowerCase()
+  switch (normalized) {
+    case 'working':
+    case 'running':
+      return 'working'
+    case 'permission':
+    case 'blocked':
+    case 'waiting':
+      return 'permission'
+    case 'done':
+    case 'completed':
+    case 'finished':
+      return 'done'
+    case 'idle':
+      return 'idle'
+    case 'active':
+      return 'active'
+    case 'inactive':
+      return 'inactive'
+    default:
+      return 'unknown'
+  }
+}
+
+export function normalizeAgentBucket(raw: string | null | undefined): AgentBucket {
+  const normalized = (raw || '').trim().toLowerCase()
+  if (!normalized) return 'other'
+  if (normalized === 'agy' || normalized.includes('antigravity')) return 'agy'
+  if (normalized.includes('claude')) return 'claude'
+  if (normalized.includes('codex')) return 'codex'
+  return 'other'
+}
+
+export function agentDisplayLabel(raw: string | null | undefined, bucket: AgentBucket): string {
+  if (bucket === 'agy') return 'agy'
+  if (bucket === 'claude') return 'claude'
+  if (bucket === 'codex') return 'codex'
+  const trimmed = (raw || '').trim()
+  return trimmed || 'other'
+}
+
+function cleanOptionalText(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed ? trimmed : null
+}
+
+function cleanTimestamp(raw: number | null | undefined): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null
+}
+
+function truncateSingleLine(text: string, maxLen: number): string {
+  const oneLine = text.replace(/\s+/g, ' ').trim()
+  if (oneLine.length <= maxLen) return oneLine
+  return `${oneLine.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+}
+
+function resolveSessionTitle(
+  row: CliAgentRow,
+  agentLabel: string,
+  id: string
+): string {
+  const direct =
+    cleanOptionalText(row.taskTitle) ||
+    cleanOptionalText(row.displayName) ||
+    cleanOptionalText(row.conversationName)
+  if (direct) return truncateSingleLine(direct, 100)
+
+  const prompt = cleanOptionalText(row.prompt)
+  if (prompt) return truncateSingleLine(prompt, 80)
+
+  const shortId = id.length > 8 ? id.slice(0, 8) : id
+  return `${agentLabel} (${shortId})`
+}
+
+function sortSessions(items: BoardAgentSession[]): BoardAgentSession[] {
+  return [...items].sort((a, b) => {
+    const aTime = a.updatedAt ?? a.stateStartedAt ?? 0
+    const bTime = b.updatedAt ?? b.stateStartedAt ?? 0
+    if (bTime !== aTime) return bTime - aTime
+    return a.id.localeCompare(b.id)
+  })
+}
+
+export function parseAgentRows(
+  rawAgents: CliAgentRow[] | null | undefined,
+  context: AgentParentContext,
+  depth = 0
+): BoardAgentSession[] {
+  if (!Array.isArray(rawAgents) || rawAgents.length === 0 || depth > MAX_AGENT_DEPTH) {
+    return []
+  }
+
+  const parsed: BoardAgentSession[] = []
+  for (let i = 0; i < rawAgents.length; i += 1) {
+    const row = rawAgents[i]
+    if (!row || typeof row !== 'object') continue
+
+    const orcaSessionId = cleanOptionalText(row.orcaSessionId)
+    const address = cleanOptionalText(row.address)
+    const paneKey = cleanOptionalText(row.paneKey)
+    const parentPaneKey = cleanOptionalText(row.parentPaneKey)
+    const id =
+      orcaSessionId || paneKey || address || `${context.worktreeId}#agent-${depth}-${i}`
+
+    const rawAgentType = cleanOptionalText(row.agentType) || 'unknown'
+    const agentBucket = normalizeAgentBucket(rawAgentType)
+    const agentLabel = agentDisplayLabel(rawAgentType, agentBucket)
+    const state = normalizeSessionState(row.state ?? row.mainAgent?.state)
+    const stateStartedAt = cleanTimestamp(row.stateStartedAt ?? row.mainAgent?.stateStartedAt)
+    const updatedAt = cleanTimestamp(row.updatedAt) ?? stateStartedAt
+    const prompt = cleanOptionalText(row.prompt)
+    const lastAssistantMessage = cleanOptionalText(row.lastAssistantMessage)
+    const toolName = cleanOptionalText(row.toolName)
+    const children = parseAgentRows(row.children, context, depth + 1)
+    const subagentCount = children.reduce((sum, child) => sum + 1 + child.subagentCount, 0)
+
+    parsed.push({
+      id,
+      orcaSessionId,
+      address,
+      paneKey,
+      parentPaneKey,
+      agentType: rawAgentType,
+      agentBucket,
+      agentLabel,
+      state,
+      interrupted: Boolean(row.interrupted),
+      title: resolveSessionTitle(row, agentLabel, id),
+      prompt,
+      lastAssistantMessage,
+      toolName,
+      stateStartedAt,
+      updatedAt,
+      subagentCount,
+      children,
+      botName: context.botName,
+      worktreeId: context.worktreeId,
+      worktreeName: context.worktreeName,
+      repo: context.repo,
+      branch: context.branch,
+      path: context.path,
+      isBotHome: context.isBotHome
+    })
+  }
+
+  return sortSessions(parsed)
+}
+
+export function emptySessionStats(): SessionStats {
+  return {
+    total: 0,
+    working: 0,
+    subagents: 0,
+    byBucket: {
+      agy: 0,
+      claude: 0,
+      codex: 0,
+      other: 0
+    }
+  }
+}
+
+export function computeSessionStats(sessions: BoardAgentSession[]): SessionStats {
+  const stats = emptySessionStats()
+  for (const session of sessions) {
+    stats.total += 1
+    if (session.state === 'working' || session.state === 'permission') {
+      stats.working += 1
+    }
+    stats.subagents += session.subagentCount
+    stats.byBucket[session.agentBucket] += 1
+  }
+  return stats
 }
 
 function sortWorktrees(items: BoardWorktree[]): BoardWorktree[] {
@@ -206,19 +423,34 @@ export function buildSnapshotFromCliRows(
     const hostRow = id ? hostById.get(id) : undefined
     const status = hostRow?.status?.state ?? normalizeState(row.status)
     const lastActivityAt = hostRow?.status?.lastActivityAt ?? row.lastActivityAt ?? null
+    const path = row.path || hostRow?.path || ''
+    const homeSessions = parseAgentRows(row.agents, {
+      botName,
+      worktreeId: id || `bot:${botName}`,
+      worktreeName: botName,
+      repo: row.repo || 'Bots',
+      branch: null,
+      path,
+      isBotHome: true
+    })
 
     if (id) botNameByHomeId.set(id, botName)
-    if (!botsByName.has(botName)) {
+    const existing = botsByName.get(botName)
+    if (!existing) {
       botsByName.set(botName, {
         name: botName,
         workspaceId: id,
-        path: row.path || hostRow?.path || null,
+        path: path || null,
         hostId: row.hostId || hostRow?.hostId || 'local',
         status,
         lastActivityAt,
         projects: [],
+        homeSessions,
+        sessionStats: emptySessionStats(),
         config: configsByBot[botName] ?? null
       })
+    } else if (homeSessions.length > 0) {
+      existing.homeSessions = sortSessions([...existing.homeSessions, ...homeSessions])
     }
   }
 
@@ -229,18 +461,6 @@ export function buildSnapshotFromCliRows(
     const id = row.worktreeId || row.path || row.displayName || ''
     if (!id) continue
     const hostRow = hostById.get(id)
-    const item: BoardWorktree = {
-      id,
-      name: row.displayName || hostRow?.name || id,
-      repo: row.repo || hostRow?.project || 'Workspace',
-      branch: normalizeBranch(row.branch ?? hostRow?.branch),
-      path: row.path || hostRow?.path || '',
-      hostId: row.hostId || hostRow?.hostId || 'local',
-      kind: row.workspaceKind === 'folder-workspace' ? 'folder' : 'worktree',
-      status: hostRow?.status?.state ?? normalizeState(row.status),
-      unread: Boolean(hostRow?.status?.unread ?? row.unread),
-      lastActivityAt: hostRow?.status?.lastActivityAt ?? row.lastActivityAt ?? null
-    }
 
     const parentKey =
       row.parent?.selector ||
@@ -248,7 +468,36 @@ export function buildSnapshotFromCliRows(
       row.workspaceLineage?.parentWorkspaceKey ||
       null
     const ownerBot =
-      (row.bot && row.bot.trim()) || (parentKey ? botNameByHomeId.get(parentKey) : undefined)
+      (row.bot && row.bot.trim()) || (parentKey ? botNameByHomeId.get(parentKey) : undefined) || null
+
+    const name = row.displayName || hostRow?.name || id
+    const repo = row.repo || hostRow?.project || 'Workspace'
+    const branch = normalizeBranch(row.branch ?? hostRow?.branch)
+    const path = row.path || hostRow?.path || ''
+
+    const sessions = parseAgentRows(row.agents, {
+      botName: ownerBot,
+      worktreeId: id,
+      worktreeName: name,
+      repo,
+      branch,
+      path,
+      isBotHome: false
+    })
+
+    const item: BoardWorktree = {
+      id,
+      name,
+      repo,
+      branch,
+      path,
+      hostId: row.hostId || hostRow?.hostId || 'local',
+      kind: row.workspaceKind === 'folder-workspace' ? 'folder' : 'worktree',
+      status: hostRow?.status?.state ?? normalizeState(row.status),
+      unread: Boolean(hostRow?.status?.unread ?? row.unread),
+      lastActivityAt: hostRow?.status?.lastActivityAt ?? row.lastActivityAt ?? null,
+      sessions
+    }
 
     if (ownerBot) {
       let group = botsByName.get(ownerBot)
@@ -261,6 +510,8 @@ export function buildSnapshotFromCliRows(
           status: 'unknown',
           lastActivityAt: item.lastActivityAt,
           projects: [],
+          homeSessions: [],
+          sessionStats: emptySessionStats(),
           config: configsByBot[ownerBot] ?? null
         }
         botsByName.set(ownerBot, group)
@@ -272,15 +523,36 @@ export function buildSnapshotFromCliRows(
   }
 
   const bots = [...botsByName.values()]
-    .map((group) => ({ ...group, projects: sortWorktrees(group.projects) }))
+    .map((group) => {
+      const projects = sortWorktrees(group.projects)
+      const homeSessions = sortSessions(group.homeSessions)
+      const botSessions = [...homeSessions, ...projects.flatMap((p) => p.sessions)]
+      return {
+        ...group,
+        projects,
+        homeSessions,
+        sessionStats: computeSessionStats(botSessions)
+      }
+    })
     .sort((a, b) => {
       if (b.projects.length !== a.projects.length) return b.projects.length - a.projects.length
+      if (b.sessionStats.total !== a.sessionStats.total) {
+        return b.sessionStats.total - a.sessionStats.total
+      }
       return a.name.localeCompare(b.name)
     })
 
+  const sortedUnassigned = sortWorktrees(unassigned)
+  const allSessions = sortSessions([
+    ...bots.flatMap((b) => [...b.homeSessions, ...b.projects.flatMap((p) => p.sessions)]),
+    ...sortedUnassigned.flatMap((w) => w.sessions)
+  ])
+
   return {
     bots,
-    unassigned: sortWorktrees(unassigned),
+    unassigned: sortedUnassigned,
+    sessions: allSessions,
+    sessionStats: computeSessionStats(allSessions),
     activeBotName: resolveActiveBotName(bots, focused),
     focusedWorkspaceId: focused?.workspaceId ?? null,
     showUnassigned,
@@ -290,7 +562,7 @@ export function buildSnapshotFromCliRows(
   }
 }
 
-function buildSnapshotFromHostOnly(
+export function buildSnapshotFromHostOnly(
   hostRows: HostWorkspaceRow[],
   showUnassigned: boolean,
   focused: FocusedContext | null,
@@ -315,6 +587,8 @@ function buildSnapshotFromHostOnly(
         status: row.status?.state ?? 'unknown',
         lastActivityAt: row.status?.lastActivityAt ?? null,
         projects: [],
+        homeSessions: [],
+        sessionStats: emptySessionStats(),
         config: configsByBot[row.name] ?? null
       })
     } else {
@@ -328,7 +602,8 @@ function buildSnapshotFromHostOnly(
         kind: row.kind,
         status: row.status?.state ?? 'unknown',
         unread: Boolean(row.status?.unread),
-        lastActivityAt: row.status?.lastActivityAt ?? null
+        lastActivityAt: row.status?.lastActivityAt ?? null,
+        sessions: []
       })
     }
   }
@@ -337,6 +612,8 @@ function buildSnapshotFromHostOnly(
   return {
     bots,
     unassigned: sortWorktrees(unassigned),
+    sessions: [],
+    sessionStats: emptySessionStats(),
     activeBotName: resolveActiveBotName(bots, focused),
     focusedWorkspaceId: focused?.workspaceId ?? null,
     showUnassigned,
@@ -438,6 +715,7 @@ async function resolveOrcaBinary(configuredPath: string): Promise<string> {
 
   const home = homedir()
   const candidates = [
+    join(home, '.orca', 'cli', 'bin', 'orca'),
     join(home, '.local', 'bin', 'orca'),
     join(home, '.orca', 'bin', 'orca'),
     '/opt/homebrew/bin/orca',
@@ -459,6 +737,7 @@ async function resolveOrcaBinary(configuredPath: string): Promise<string> {
 function buildCliEnv(): NodeJS.ProcessEnv {
   const home = homedir()
   const extraPaths = [
+    join(home, '.orca', 'cli', 'bin'),
     join(home, '.local', 'bin'),
     join(home, '.orca', 'bin'),
     '/opt/homebrew/bin',
@@ -483,7 +762,7 @@ async function queryCliWorktrees(
   try {
     const { stdout } = await execFileAsync(bin, args, {
       timeout: 15000,
-      maxBuffer: 4 * 1024 * 1024,
+      maxBuffer: 8 * 1024 * 1024,
       env: buildCliEnv()
     })
     const parsed = JSON.parse(stdout) as {
@@ -525,7 +804,7 @@ export async function collectBoardSnapshot(orca: OrcaWorkerApi): Promise<BoardSn
       warning
     )
   } else {
-    const cliNote = `未能通过 orca CLI 读取 Bot 归属（可在插件设置里填写 Orca CLI 路径）：${cliResult.error}`
+    const cliNote = `未能通过 orca CLI 读取 Bot 归属与 Agent 会话（可在插件设置里填写 Orca CLI 路径）：${cliResult.error}`
     snapshot = buildSnapshotFromHostOnly(
       hostRows,
       settings.showUnassigned,
@@ -557,6 +836,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('board.open', async ({ workspaceId }) => {
     await orca.host.call('workspace.open', { workspaceId })
     return { ok: true }
+  })
+
+  orca.panels.handle('board.focusSession', async ({ workspaceId, paneKey }) => {
+    let focusedTerminal = false
+    if (paneKey && orca.host.has('terminal.focus')) {
+      try {
+        const res = await orca.host.call('terminal.focus', { terminalId: paneKey })
+        focusedTerminal = Boolean(res?.focused)
+      } catch {
+        focusedTerminal = false
+      }
+    }
+    if (!focusedTerminal && workspaceId) {
+      await orca.host.call('workspace.open', { workspaceId })
+    }
+    return { ok: true, focusedTerminal }
   })
 
   orca.events.on('workspace.created', scheduleBroadcast)
