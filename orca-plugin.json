@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-projects-board",
   "name": "Bot Projects Board",
-  "version": "0.3.1",
-  "description": "Right-sidebar dashboard that follows the active Orca bot, shows its attached projects/worktrees and launched Agent Sessions (agy/claude/codex), and supports per-bot custom views and session analysis.",
+  "version": "0.4.0",
+  "description": "Right-sidebar dashboard that follows the active Orca bot, discovers and takes over both Orca-managed and external (agy/claude/codex) sessions, and supports auto/manual session classification, group-by views, and structured JSON analysis export.",
   "repository": "https://github.com/aprilvkuo/bot-projects-board",
   "license": "MIT",
   "engines": {
@@ -40,6 +40,39 @@
         "description": "Include git worktrees that are not attached under any bot in the All Bots tab.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "discoverExternalSessions",
+        "title": "Discover external agy / claude / codex sessions",
+        "description": "Scan local Antigravity (~/.gemini/antigravity-cli), Claude Code (~/.claude/projects), and Codex (~/.codex/sessions) session stores for one-click resume takeover into Orca.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "maxExternalSessions",
+        "title": "Max external sessions per provider",
+        "description": "Maximum number of most-recent external sessions to scan per provider (agy / claude / codex). Defaults to 60.",
+        "type": "string",
+        "default": "60",
+        "placeholder": "60"
+      },
+      {
+        "key": "externalSessionDirs",
+        "title": "External session directories (JSON)",
+        "description": "Optional JSON object overriding local scan roots for external sessions, e.g. {\"agy\": \"~/.gemini/antigravity-cli\", \"claude\": \"~/.claude/projects\", \"codex\": \"~/.codex/sessions\"}.",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "{\"agy\": \"~/.gemini/antigravity-cli\", \"claude\": \"~/.claude/projects\", \"codex\": \"~/.codex/sessions\"}"
+      },
+      {
+        "key": "customCategoriesJson",
+        "title": "Custom session categories (JSON)",
+        "description": "Optional JSON array of custom session categories added alongside built-in categories, e.g. [{\"id\": \"kaggle\", \"label\": \"Kaggle 实验\", \"tone\": \"accent\"}].",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "[{\"id\": \"kaggle\", \"label\": \"Kaggle 实验\", \"tone\": \"accent\"}]"
       },
       {
         "key": "environment",
