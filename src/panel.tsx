@@ -1350,7 +1350,17 @@ function renderSessionInspector(
   )
 }
 
+function uniqueWorktreeAgentBuckets(item: BoardWorktree): AgentBucket[] {
+  const seen = new Set<AgentBucket>()
+  const order: AgentBucket[] = ['agy', 'claude', 'codex', 'other']
+  for (const s of item.sessions) {
+    seen.add(s.agentBucket)
+  }
+  return order.filter((b) => seen.has(b))
+}
+
 function renderWorktreeListItem(item: BoardWorktree, focusedWorkspaceId: string | null) {
+  const agentBuckets = uniqueWorktreeAgentBuckets(item)
   return (
     <ListItem
       title={compactWorktreeTitle(item)}
@@ -1361,9 +1371,9 @@ function renderWorktreeListItem(item: BoardWorktree, focusedWorkspaceId: string 
     >
       <Row gap="xs" align="center">
         <Badge tone={statusTone(item.status)}>{statusLabel(item.status)}</Badge>
-        {item.sessions.length > 0 ? (
-          <Badge tone="neutral">{item.sessions.length} 会话</Badge>
-        ) : null}
+        {agentBuckets.map((bucket) => (
+          <Badge tone={agentBucketTone(bucket)}>{agentBucketLabel(bucket)}</Badge>
+        ))}
       </Row>
     </ListItem>
   )
@@ -1374,11 +1384,6 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
   const isAutoFollowed = data.activeBotName === bot.name
   const showProjects = cfg?.showProjects !== false
   const { uniqueRepoCount, active, idle } = partitionBotWorktrees(bot.projects)
-  const matchedExternalCount = data.sessions.filter(
-    (s) =>
-      s.source === 'external' &&
-      (s.botName === bot.name || s.matchedBotName === bot.name || s.assignedBot === bot.name)
-  ).length
 
   const headerSubtitle =
     cfg?.subtitle ||
@@ -1389,10 +1394,6 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
     ]
       .filter(Boolean)
       .join(' · ')
-
-  const showIdleInline = active.length === 0 && idle.length <= 3
-  const primaryWorktrees = showIdleInline ? idle : active
-  const collapsedIdle = showIdleInline ? [] : idle
 
   return (
     <Stack gap="md">
@@ -1412,25 +1413,35 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
         <Stack gap="xs">
           <Row justify="between" align="center" wrap>
             <Row gap="xs" align="center" wrap>
-              <Badge tone={statusTone(bot.status)}>{statusLabel(bot.status)}</Badge>
-              <Badge tone="neutral">
-                {uniqueRepoCount} 项目 · {bot.projects.length} 工作区
+              <Badge tone={active.length > 0 ? 'accent' : 'neutral'}>
+                {active.length} 活跃
               </Badge>
-              <Badge tone={bot.sessionStats.working > 0 ? 'accent' : 'neutral'}>
-                {bot.sessionStats.total} 个会话
-                {bot.sessionStats.working > 0 ? ` (${bot.sessionStats.working} 运行中)` : ''}
-              </Badge>
+              <Badge tone="neutral">{uniqueRepoCount} 项目</Badge>
+              <Badge tone="neutral">{idle.length} 空闲</Badge>
             </Row>
-            {bot.workspaceId ? (
+            <Row gap="xs" align="center">
               <Button
                 size="xs"
                 variant="ghost"
-                icon="open-external"
-                onPress={() => openWorkspace(bot.workspaceId)}
+                icon="activity"
+                onPress={() => {
+                  set(sessionScope, 'current')
+                  set(activeTab, 'sessions')
+                }}
               >
-                打开 Bot
+                会话 ({bot.sessionStats.total})
               </Button>
-            ) : null}
+              {bot.workspaceId ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="open-external"
+                  onPress={() => openWorkspace(bot.workspaceId)}
+                >
+                  打开 Bot
+                </Button>
+              ) : null}
+            </Row>
           </Row>
 
           {cfg?.metrics && cfg.metrics.length > 0 ? (
@@ -1447,14 +1458,7 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
 
       {showProjects ? (
         <Stack gap="sm">
-          <Row justify="between" align="center">
-            <Heading level={3}>名下项目 ({uniqueRepoCount})</Heading>
-            {bot.projects.length > 0 ? (
-              <Text muted size="xs">
-                {active.length} 活跃 / {bot.projects.length} 工作区
-              </Text>
-            ) : null}
-          </Row>
+          <Heading level={3}>活跃工作区 ({active.length})</Heading>
 
           {bot.projects.length === 0 ? (
             <EmptyState
@@ -1464,24 +1468,24 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
             />
           ) : (
             <Stack gap="sm">
-              {primaryWorktrees.length > 0 ? (
-                <List label={showIdleInline ? `${bot.name} 名下项目` : `${bot.name} 活跃工作区`}>
-                  {primaryWorktrees.map((item) =>
-                    renderWorktreeListItem(item, data.focusedWorkspaceId)
-                  )}
+              {active.length > 0 ? (
+                <List label={`${bot.name} 活跃工作区`}>
+                  {active.map((item) => renderWorktreeListItem(item, data.focusedWorkspaceId))}
                 </List>
-              ) : null}
+              ) : (
+                <Text muted size="xs">
+                  当前暂无活跃工作区，可在下方展开空闲 / 历史工作区。
+                </Text>
+              )}
 
-              {collapsedIdle.length > 0 ? (
+              {idle.length > 0 ? (
                 <Collapsible
-                  title={`空闲/历史工作区 (${collapsedIdle.length})`}
-                  description="点击展开查看空闲或已完成的历史 worktree"
+                  title={`空闲 / 历史工作区 (${idle.length})`}
+                  description="空闲或已完成的历史 worktree"
                   defaultOpen={false}
                 >
                   <List label={`${bot.name} 空闲与历史工作区`}>
-                    {collapsedIdle.map((item) =>
-                      renderWorktreeListItem(item, data.focusedWorkspaceId)
-                    )}
+                    {idle.map((item) => renderWorktreeListItem(item, data.focusedWorkspaceId))}
                   </List>
                 </Collapsible>
               ) : null}
@@ -1489,40 +1493,6 @@ function renderSingleBotView(data: BoardSnapshot, bot: BotGroup) {
           )}
         </Stack>
       ) : null}
-
-      <Card
-        title="Agent 会话概览"
-        description={
-          formatBucketBreakdown(bot.sessionStats) || '详细会话列表、分类与接管请在「会话分析」查看'
-        }
-      >
-        <Stack gap="xs">
-          <Row justify="between" align="center" wrap>
-            <Row gap="xs" align="center" wrap>
-              {renderBucketBadges(bot.sessionStats)}
-              {matchedExternalCount > 0 ? (
-                <Badge tone="warning">外部待接管: {matchedExternalCount}</Badge>
-              ) : null}
-              {bot.sessionStats.total === 0 && matchedExternalCount === 0 ? (
-                <Text muted size="xs">
-                  暂无活跃 Agent 会话
-                </Text>
-              ) : null}
-            </Row>
-            <Button
-              size="xs"
-              variant="outline"
-              icon="activity"
-              onPress={() => {
-                set(sessionScope, 'current')
-                set(activeTab, 'sessions')
-              }}
-            >
-              打开会话视图
-            </Button>
-          </Row>
-        </Stack>
-      </Card>
 
       {cfg?.sections && cfg.sections.length > 0
         ? cfg.sections.map((section) => (

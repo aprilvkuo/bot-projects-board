@@ -299,7 +299,7 @@ const sampleSnapshot: BoardSnapshot = {
   updatedAt: now
 }
 
-test('auto-follows active bot, shows unique project count, avoids inline session clutter, and navigates to Sessions tab', async () => {
+test('Option A minimal layout: compact header strip, active worktrees with agent tags, no inline session clutter', async () => {
   const opened: string[] = []
   const host = mockHost({
     requests: {
@@ -313,20 +313,21 @@ test('auto-follows active bot, shows unique project count, avoids inline session
 
   const view = await mount(panel, { host })
   assert.ok(view.find({ text: 'RSI Kaggle 看板' }))
-  assert.ok(view.find({ text: '名下项目 (1)' }))
+  assert.ok(view.find({ text: '1 活跃' }))
+  assert.ok(view.find({ text: '1 项目' }))
+  assert.ok(view.find({ text: '0 空闲' }))
+  assert.ok(view.find({ text: '活跃工作区 (1)' }))
   assert.ok(view.find({ text: 'kaggle-auto' }))
-  assert.ok(view.find({ text: '3 个会话' }))
-  assert.ok(view.find({ text: 'agy: 1' }))
-  assert.ok(view.find({ text: 'claude: 1' }))
-  assert.ok(view.find({ text: 'codex: 1' }))
-  // Detailed inline session items are kept out of Current Bot view to avoid clutter & height jitter
+  // Compact agent tags shown on the active worktree row, without dumping full inline session lists
+  assert.ok(view.find({ text: 'claude', type: 'Badge' }))
+  assert.ok(view.find({ text: 'codex', type: 'Badge' }))
   assert.equal(view.find({ text: '[claude] Train GBDT baseline' }), null)
 
   await view.press({ text: 'kaggle-auto' })
   assert.deepEqual(opened, ['repo::/tmp/kaggle-auto'])
 
-  // Quick button jumps directly to Sessions tab
-  await view.press({ text: '打开会话视图', type: 'Button' })
+  // Compact header button jumps directly to Sessions tab
+  await view.press({ text: '会话 (3)', type: 'Button' })
   assert.ok(view.find({ text: '会话分布汇总' }))
 
   assert.deepEqual(view.errors, [])
@@ -334,7 +335,7 @@ test('auto-follows active bot, shows unique project count, avoids inline session
   await view.unmount()
 })
 
-test('groups multi-worktree bot by unique repos and collapses idle/historical worktrees by default', async () => {
+test('Option A separates active worktrees from collapsed idle/historical worktrees and counts unique repos', async () => {
   const multiWorktrees: BoardWorktree[] = [
     {
       id: 'wt-takeover',
@@ -444,12 +445,14 @@ test('groups multi-worktree bot by unique repos and collapses idle/historical wo
   })
 
   const view = await mount(panel, { host })
-  // Shows unique repo count (2) instead of flat 5 worktrees
-  assert.ok(view.find({ text: '名下项目 (2)' }))
-  assert.ok(view.find({ text: '2 活跃 / 5 工作区' }))
+  // Compact 1-row summary strip: active count, unique repo count (2, NOT 5), idle count
+  assert.ok(view.find({ text: '2 活跃' }))
+  assert.ok(view.find({ text: '2 项目' }))
+  assert.ok(view.find({ text: '3 空闲' }))
+  assert.ok(view.find({ text: '活跃工作区 (2)' }))
   assert.ok(view.find({ text: 'bot-projects-board / session-takeover' }))
   assert.ok(view.find({ text: 'system_dashboard / litellm-admin-lan' }))
-  const idleCollapsible: any = view.find({ text: '空闲/历史工作区 (3)', type: 'Collapsible' })
+  const idleCollapsible: any = view.find({ text: '空闲 / 历史工作区 (3)', type: 'Collapsible' })
   assert.ok(idleCollapsible)
   assert.equal(idleCollapsible.props.defaultOpen, false)
 
@@ -686,7 +689,9 @@ test('renders gracefully in host-only fallback mode with no sessions', async () 
 
   const view = await mount(panel, { host })
   assert.ok(view.find({ text: 'rsi-kaggle' }))
-  assert.ok(view.find({ text: '0 个会话' }))
+  assert.ok(view.find({ text: '0 活跃' }))
+  assert.ok(view.find({ text: '0 项目' }))
+  assert.ok(view.find({ text: '0 空闲' }))
   assert.ok(view.find({ text: '未能通过 orca CLI 读取 Bot 归属与 Agent 会话' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
