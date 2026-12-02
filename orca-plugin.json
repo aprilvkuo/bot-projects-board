@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-projects-board",
   "name": "Bot Projects Board",
-  "version": "0.1.0",
-  "description": "Right-sidebar dashboard showing each Orca bot and the projects/worktrees attached under it.",
+  "version": "0.2.0",
+  "description": "Right-sidebar dashboard that follows the active Orca bot, shows its attached projects/worktrees, and supports per-bot custom views.",
   "repository": "https://github.com/aprilvkuo/bot-projects-board",
   "license": "MIT",
   "engines": {
@@ -37,7 +37,7 @@
       {
         "key": "showUnassigned",
         "title": "Show unassigned workspaces",
-        "description": "Include git worktrees that are not attached under any bot.",
+        "description": "Include git worktrees that are not attached under any bot in the All Bots tab.",
         "type": "boolean",
         "default": true
       },
@@ -56,6 +56,15 @@
         "type": "string",
         "default": "",
         "placeholder": "orca"
+      },
+      {
+        "key": "botConfigsJson",
+        "title": "Per-bot custom board config (JSON)",
+        "description": "Optional JSON object keyed by bot name to customize each bot's dashboard (title, subtitle, metrics, sections). Local bots can also use <bot-home>/board.json.",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "{\"rsi-kaggle\": {\"title\": \"RSI Kaggle 看板\", \"metrics\": [{\"label\": \"主项目\", \"value\": \"kaggle-auto\", \"tone\": \"accent\"}]}}"
       }
     ]
   },

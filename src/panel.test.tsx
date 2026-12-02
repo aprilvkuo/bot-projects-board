@@ -7,6 +7,7 @@ const sampleSnapshot: BoardSnapshot = {
     {
       name: 'rsi-kaggle',
       workspaceId: 'folder:bot-rsi',
+      path: '/tmp/.orca/bots/rsi-kaggle',
       hostId: 'local',
       status: 'working',
       lastActivityAt: Date.now(),
@@ -23,17 +24,24 @@ const sampleSnapshot: BoardSnapshot = {
           unread: false,
           lastActivityAt: Date.now()
         }
-      ]
+      ],
+      config: {
+        title: 'RSI Kaggle 看板',
+        subtitle: 'Kaggle 竞赛自动化',
+        metrics: [{ label: '主项目', value: 'kaggle-auto', tone: 'accent' }]
+      }
     }
   ],
   unassigned: [],
+  activeBotName: 'rsi-kaggle',
+  focusedWorkspaceId: 'folder:bot-rsi',
   showUnassigned: true,
   source: 'cli+host',
   note: null,
   updatedAt: Date.now()
 }
 
-test('renders bots and attached projects and opens workspace on click', async () => {
+test('auto-follows active bot and renders custom title and projects', async () => {
   const opened: string[] = []
   const host = mockHost({
     requests: {
@@ -46,7 +54,7 @@ test('renders bots and attached projects and opens workspace on click', async ()
   })
 
   const view = await mount(panel, { host })
-  assert.ok(view.find({ text: 'Bot 项目看板' }))
+  assert.ok(view.find({ text: 'RSI Kaggle 看板' }))
   assert.ok(view.find({ text: 'kaggle-auto' }))
 
   await view.press({ text: 'kaggle-auto' })

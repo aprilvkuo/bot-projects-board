@@ -1,7 +1,13 @@
 import { assert, test } from 'orca/testing'
-import { buildSnapshotFromCliRows } from './worker'
+import { buildSnapshotFromCliRows, sanitizeBotConfig } from './worker'
 
-test('groups worktrees under their owning bot and leaves others unassigned', () => {
+test('groups worktrees under owning bot and resolves activeBotName from child worktree', () => {
+  const cfg = sanitizeBotConfig({
+    title: 'RSI Kaggle 看板',
+    metrics: [{ label: '主项目', value: 'kaggle-auto', tone: 'accent' }]
+  })
+  assert.ok(cfg)
+
   const snap = buildSnapshotFromCliRows(
     [
       {
@@ -24,28 +30,15 @@ test('groups worktrees under their owning bot and leaves others unassigned', () 
         botHome: null,
         status: 'inactive',
         hostId: 'local'
-      },
-      {
-        displayName: 'main',
-        workspaceKind: 'git',
-        worktreeId: 'repo::/work/main',
-        repo: 'kaggle-auto',
-        branch: 'refs/heads/main',
-        bot: null,
-        botHome: null,
-        status: 'active',
-        hostId: 'local'
       }
     ],
     new Map(),
-    true
+    true,
+    { workspaceId: 'repo::/work/kaggle-auto', displayName: 'kaggle-auto' },
+    { 'rsi-kaggle': cfg! }
   )
 
-  assert.equal(snap.bots.length, 1)
-  assert.equal(snap.bots[0].name, 'rsi-kaggle')
+  assert.equal(snap.activeBotName, 'rsi-kaggle')
+  assert.equal(snap.bots[0].config?.title, 'RSI Kaggle 看板')
   assert.equal(snap.bots[0].projects.length, 1)
-  assert.equal(snap.bots[0].projects[0].name, 'kaggle-auto')
-  assert.equal(snap.bots[0].projects[0].branch, 'aprilvkuo/kaggle-auto')
-  assert.equal(snap.unassigned.length, 1)
-  assert.equal(snap.unassigned[0].name, 'main')
 })

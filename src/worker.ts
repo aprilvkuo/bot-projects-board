@@ -1,9 +1,21 @@
-// Worker for Bot Projects Board: combines Orca host workspace.list with `orca worktree ps --json`
-// so the right-sidebar panel shows each bot and the exact projects/worktrees attached under it.
+// Worker for Bot Projects Board: combines Orca host workspace.list / workspace.readContext
+// with `orca worktree ps --json` and per-bot board configs (board.json or plugin settings).
 import { execFile } from 'node:child_process'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { BoardSnapshot, BoardWorktree, BotGroup, WorkspaceState } from './protocol'
+import type {
+  BoardSnapshot,
+  BoardTone,
+  BoardWorktree,
+  BotBoardConfig,
+  BotBoardItem,
+  BotBoardMetric,
+  BotBoardSection,
+  BotGroup,
+  WorkspaceState
+} from './protocol'
 
 const execFileAsync = promisify(execFile)
 
@@ -44,6 +56,25 @@ interface HostWorkspaceRow {
   }
 }
 
+interface FocusedContext {
+  workspaceId?: string
+  displayName?: string
+  branch?: string
+}
+
+const VALID_TONES = new Set<BoardTone>(['neutral', 'accent', 'success', 'warning', 'danger'])
+const VALID_ICONS = new Set<NonNullable<BotBoardItem['icon']>>([
+  'link',
+  'folder',
+  'branch',
+  'terminal',
+  'file',
+  'bot',
+  'rocket',
+  'activity',
+  'star'
+])
+
 function normalizeBranch(branch: string | null | undefined): string | null {
   if (!branch) return null
   return branch.replace(/^refs\/heads\//, '')
@@ -70,16 +101,102 @@ function sortWorktrees(items: BoardWorktree[]): BoardWorktree[] {
   })
 }
 
+export function sanitizeBotConfig(raw: unknown): BotBoardConfig | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const cfg: BotBoardConfig = {}
+
+  if (typeof obj.title === 'string' && obj.title.trim()) cfg.title = obj.title.trim()
+  if (typeof obj.subtitle === 'string' && obj.subtitle.trim()) cfg.subtitle = obj.subtitle.trim()
+  if (typeof obj.showProjects === 'boolean') cfg.showProjects = obj.showProjects
+
+  if (Array.isArray(obj.metrics)) {
+    const metrics: BotBoardMetric[] = []
+    for (const m of obj.metrics) {
+      if (!m || typeof m !== 'object') continue
+      const row = m as Record<string, unknown>
+      if (typeof row.label !== 'string' || typeof row.value !== 'string') continue
+      const tone =
+        typeof row.tone === 'string' && VALID_TONES.has(row.tone as BoardTone)
+          ? (row.tone as BoardTone)
+          : undefined
+      metrics.push({ label: row.label, value: row.value, tone })
+    }
+    if (metrics.length > 0) cfg.metrics = metrics
+  }
+
+  if (Array.isArray(obj.sections)) {
+    const sections: BotBoardSection[] = []
+    for (const s of obj.sections) {
+      if (!s || typeof s !== 'object') continue
+      const sec = s as Record<string, unknown>
+      if (typeof sec.title !== 'string' || !Array.isArray(sec.items)) continue
+      const items: BotBoardItem[] = []
+      for (const it of sec.items) {
+        if (!it || typeof it !== 'object') continue
+        const item = it as Record<string, unknown>
+        if (typeof item.title !== 'string' || !item.title.trim()) continue
+        items.push({
+          title: item.title.trim(),
+          description: typeof item.description === 'string' ? item.description : undefined,
+          url: typeof item.url === 'string' && item.url.trim() ? item.url.trim() : undefined,
+          workspaceId:
+            typeof item.workspaceId === 'string' && item.workspaceId.trim()
+              ? item.workspaceId.trim()
+              : undefined,
+          icon:
+            typeof item.icon === 'string' &&
+            VALID_ICONS.has(item.icon as NonNullable<BotBoardItem['icon']>)
+              ? (item.icon as NonNullable<BotBoardItem['icon']>)
+              : undefined
+        })
+      }
+      sections.push({
+        title: sec.title,
+        description: typeof sec.description === 'string' ? sec.description : undefined,
+        items
+      })
+    }
+    if (sections.length > 0) cfg.sections = sections
+  }
+
+  return Object.keys(cfg).length > 0 ? cfg : null
+}
+
+export function resolveActiveBotName(
+  bots: BotGroup[],
+  focused: FocusedContext | null
+): string | null {
+  if (!focused) return null
+  const focusedId = focused.workspaceId?.trim() || null
+  const focusedName = focused.displayName?.trim() || null
+
+  if (focusedId) {
+    for (const bot of bots) {
+      if (bot.workspaceId === focusedId) return bot.name
+      if (bot.projects.some((p) => p.id === focusedId)) return bot.name
+    }
+  }
+  if (focusedName) {
+    for (const bot of bots) {
+      if (bot.name === focusedName) return bot.name
+      if (bot.projects.some((p) => p.name === focusedName)) return bot.name
+    }
+  }
+  return null
+}
+
 export function buildSnapshotFromCliRows(
   rows: CliWorktreeRow[],
   hostById: Map<string, HostWorkspaceRow>,
   showUnassigned: boolean,
+  focused: FocusedContext | null = null,
+  configsByBot: Record<string, BotBoardConfig> = {},
   note: string | null = null
 ): BoardSnapshot {
   const botsByName = new Map<string, BotGroup>()
   const botNameByHomeId = new Map<string, string>()
 
-  // Pass 1: collect all bot homes (including bots that have 0 attached projects).
   for (const row of rows) {
     if (!row.botHome) continue
     const botName = (row.bot || row.displayName || '').trim()
@@ -94,17 +211,18 @@ export function buildSnapshotFromCliRows(
       botsByName.set(botName, {
         name: botName,
         workspaceId: id,
+        path: row.path || hostRow?.path || null,
         hostId: row.hostId || hostRow?.hostId || 'local',
         status,
         lastActivityAt,
-        projects: []
+        projects: [],
+        config: configsByBot[botName] ?? null
       })
     }
   }
 
   const unassigned: BoardWorktree[] = []
 
-  // Pass 2: assign non-botHome worktrees to their owning bot or unassigned.
   for (const row of rows) {
     if (row.botHome) continue
     const id = row.worktreeId || row.path || row.displayName || ''
@@ -128,7 +246,8 @@ export function buildSnapshotFromCliRows(
       row.parent?.address?.worktree ||
       row.workspaceLineage?.parentWorkspaceKey ||
       null
-    const ownerBot = (row.bot && row.bot.trim()) || (parentKey ? botNameByHomeId.get(parentKey) : undefined)
+    const ownerBot =
+      (row.bot && row.bot.trim()) || (parentKey ? botNameByHomeId.get(parentKey) : undefined)
 
     if (ownerBot) {
       let group = botsByName.get(ownerBot)
@@ -136,10 +255,12 @@ export function buildSnapshotFromCliRows(
         group = {
           name: ownerBot,
           workspaceId: parentKey,
+          path: null,
           hostId: item.hostId,
           status: 'unknown',
           lastActivityAt: item.lastActivityAt,
-          projects: []
+          projects: [],
+          config: configsByBot[ownerBot] ?? null
         }
         botsByName.set(ownerBot, group)
       }
@@ -159,6 +280,8 @@ export function buildSnapshotFromCliRows(
   return {
     bots,
     unassigned: sortWorktrees(unassigned),
+    activeBotName: resolveActiveBotName(bots, focused),
+    focusedWorkspaceId: focused?.workspaceId ?? null,
     showUnassigned,
     source: 'cli+host',
     note,
@@ -169,6 +292,8 @@ export function buildSnapshotFromCliRows(
 function buildSnapshotFromHostOnly(
   hostRows: HostWorkspaceRow[],
   showUnassigned: boolean,
+  focused: FocusedContext | null,
+  configsByBot: Record<string, BotBoardConfig>,
   note: string
 ): BoardSnapshot {
   const bots: BotGroup[] = []
@@ -177,15 +302,19 @@ function buildSnapshotFromHostOnly(
   for (const row of hostRows) {
     const isBotHome =
       row.kind === 'folder' &&
-      (row.project === 'Bots' || row.path.includes('/.orca/bots/') || row.path.includes('\\.orca\\bots\\'))
+      (row.project === 'Bots' ||
+        row.path.includes('/.orca/bots/') ||
+        row.path.includes('\\.orca\\bots\\'))
     if (isBotHome) {
       bots.push({
         name: row.name,
         workspaceId: row.id,
+        path: row.path,
         hostId: row.hostId || 'local',
         status: row.status?.state ?? 'unknown',
         lastActivityAt: row.status?.lastActivityAt ?? null,
-        projects: []
+        projects: [],
+        config: configsByBot[row.name] ?? null
       })
     } else {
       unassigned.push({
@@ -207,6 +336,8 @@ function buildSnapshotFromHostOnly(
   return {
     bots,
     unassigned: sortWorktrees(unassigned),
+    activeBotName: resolveActiveBotName(bots, focused),
+    focusedWorkspaceId: focused?.workspaceId ?? null,
     showUnassigned,
     source: 'host-only',
     note,
@@ -214,24 +345,71 @@ function buildSnapshotFromHostOnly(
   }
 }
 
+async function readLocalBotBoardJson(botPath: string | null): Promise<BotBoardConfig | null> {
+  if (!botPath) return null
+  try {
+    const raw = await readFile(join(botPath, 'board.json'), 'utf8')
+    return sanitizeBotConfig(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
+async function enrichLocalBotConfigs(bots: BotGroup[]): Promise<void> {
+  await Promise.all(
+    bots.map(async (bot) => {
+      if (bot.hostId !== 'local' || !bot.path) return
+      const fileConfig = await readLocalBotBoardJson(bot.path)
+      if (!fileConfig) return
+      // Settings config overrides file config field-by-field if both exist.
+      bot.config = bot.config ? { ...fileConfig, ...bot.config } : fileConfig
+    })
+  )
+}
+
+function parseSettingsBotConfigs(raw: string): {
+  configs: Record<string, BotBoardConfig>
+  warning: string | null
+} {
+  if (!raw.trim()) return { configs: {}, warning: null }
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { configs: {}, warning: '插件设置中的 Per-bot custom board config 必须是 JSON 对象。' }
+    }
+    const configs: Record<string, BotBoardConfig> = {}
+    for (const [botName, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const cfg = sanitizeBotConfig(value)
+      if (cfg) configs[botName] = cfg
+    }
+    return { configs, warning: null }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return { configs: {}, warning: `Per-bot custom board config JSON 解析失败：${msg}` }
+  }
+}
+
 async function readSettings(orca: OrcaWorkerApi): Promise<{
   showUnassigned: boolean
   environment: string
   orcaCliPath: string
+  botConfigsJson: string
 }> {
   try {
-    const [showUnassigned, environment, orcaCliPath] = await Promise.all([
+    const [showUnassigned, environment, orcaCliPath, botConfigsJson] = await Promise.all([
       orca.settings.get('showUnassigned'),
       orca.settings.get('environment'),
-      orca.settings.get('orcaCliPath')
+      orca.settings.get('orcaCliPath'),
+      orca.settings.get('botConfigsJson')
     ])
     return {
       showUnassigned: typeof showUnassigned === 'boolean' ? showUnassigned : true,
       environment: typeof environment === 'string' ? environment.trim() : '',
-      orcaCliPath: typeof orcaCliPath === 'string' ? orcaCliPath.trim() : ''
+      orcaCliPath: typeof orcaCliPath === 'string' ? orcaCliPath.trim() : '',
+      botConfigsJson: typeof botConfigsJson === 'string' ? botConfigsJson : ''
     }
   } catch {
-    return { showUnassigned: true, environment: '', orcaCliPath: '' }
+    return { showUnassigned: true, environment: '', orcaCliPath: '', botConfigsJson: '' }
   }
 }
 
@@ -241,6 +419,15 @@ async function loadHostWorkspaces(orca: OrcaWorkerApi): Promise<HostWorkspaceRow
     return Array.isArray(res?.workspaces) ? (res.workspaces as HostWorkspaceRow[]) : []
   } catch {
     return []
+  }
+}
+
+async function loadFocusedContext(orca: OrcaWorkerApi): Promise<FocusedContext | null> {
+  try {
+    const ctx = await orca.host.call('workspace.readContext')
+    return ctx ? (ctx as FocusedContext) : null
+  } catch {
+    return null
   }
 }
 
@@ -275,19 +462,37 @@ async function queryCliWorktrees(
 
 export async function collectBoardSnapshot(orca: OrcaWorkerApi): Promise<BoardSnapshot> {
   const settings = await readSettings(orca)
-  const hostRows = await loadHostWorkspaces(orca)
+  const { configs, warning } = parseSettingsBotConfigs(settings.botConfigsJson)
+  const [hostRows, focused] = await Promise.all([
+    loadHostWorkspaces(orca),
+    loadFocusedContext(orca)
+  ])
   const hostById = new Map<string, HostWorkspaceRow>(hostRows.map((w) => [w.id, w]))
 
   const cliResult = await queryCliWorktrees(settings.orcaCliPath, settings.environment)
+  let snapshot: BoardSnapshot
   if ('rows' in cliResult) {
-    return buildSnapshotFromCliRows(cliResult.rows, hostById, settings.showUnassigned)
+    snapshot = buildSnapshotFromCliRows(
+      cliResult.rows,
+      hostById,
+      settings.showUnassigned,
+      focused,
+      configs,
+      warning
+    )
+  } else {
+    const cliNote = `未能通过 orca CLI 读取 Bot 归属（可在插件设置里填写 Orca CLI 路径）：${cliResult.error}`
+    snapshot = buildSnapshotFromHostOnly(
+      hostRows,
+      settings.showUnassigned,
+      focused,
+      configs,
+      warning ? `${warning}；${cliNote}` : cliNote
+    )
   }
 
-  return buildSnapshotFromHostOnly(
-    hostRows,
-    settings.showUnassigned,
-    `未能通过 orca CLI 读取 Bot 归属（可在插件设置里填写 Orca CLI 路径）：${cliResult.error}`
-  )
+  await enrichLocalBotConfigs(snapshot.bots)
+  return snapshot
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -300,7 +505,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       void collectBoardSnapshot(orca).then((snapshot) => {
         orca.panels.post('board.updated', snapshot)
       })
-    }, 350)
+    }, 250)
   }
 
   orca.panels.handle('board.get', async () => collectBoardSnapshot(orca))
