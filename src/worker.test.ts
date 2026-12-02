@@ -959,3 +959,101 @@ test('worker handlers execute focusSession, takeoverWorktree, takeoverSession, t
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('board.get returns fast bootstrap snapshot when CLI is slow and hydrates via board.updated', async () => {
+  const handlers = new Map<string, (input: any) => Promise<any>>()
+  const broadcasts: any[] = []
+  let cliCount = 0
+
+  const fakeApi: any = {
+    panels: {
+      handle(name: string, fn: (input: any) => Promise<any>) {
+        handlers.set(name, fn)
+      },
+      post(event: string, payload: any) {
+        broadcasts.push({ event, payload })
+      }
+    },
+    host: {
+      has() {
+        return false
+      },
+      async call(method: string) {
+        if (method === 'workspace.list') {
+          return {
+            workspaces: [
+              {
+                id: 'folder:bot-fast',
+                kind: 'folder',
+                name: 'fast-bot',
+                project: 'Bots',
+                path: '/tmp/.orca/bots/fast-bot',
+                branch: null,
+                hostId: 'local'
+              }
+            ]
+          }
+        }
+        return null
+      }
+    },
+    events: { on() {} },
+    settings: {
+      async get(key: string) {
+        if (key === 'discoverExternalSessions') return false
+        if (key === 'showUnassigned') return true
+        return ''
+      },
+      onDidChange() {}
+    }
+  }
+
+  activate(fakeApi, {
+    bootstrapWaitMs: 30,
+    cliRunner: async (_bin, args) => {
+      cliCount += 1
+      await new Promise((r) => setTimeout(r, 120))
+      if (args[0] === 'environment') {
+        return { stdout: JSON.stringify({ ok: true, result: { environments: [] } }), stderr: '' }
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            worktrees: [
+              {
+                displayName: 'fast-bot',
+                workspaceKind: 'folder-workspace',
+                worktreeId: 'folder:bot-fast',
+                repo: 'Bots',
+                bot: 'fast-bot',
+                botHome: true,
+                status: 'active',
+                hostId: 'local'
+              }
+            ]
+          }
+        }),
+        stderr: ''
+      }
+    }
+  })
+
+  const t0 = Date.now()
+  const first = await handlers.get('board.get')!(undefined)
+  const elapsed = Date.now() - t0
+  // Returned fast host-only bootstrap well before the 120ms slow CLI finished
+  assert.equal(first.source, 'host-only')
+  assert.equal(first.bots[0].name, 'fast-bot')
+  assert.ok(elapsed < 110)
+
+  // Wait for background hydration to finish and push board.updated
+  await new Promise((r) => setTimeout(r, 160))
+  assert.ok(broadcasts.some((b) => b.event === 'board.updated' && b.payload.source === 'cli+host'))
+
+  // Warm board.get returns cached cli+host snapshot immediately without another CLI call
+  const prevCliCount = cliCount
+  const second = await handlers.get('board.get')!(undefined)
+  assert.equal(second.source, 'cli+host')
+  assert.equal(cliCount, prevCliCount)
+})

@@ -128,13 +128,15 @@ export interface SessionMetaStore {
 export type CliRunner = (
   bin: string,
   args: string[],
-  opts: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv }
+  opts: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv; killSignal?: string | number }
 ) => Promise<{ stdout: string; stderr: string }>
 
 export interface WorkerRuntimeDeps {
   cliRunner?: CliRunner
   sessionMetaPath?: string
   externalDirs?: ExternalSessionDirConfig
+  bootstrapWaitMs?: number
+  skipExternalCache?: boolean
 }
 
 interface FocusedContext {
@@ -179,6 +181,45 @@ const MAX_AGENT_DEPTH = 8
 const DEFAULT_MAX_EXTERNAL_SESSIONS = 60
 const MAX_EXTERNAL_SESSIONS_CAP = 200
 const STAT_CONCURRENCY = 64
+const MAX_CODEX_SCAN_FILES = 2000
+const EXTERNAL_PROVIDER_TIMEOUT_MS = 2500
+const EXTERNAL_CACHE_TTL_MS = 30_000
+const SAVED_ENVS_CACHE_TTL_MS = 60_000
+const SAVED_ENVS_TIMEOUT_MS = 3500
+const WORKTREE_PS_TIMEOUT_MS = 5000
+const HOST_RPC_TIMEOUT_MS = 3000
+const DEFAULT_BOOTSTRAP_WAIT_MS = 1500
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout(fallback), ms)
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+let externalCache: {
+  key: string
+  expiresAt: number
+  sessions: DiscoveredExternalSession[]
+} | null = null
+
+let savedEnvsCache: {
+  bin: string
+  expiresAt: number
+  envs: { id: string; label: string }[]
+} | null = null
+
+export function clearWorkerCaches(): void {
+  externalCache = null
+  savedEnvsCache = null
+}
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const EMBEDDED_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9._:-]{2,128}$/
@@ -1457,21 +1498,25 @@ export async function discoverClaudeSessions(
 ): Promise<DiscoveredExternalSession[]> {
   const candidates: string[] = []
   try {
-    const projectDirs = await readdir(claudeProjectsDir, { withFileTypes: true })
-    for (const dir of projectDirs) {
-      if (!dir.isDirectory()) continue
+    const projectDirs = (await readdir(claudeProjectsDir, { withFileTypes: true })).filter((d) =>
+      d.isDirectory()
+    )
+    const nested = await mapBatched(projectDirs, 32, async (dir) => {
       const subPath = join(claudeProjectsDir, dir.name)
+      const out: string[] = []
       try {
         const files = await readdir(subPath, { withFileTypes: true })
         for (const file of files) {
           if (!file.isFile() || !file.name.endsWith('.jsonl')) continue
           if (file.name.startsWith('agent-')) continue
-          candidates.push(join(subPath, file.name))
+          out.push(join(subPath, file.name))
         }
       } catch {
         // skip unreadable subdir
       }
-    }
+      return out
+    })
+    for (const list of nested) candidates.push(...list)
   } catch {
     return []
   }
@@ -1566,10 +1611,13 @@ async function collectCodexRolloutFiles(
   depth: number,
   out: string[]
 ): Promise<void> {
-  if (depth > 4) return
+  if (depth > 4 || out.length >= MAX_CODEX_SCAN_FILES) return
   try {
     const entries = await readdir(dir, { withFileTypes: true })
-    for (const entry of entries) {
+    // Prefer newest date folders (YYYY/MM/DD) first when hitting the scan cap
+    const sorted = [...entries].sort((a, b) => b.name.localeCompare(a.name))
+    for (const entry of sorted) {
+      if (out.length >= MAX_CODEX_SCAN_FILES) return
       const fullPath = join(dir, entry.name)
       if (entry.isDirectory()) {
         await collectCodexRolloutFiles(fullPath, depth + 1, out)
@@ -1674,6 +1722,7 @@ export async function discoverExternalSessions(opts?: {
   enabled?: boolean
   maxPerProvider?: number
   dirs?: ExternalSessionDirConfig
+  useCache?: boolean
 }): Promise<DiscoveredExternalSession[]> {
   if (opts?.enabled === false) return []
   const maxPerProvider = Math.max(
@@ -1684,14 +1733,27 @@ export async function discoverExternalSessions(opts?: {
   const agyDir = opts?.dirs?.agy || join(home, '.gemini', 'antigravity-cli')
   const claudeDir = opts?.dirs?.claude || join(home, '.claude', 'projects')
   const codexDir = opts?.dirs?.codex || join(home, '.codex', 'sessions')
+  const cacheKey = `${maxPerProvider}|${agyDir}|${claudeDir}|${codexDir}`
+
+  if (opts?.useCache && externalCache && externalCache.key === cacheKey && Date.now() < externalCache.expiresAt) {
+    return externalCache.sessions
+  }
 
   const [agy, claude, codex] = await Promise.all([
-    discoverAgySessions(agyDir, maxPerProvider),
-    discoverClaudeSessions(claudeDir, maxPerProvider),
-    discoverCodexSessions(codexDir, maxPerProvider)
+    withTimeout(discoverAgySessions(agyDir, maxPerProvider), EXTERNAL_PROVIDER_TIMEOUT_MS, []),
+    withTimeout(discoverClaudeSessions(claudeDir, maxPerProvider), EXTERNAL_PROVIDER_TIMEOUT_MS, []),
+    withTimeout(discoverCodexSessions(codexDir, maxPerProvider), EXTERNAL_PROVIDER_TIMEOUT_MS, [])
   ])
 
-  return [...agy, ...claude, ...codex].sort((a, b) => b.updatedAt - a.updatedAt)
+  const merged = [...agy, ...claude, ...codex].sort((a, b) => b.updatedAt - a.updatedAt)
+  if (opts?.useCache) {
+    externalCache = {
+      key: cacheKey,
+      expiresAt: Date.now() + EXTERNAL_CACHE_TTL_MS,
+      sessions: merged
+    }
+  }
+  return merged
 }
 
 interface WorktreeMatchTarget {
@@ -2221,7 +2283,11 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
 
 async function loadHostWorkspaces(orca: OrcaWorkerApi): Promise<HostWorkspaceRow[]> {
   try {
-    const res = await orca.host.call('workspace.list', { includeStatus: true })
+    const res = await withTimeout(
+      orca.host.call('workspace.list', { includeStatus: true }),
+      HOST_RPC_TIMEOUT_MS,
+      { workspaces: [] }
+    )
     return Array.isArray(res?.workspaces) ? (res.workspaces as HostWorkspaceRow[]) : []
   } catch {
     return []
@@ -2230,7 +2296,11 @@ async function loadHostWorkspaces(orca: OrcaWorkerApi): Promise<HostWorkspaceRow
 
 async function loadFocusedContext(orca: OrcaWorkerApi): Promise<FocusedContext | null> {
   try {
-    const ctx = await orca.host.call('workspace.readContext')
+    const ctx = await withTimeout(
+      orca.host.call('workspace.readContext'),
+      HOST_RPC_TIMEOUT_MS,
+      null
+    )
     return ctx ? (ctx as FocusedContext) : null
   } catch {
     return null
@@ -2290,11 +2360,15 @@ async function listSavedEnvironments(
   env: NodeJS.ProcessEnv,
   runner: CliRunner
 ): Promise<{ id: string; label: string }[]> {
+  if (runner === execFileAsync && savedEnvsCache && savedEnvsCache.bin === bin && Date.now() < savedEnvsCache.expiresAt) {
+    return savedEnvsCache.envs
+  }
   try {
     const { stdout } = await runner(bin, ['environment', 'list', '--json'], {
-      timeout: 10000,
+      timeout: SAVED_ENVS_TIMEOUT_MS,
       maxBuffer: 2 * 1024 * 1024,
-      env
+      env,
+      killSignal: 'SIGKILL'
     })
     const parsed = JSON.parse(stdout) as {
       ok?: boolean
@@ -2309,6 +2383,9 @@ async function listSavedEnvironments(
       seen.add(selector)
       const label = (item.displayName || item.name || item.id || selector).trim()
       out.push({ id: selector, label })
+    }
+    if (runner === execFileAsync) {
+      savedEnvsCache = { bin, expiresAt: Date.now() + SAVED_ENVS_CACHE_TTL_MS, envs: out }
     }
     return out
   } catch {
@@ -2329,9 +2406,10 @@ async function querySingleEnvWorktrees(
   }
   try {
     const { stdout } = await runner(bin, args, {
-      timeout: 15000,
+      timeout: WORKTREE_PS_TIMEOUT_MS,
       maxBuffer: 8 * 1024 * 1024,
-      env
+      env,
+      killSignal: 'SIGKILL'
     })
     const parsed = JSON.parse(stdout) as {
       ok?: boolean
@@ -2455,9 +2533,10 @@ async function runOrcaCliJson(
   const env = buildCliEnv()
   try {
     const { stdout } = await runner(bin, args, {
-      timeout: 20000,
+      timeout: 15000,
       maxBuffer: 4 * 1024 * 1024,
-      env
+      env,
+      killSignal: 'SIGKILL'
     })
     try {
       const parsed = JSON.parse(stdout) as { ok?: boolean; error?: { message?: string } }
@@ -2483,6 +2562,37 @@ async function pathExists(p: string | null | undefined): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+export async function collectFastBootstrapSnapshot(
+  orca: OrcaWorkerApi,
+  deps: WorkerRuntimeDeps = {}
+): Promise<BoardSnapshot> {
+  const [settings, hostRows, focused, metaStore] = await Promise.all([
+    readSettings(orca),
+    loadHostWorkspaces(orca),
+    loadFocusedContext(orca),
+    loadSessionMetaStore(deps.sessionMetaPath)
+  ])
+  const { configs } = parseSettingsBotConfigs(settings.botConfigsJson)
+  const { categories: settingsCustomCats } = parseCustomCategoriesJson(
+    settings.customCategoriesJson
+  )
+  const snapshot = buildSnapshotFromHostOnly(
+    hostRows,
+    settings.showUnassigned,
+    focused,
+    configs,
+    '正在后台同步远端环境与 Agent 会话…'
+  )
+  await enrichLocalBotConfigs(snapshot.bots)
+  return enrichSnapshotWithExternalAndClassification(
+    snapshot,
+    [],
+    metaStore,
+    settingsCustomCats,
+    settings.discoverExternalSessions
+  )
 }
 
 export async function collectBoardSnapshot(
@@ -2511,7 +2621,8 @@ export async function collectBoardSnapshot(
     discoverExternalSessions({
       enabled: settings.discoverExternalSessions,
       maxPerProvider: settings.maxExternalSessions,
-      dirs: externalDirs
+      dirs: externalDirs,
+      useCache: !deps.skipExternalCache && !deps.externalDirs
     })
   ])
 
@@ -2554,31 +2665,79 @@ export async function collectBoardSnapshot(
 
 export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = {}): void {
   const runner: CliRunner = deps.cliRunner ?? execFileAsync
+  const bootstrapWaitMs = deps.bootstrapWaitMs ?? DEFAULT_BOOTSTRAP_WAIT_MS
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let lastBroadcastFingerprint: string | null = null
+  let cachedSnapshot: BoardSnapshot | null = null
+  let cachedAt = 0
+  let inFlightRefresh: Promise<BoardSnapshot> | null = null
+
+  const runFullRefresh = (forceBroadcast: boolean): Promise<BoardSnapshot> => {
+    if (inFlightRefresh) return inFlightRefresh
+    const p = collectBoardSnapshot(orca, deps)
+      .then((snapshot) => {
+        cachedSnapshot = snapshot
+        cachedAt = Date.now()
+        const fp = snapshotStructuralFingerprint(snapshot)
+        if (forceBroadcast || fp !== lastBroadcastFingerprint) {
+          lastBroadcastFingerprint = fp
+          orca.panels.post('board.updated', snapshot)
+        }
+        return snapshot
+      })
+      .finally(() => {
+        inFlightRefresh = null
+      })
+    inFlightRefresh = p
+    return p
+  }
 
   const refreshAndBroadcast = async (force = true): Promise<BoardSnapshot> => {
-    const snapshot = await collectBoardSnapshot(orca, deps)
-    const fp = snapshotStructuralFingerprint(snapshot)
-    if (force || fp !== lastBroadcastFingerprint) {
-      lastBroadcastFingerprint = fp
+    // Explicit user mutation should run a fresh collect even if a background refresh is in flight
+    if (force) {
+      const snapshot = await collectBoardSnapshot(orca, deps)
+      cachedSnapshot = snapshot
+      cachedAt = Date.now()
+      lastBroadcastFingerprint = snapshotStructuralFingerprint(snapshot)
       orca.panels.post('board.updated', snapshot)
+      return snapshot
     }
-    return snapshot
+    return runFullRefresh(false)
   }
 
   const scheduleBroadcast = () => {
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = setTimeout(() => {
       refreshTimer = null
-      void refreshAndBroadcast(false)
+      void runFullRefresh(false)
     }, 650)
   }
 
   orca.panels.handle('board.get', async () => {
-    const snapshot = await collectBoardSnapshot(orca, deps)
-    lastBroadcastFingerprint = snapshotStructuralFingerprint(snapshot)
-    return snapshot
+    // Warm path: return cached snapshot immediately and refresh in background if >1.5s old
+    if (cachedSnapshot) {
+      if (Date.now() - cachedAt > 1500) {
+        void runFullRefresh(false)
+      }
+      return cachedSnapshot
+    }
+
+    // Cold path: start full collect in background, wait at most bootstrapWaitMs,
+    // and fall back to instant host-only bootstrap snapshot if remote CLI / disk is slow.
+    const fullPromise = runFullRefresh(true)
+    const FAST_SENTINEL = Symbol('fast-timeout')
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const raced = await Promise.race([
+      fullPromise,
+      new Promise<typeof FAST_SENTINEL>((res) => {
+        timer = setTimeout(() => res(FAST_SENTINEL), bootstrapWaitMs)
+      })
+    ])
+    if (timer) clearTimeout(timer)
+    if (raced !== FAST_SENTINEL) {
+      return raced
+    }
+    return collectFastBootstrapSnapshot(orca, deps)
   })
 
   orca.panels.handle('board.open', async ({ workspaceId }) => {
