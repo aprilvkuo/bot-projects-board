@@ -312,23 +312,23 @@ test('Option A minimal layout: compact header strip, active worktrees with agent
   })
 
   const view = await mount(panel, { host })
-  assert.ok(view.find({ text: 'RSI Kaggle 看板' }))
-  assert.ok(view.find({ text: '1 活跃' }))
-  assert.ok(view.find({ text: '1 项目' }))
-  assert.ok(view.find({ text: '0 空闲' }))
-  assert.ok(view.find({ text: '活跃工作区 (1)' }))
-  assert.ok(view.find({ text: 'kaggle-auto' }))
+  assert.ok(view.find({ label: 'RSI Kaggle 看板', type: 'Card' }))
+  assert.ok(view.find({ text: /1\s*活跃/ }))
+  assert.ok(view.find({ text: /1\s*项目/ }))
+  assert.ok(view.find({ text: /0\s*空闲/ }))
+  assert.ok(view.find({ text: /活跃工作区\s*\(\s*1\s*\)/ }))
+  assert.ok(view.find({ label: /kaggle-auto/, type: 'ListItem' }))
   // Compact agent tags shown on the active worktree row, without dumping full inline session lists
   assert.ok(view.find({ text: 'claude', type: 'Badge' }))
   assert.ok(view.find({ text: 'codex', type: 'Badge' }))
   assert.equal(view.find({ text: '[claude] Train GBDT baseline' }), null)
 
-  await view.press({ text: 'kaggle-auto' })
+  await view.press({ label: /kaggle-auto/, type: 'ListItem' })
   assert.deepEqual(opened, ['repo::/tmp/kaggle-auto'])
 
   // Compact header button jumps directly to Sessions tab
-  await view.press({ text: '会话 (3)', type: 'Button' })
-  assert.ok(view.find({ text: '会话分布汇总' }))
+  await view.press({ text: /会话\s*\(\s*3\s*\)/, type: 'Button' })
+  assert.ok(view.find({ label: '会话分布汇总', type: 'Card' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
@@ -446,13 +446,13 @@ test('Option A separates active worktrees from collapsed idle/historical worktre
 
   const view = await mount(panel, { host })
   // Compact 1-row summary strip: active count, unique repo count (2, NOT 5), idle count
-  assert.ok(view.find({ text: '2 活跃' }))
-  assert.ok(view.find({ text: '2 项目' }))
-  assert.ok(view.find({ text: '3 空闲' }))
-  assert.ok(view.find({ text: '活跃工作区 (2)' }))
-  assert.ok(view.find({ text: 'bot-projects-board / session-takeover' }))
-  assert.ok(view.find({ text: 'system_dashboard / litellm-admin-lan' }))
-  const idleCollapsible: any = view.find({ text: '空闲 / 历史工作区 (3)', type: 'Collapsible' })
+  assert.ok(view.find({ text: /2\s*活跃/ }))
+  assert.ok(view.find({ text: /2\s*项目/ }))
+  assert.ok(view.find({ text: /3\s*空闲/ }))
+  assert.ok(view.find({ text: /活跃工作区\s*\(\s*2\s*\)/ }))
+  assert.ok(view.find({ label: /bot-projects-board \/ session-takeover/, type: 'ListItem' }))
+  assert.ok(view.find({ label: /system_dashboard \/ litellm-admin-lan/, type: 'ListItem' }))
+  const idleCollapsible: any = view.find({ label: '空闲 / 历史工作区 (3)', type: 'Collapsible' })
   assert.ok(idleCollapsible)
   assert.equal(idleCollapsible.props.defaultOpen, false)
 
@@ -570,29 +570,31 @@ test('Sessions tab groups by category, takes over external session, and switches
   })
 
   const view = await mount(panel, { host })
-  await view.press({ text: '会话分析' })
-  assert.ok(view.find({ text: '会话分布汇总' }))
-  assert.ok(view.find({ text: '匹配 4 个会话' }))
-  assert.ok(view.find({ text: 'Orca 托管: 3' }))
-  assert.ok(view.find({ text: '外部待接管: 1' }))
+  await view.select({ label: '看板模式', type: 'Tabs' }, 'sessions')
+  assert.ok(view.find({ label: '会话分布汇总', type: 'Card' }))
+  assert.ok(view.find({ text: /匹配\s*4\s*个会话/ }))
+  assert.ok(view.find({ text: /Orca 托管:\s*3/ }))
+  assert.ok(view.find({ text: /外部待接管:\s*1/ }))
   // Group-by-category headers present by default
-  assert.ok(view.find({ text: '开发实现 (2)' }))
-  assert.ok(view.find({ text: '待接管 (1)' }))
+  assert.ok(view.find({ text: /开发实现\s*\(\s*2\s*\)/ }))
+  assert.ok(view.find({ text: /待接管\s*\(\s*1\s*\)/ }))
 
   // Inspect external session
-  await view.press({ text: '[claude] External CLI backlog task' })
-  assert.ok(view.find({ text: '会话详情 · External CLI backlog task' }))
-  assert.ok(view.find({ text: '在 Orca 中接管 (Resume)' }))
+  await view.press({ label: '[claude] External CLI backlog task', type: 'ListItem' })
+  assert.ok(view.find({ label: '会话详情 · External CLI backlog task', type: 'Card' }))
+  assert.ok(view.find({ text: '在 Orca 中接管 (Resume)', type: 'Button' }))
 
   // Trigger external takeover
-  await view.press({ text: '在 Orca 中接管 (Resume)' })
+  await view.press({ text: '在 Orca 中接管 (Resume)', type: 'Button' })
   assert.equal(takenOverExternal.length, 1)
   assert.equal(takenOverExternal[0].sessionId, 'extc5555-6666-7777-8888-999900001111')
   assert.equal(takenOverExternal[0].agentBucket, 'claude')
   assert.ok(view.find({ text: '已在 Orca 中拉起 claude 接管终端' }))
 
   // Trigger one-click category switch inside inspector
-  await view.press({ text: '运维监控', type: 'Button' })
+  const opsButtons = view.findAll({ text: '运维监控', type: 'Button' })
+  assert.ok(opsButtons.length >= 1)
+  await view.press(opsButtons[0])
   assert.equal(categorized.length, 1)
   assert.equal(categorized[0].sessionKey, 'extc5555-6666-7777-8888-999900001111')
   assert.equal(categorized[0].category, 'ops')
@@ -622,8 +624,9 @@ test('All Bots tab supports one-click worktree takeover into current Bot', async
   })
 
   const view = await mount(panel, { host })
-  await view.press({ text: '全部 Bot' })
-  assert.ok(view.find({ text: '未归属 Bot 的工作区 (1)' }))
+  await view.select({ label: '看板模式', type: 'Tabs' }, 'all')
+  assert.ok(view.find({ label: '未归属 Bot 的工作区 (1)', type: 'Collapsible' }))
+  await view.toggle({ label: '未归属 Bot 的工作区 (1)', type: 'Collapsible' })
   await view.press({ text: '接管到当前 Bot', type: 'Button' })
   assert.deepEqual(takenOverWorktrees, [
     { worktreeId: 'repo::/tmp/loose-repo', targetBotName: 'rsi-kaggle' }
@@ -688,10 +691,10 @@ test('renders gracefully in host-only fallback mode with no sessions', async () 
   })
 
   const view = await mount(panel, { host })
-  assert.ok(view.find({ text: 'rsi-kaggle' }))
-  assert.ok(view.find({ text: '0 活跃' }))
-  assert.ok(view.find({ text: '0 项目' }))
-  assert.ok(view.find({ text: '0 空闲' }))
+  assert.ok(view.find({ label: 'rsi-kaggle', type: 'Card' }))
+  assert.ok(view.find({ text: /0\s*活跃/ }))
+  assert.ok(view.find({ text: /0\s*项目/ }))
+  assert.ok(view.find({ text: /0\s*空闲/ }))
   assert.ok(view.find({ text: '未能通过 orca CLI 读取 Bot 归属与 Agent 会话' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
@@ -840,19 +843,20 @@ test('regression v0.4.2: never nests interactive Button inside ListItem with onP
   assert.ok(currentStats.nodes < 500)
 
   // 2. All Bots tab (other-bot worktree + unassigned worktree takeover buttons) must pass strict validator
-  await view.press({ text: '全部 Bot' })
+  await view.select({ label: '看板模式', type: 'Tabs' }, 'all')
+  await view.toggle({ label: '未归属 Bot 的工作区 (1)', type: 'Collapsible' })
   assertOrcaRenderTreeValid(getTree())
-  assert.ok(view.find({ text: '接管到 rsi-kaggle', type: 'Button' }))
+  assert.ok(view.find({ text: /接管到\s*rsi-kaggle/, type: 'Button' }))
   assert.ok(view.find({ text: '接管到当前 Bot', type: 'Button' }))
-  await view.press({ text: '接管到 rsi-kaggle', type: 'Button' })
+  await view.press({ text: /接管到\s*rsi-kaggle/, type: 'Button' })
   assert.equal(takenOver.length, 1)
   assert.equal(takenOver[0].worktreeId, 'repo::/tmp/other-proj')
 
   // 3. Sessions tab paginates 141 sessions so tree stays well under 5000 nodes
-  await view.press({ text: '会话分析' })
+  await view.select({ label: '看板模式', type: 'Tabs' }, 'sessions')
   const sessionsStats = assertOrcaRenderTreeValid(getTree())
   assert.ok(sessionsStats.nodes < 2000)
-  assert.ok(view.find({ text: '加载更多（剩余 81）', type: 'Button' }))
+  assert.ok(view.find({ text: /加载更多（剩余\s*81\s*）/, type: 'Button' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

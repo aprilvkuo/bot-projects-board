@@ -768,14 +768,17 @@ async function setSessionCategory(
   set(actionNotice, null)
   set(errorText, null)
   try {
-    const res = await plugin.request('board.setSessionCategory', {
+    const payload: Record<string, unknown> = {
       sessionKey: canonicalSessionKey(session),
-      category,
-      tags: extra?.tags,
-      note: extra?.note,
-      assignedBot: extra?.assignedBot,
-      customCategoryLabel: extra?.customCategoryLabel
-    })
+      category
+    }
+    if (extra?.tags !== undefined) payload.tags = extra.tags
+    if (extra?.note !== undefined) payload.note = extra.note
+    if (extra?.assignedBot !== undefined) payload.assignedBot = extra.assignedBot
+    if (extra?.customCategoryLabel !== undefined) {
+      payload.customCategoryLabel = extra.customCategoryLabel
+    }
+    const res = await plugin.request('board.setSessionCategory', payload as any)
     if (res.snapshot) set(snapshot, res.snapshot)
     set(actionNotice, res.message)
     if (!res.ok) set(errorText, res.message)

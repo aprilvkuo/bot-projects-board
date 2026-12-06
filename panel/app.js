@@ -1,0 +1,1730 @@
+;(function () {
+  'use strict'
+
+  const POLL_INTERVAL_MS = 15_000
+  const REQUEST_TIMEOUT_MS = 12_000
+
+  const state = {
+    view: 'dag', // 'dag' | 'board'
+    // DAG state
+    dag: null,
+    dagLoading: true,
+    dagError: null,
+    selectedBot: '', // '' = auto
+    statusFilter: 'all', // 'all' | 'working' | 'ready' | 'blocked' | 'needs_you' | 'done'
+    showDone: false,
+    layoutDir: 'LR', // 'LR' | 'TB'
+    layoutDirManual: false,
+    selectedNodeNum: null,
+    hoveredNodeNum: null,
+    // Board list state (100% legacy compatibility)
+    board: null,
+    boardLoading: false,
+    boardError: null,
+    boardNotice: null,
+    boardTab: 'current', // 'current' | 'sessions' | 'all'
+    boardManualBot: '',
+    boardSearch: '',
+    boardShowIdle: false,
+    // Sessions sub-view filters
+    sessionScope: 'all', // 'all' | 'current'
+    sessionSource: 'all', // 'all' | 'orca' | 'external'
+    sessionAgent: 'all', // 'all' | 'agy' | 'claude' | 'codex' | 'other'
+    sessionCategory: 'all',
+    sessionGroupBy: 'category', // 'category' | 'project' | 'agent' | 'source' | 'none'
+    sessionQuery: '',
+    inspectedSessionKey: null,
+    busyAction: false
+  }
+
+  let pollTimer = null
+  let dagInFlight = false
+  let boardInFlight = false
+  let disposables = []
+
+  // ---------------------------------------------------------------------------
+  // Utilities
+  // ---------------------------------------------------------------------------
+  function esc(str) {
+    if (str === null || str === undefined) return ''
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+  }
+
+  function formatAgo(ts) {
+    if (!ts || typeof ts !== 'number') return ''
+    const diff = Math.max(0, Date.now() - ts)
+    const sec = Math.floor(diff / 1000)
+    if (sec < 60) return `${sec}s`
+    const min = Math.floor(sec / 60)
+    if (min < 60) return `${min}m`
+    const hr = Math.floor(min / 60)
+    if (hr < 24) return `${hr}h`
+    return `${Math.floor(hr / 24)}d`
+  }
+
+  function statusMeta(st) {
+    switch (st) {
+      case 'working':
+        return { label: '运行中', emoji: '🟢', pillClass: 'pill-working' }
+      case 'ready':
+        return { label: 'READY 可并发', emoji: '⚡', pillClass: 'pill-ready' }
+      case 'blocked':
+        return { label: '等待上游', emoji: '⏳', pillClass: 'pill-blocked' }
+      case 'needs_you':
+        return { label: '待你拍板', emoji: '🟡', pillClass: 'pill-needs_you' }
+      case 'waiting':
+        return { label: '外部等待', emoji: '🕒', pillClass: 'pill-waiting' }
+      case 'done':
+        return { label: '已结项', emoji: '✅', pillClass: 'pill-done' }
+      case 'cancelled':
+        return { label: '已取消', emoji: '⚪', pillClass: 'pill-done' }
+      default:
+        return { label: '待执行', emoji: '⚡', pillClass: 'pill-ready' }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Inline SVG Animated Cyber Robots (5 distinct playful characters!)
+  // ---------------------------------------------------------------------------
+  function renderRobotSvg(status) {
+    if (status === 'working') {
+      return `
+        <svg class="bot-svg robot-working" viewBox="0 0 48 48" aria-hidden="true">
+          <circle class="bot-antenna-ring" cx="24" cy="5" r="3.5" fill="none" stroke="#22d3ee" stroke-width="1.3" />
+          <line x1="24" y1="7" x2="24" y2="12" stroke="#10b981" stroke-width="2" stroke-linecap="round" />
+          <circle class="bot-antenna-tip" cx="24" cy="5.5" r="2.7" fill="#22d3ee" />
+          <g class="bot-body-group">
+            <rect x="11" y="12" width="26" height="17" rx="6" fill="#0f172a" stroke="#10b981" stroke-width="1.8" />
+            <rect x="14.5" y="15.5" width="19" height="9.5" rx="3.5" fill="#064e3b" />
+            <g class="bot-eyes">
+              <circle cx="19.5" cy="20.2" r="2.3" fill="#34d399" />
+              <circle cx="28.5" cy="20.2" r="2.3" fill="#22d3ee" />
+              <circle cx="20.2" cy="19.5" r="0.8" fill="#ffffff" />
+              <circle cx="29.2" cy="19.5" r="0.8" fill="#ffffff" />
+            </g>
+            <rect x="14" y="30.5" width="20" height="11" rx="4.5" fill="#1e293b" stroke="#06b6d4" stroke-width="1.6" />
+            <rect x="20" y="33.5" width="8" height="4.5" rx="1.6" fill="#10b981" />
+            <line x1="21.5" y1="35.7" x2="26.5" y2="35.7" stroke="#ecfeff" stroke-width="1.2" stroke-linecap="round" />
+            <path class="bot-arm-l" d="M13 33 L7 36.5 L10 40" fill="none" stroke="#34d399" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+            <path class="bot-arm-r" d="M35 33 L41 36.5 L38 40" fill="none" stroke="#22d3ee" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          </g>
+        </svg>
+      `
+    }
+    if (status === 'ready') {
+      return `
+        <svg class="bot-svg robot-ready" viewBox="0 0 48 48" aria-hidden="true">
+          <g class="bot-body-group">
+            <line x1="24" y1="7" x2="24" y2="12" stroke="#22c55e" stroke-width="2" stroke-linecap="round" />
+            <circle cx="24" cy="5.5" r="2.6" fill="#4ade80" />
+            <rect x="11" y="12" width="26" height="17" rx="6" fill="#0f172a" stroke="#22c55e" stroke-width="1.8" />
+            <rect x="14.5" y="15.5" width="19" height="9.5" rx="3.5" fill="#14532d" />
+            <circle cx="19.5" cy="20" r="2.3" fill="#4ade80" />
+            <circle cx="28.5" cy="20" r="2.3" fill="#4ade80" />
+            <path d="M21 23 Q24 25 27 23" fill="none" stroke="#bbf7d0" stroke-width="1.3" stroke-linecap="round" />
+            <rect x="14" y="30.5" width="20" height="11" rx="4.5" fill="#1e293b" stroke="#22c55e" stroke-width="1.6" />
+            <path class="bot-spark" d="M25.2 32.3 L21.6 36.4 H24.2 L23.2 39.8 L26.8 35.6 H24.3 Z" fill="#4ade80" />
+            <path d="M13 33 L7.5 28" fill="none" stroke="#4ade80" stroke-width="2.4" stroke-linecap="round" />
+            <path d="M35 33 L40.5 28" fill="none" stroke="#4ade80" stroke-width="2.4" stroke-linecap="round" />
+          </g>
+        </svg>
+      `
+    }
+    if (status === 'blocked' || status === 'waiting') {
+      const accent = status === 'waiting' ? '#818cf8' : '#f59e0b'
+      const visorBg = status === 'waiting' ? '#312e81' : '#78350f'
+      return `
+        <svg class="bot-svg robot-blocked" viewBox="0 0 48 48" aria-hidden="true">
+          <g class="bot-body-group">
+            <line x1="22" y1="8" x2="22" y2="12" stroke="${accent}" stroke-width="2" stroke-linecap="round" />
+            <circle cx="22" cy="6.5" r="2.2" fill="${accent}" />
+            <rect x="9" y="12" width="26" height="17" rx="6" fill="#0f172a" stroke="${accent}" stroke-width="1.8" />
+            <!-- Protective Goggles -->
+            <rect x="11.5" y="15.5" width="21" height="8.8" rx="4.2" fill="${visorBg}" stroke="${accent}" stroke-width="1.5" />
+            <rect class="bot-visor-scan" x="19" y="17.3" width="6" height="5.2" rx="2.5" fill="#fde68a" />
+            <rect x="12" y="30.5" width="20" height="11" rx="4.5" fill="#1e293b" stroke="${accent}" stroke-width="1.6" />
+            <line x1="17" y1="36" x2="27" y2="36" stroke="${accent}" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 2.5" />
+            <path d="M12 34 L8 37" fill="none" stroke="${accent}" stroke-width="2.2" stroke-linecap="round" />
+            <path d="M32 34 L36 37" fill="none" stroke="${accent}" stroke-width="2.2" stroke-linecap="round" />
+          </g>
+          <!-- Mini Signal Traffic Light -->
+          <rect x="38" y="8" width="7" height="15" rx="3" fill="#0f172a" stroke="${accent}" stroke-width="1.2" />
+          <circle cx="41.5" cy="11.8" r="1.5" fill="#ef4444" opacity="0.45" />
+          <circle class="bot-signal-lamp" cx="41.5" cy="15.5" r="1.8" fill="${accent}" />
+          <circle cx="41.5" cy="19.3" r="1.5" fill="#22c55e" opacity="0.3" />
+        </svg>
+      `
+    }
+    if (status === 'needs_you') {
+      return `
+        <svg class="bot-svg robot-needs_you" viewBox="0 0 48 48" aria-hidden="true">
+          <circle class="bot-beacon" cx="22" cy="5.5" r="3" fill="#fbbf24" />
+          <line x1="22" y1="8" x2="22" y2="12" stroke="#f59e0b" stroke-width="2" />
+          <rect x="9" y="12" width="26" height="17" rx="6" fill="#0f172a" stroke="#fbbf24" stroke-width="1.9" />
+          <rect x="12.5" y="15.5" width="19" height="9.5" rx="3.5" fill="#78350f" />
+          <circle cx="17.5" cy="20" r="2.4" fill="#fde047" />
+          <circle cx="26.5" cy="20" r="2.4" fill="#fde047" />
+          <circle cx="17.5" cy="19.3" r="0.9" fill="#0f172a" />
+          <circle cx="26.5" cy="19.3" r="0.9" fill="#0f172a" />
+          <rect x="12" y="30.5" width="20" height="11" rx="4.5" fill="#1e293b" stroke="#f97316" stroke-width="1.6" />
+          <text x="22" y="39" text-anchor="middle" fill="#fde047" font-size="9" font-weight="800">!</text>
+          <path d="M12 34 L7.5 31" fill="none" stroke="#fbbf24" stroke-width="2.2" stroke-linecap="round" />
+          <g class="bot-flag-arm">
+            <line x1="33" y1="33" x2="39" y2="25" stroke="#fbbf24" stroke-width="2.2" stroke-linecap="round" />
+            <line x1="39" y1="25" x2="39" y2="11" stroke="#f8fafc" stroke-width="1.6" stroke-linecap="round" />
+            <polygon points="39,11 47,14.5 39,18.5" fill="#f97316" />
+          </g>
+        </svg>
+      `
+    }
+    // Done / Completed robot with golden crown + victory hand
+    return `
+      <svg class="bot-svg robot-done" viewBox="0 0 48 48" aria-hidden="true">
+        <polygon class="bot-crown" points="16,12 18,5.5 22,9.2 24,4.5 26,9.2 30,5.5 32,12" fill="#fbbf24" stroke="#f59e0b" stroke-width="1.1" stroke-linejoin="round" />
+        <rect x="11" y="12.5" width="26" height="16.5" rx="6" fill="#0f172a" stroke="#34d399" stroke-width="1.7" />
+        <rect x="14.5" y="16" width="19" height="9" rx="3.5" fill="#064e3b" />
+        <!-- Happy ^ ^ Eyes -->
+        <path d="M17.5 21 Q19.5 18.2 21.5 21" fill="none" stroke="#6ee7b7" stroke-width="1.9" stroke-linecap="round" />
+        <path d="M26.5 21 Q28.5 18.2 30.5 21" fill="none" stroke="#6ee7b7" stroke-width="1.9" stroke-linecap="round" />
+        <rect x="14" y="30.5" width="20" height="11" rx="4.5" fill="#1e293b" stroke="#34d399" stroke-width="1.5" />
+        <path d="M20.5 36 L23 38.5 L28 33.5" fill="none" stroke="#6ee7b7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M13 34 L8 37" fill="none" stroke="#34d399" stroke-width="2.1" stroke-linecap="round" />
+        <!-- Victory V-sign raised -->
+        <path d="M35 33 L40 27" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" />
+        <path d="M39.5 27 L38 22.5 M40.5 27 L43 23" fill="none" stroke="#6ee7b7" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+    `
+  }
+
+  // ---------------------------------------------------------------------------
+  // Client-side DAG Topological Layout (mirrors src/dag.ts geometry)
+  // ---------------------------------------------------------------------------
+  function computeClientDagLayout(visibleNodes, visibleEdges, direction) {
+    const nodeWidth = direction === 'LR' ? 218 : 244
+    const nodeHeight = 108
+    const layerGap = direction === 'LR' ? 58 : 54
+    const siblingGap = 18
+    const paddingX = 18
+    const paddingY = direction === 'LR' ? 32 : 18
+
+    if (!visibleNodes.length) {
+      return { direction, width: 320, height: 120, layerCount: 0, nodes: {}, edges: [] }
+    }
+
+    const visibleSet = new Set(visibleNodes.map((n) => n.number))
+    const filteredEdges = visibleEdges.filter((e) => visibleSet.has(e.from) && visibleSet.has(e.to))
+    const acyclic = filteredEdges.filter((e) => !e.isCycle)
+
+    const inDeg = new Map()
+    const outAdj = new Map()
+    const inAdj = new Map()
+    for (const n of visibleNodes) {
+      inDeg.set(n.number, 0)
+      outAdj.set(n.number, [])
+      inAdj.set(n.number, [])
+    }
+    for (const e of acyclic) {
+      outAdj.get(e.from).push(e.to)
+      inAdj.get(e.to).push(e.from)
+      inDeg.set(e.to, (inDeg.get(e.to) || 0) + 1)
+    }
+
+    const layers = new Map()
+    const queue = []
+    for (const n of visibleNodes) {
+      layers.set(n.number, 0)
+      if ((inDeg.get(n.number) || 0) === 0) queue.push(n.number)
+    }
+    let head = 0
+    while (head < queue.length) {
+      const u = queue[head++]
+      const ul = layers.get(u) || 0
+      for (const v of outAdj.get(u) || []) {
+        if (ul + 1 > (layers.get(v) || 0)) layers.set(v, ul + 1)
+        const nxt = (inDeg.get(v) || 1) - 1
+        inDeg.set(v, nxt)
+        if (nxt === 0) queue.push(v)
+      }
+    }
+
+    const byLayer = new Map()
+    let maxLayer = 0
+    for (const n of visibleNodes) {
+      const l = layers.get(n.number) || 0
+      if (l > maxLayer) maxLayer = l
+      if (!byLayer.has(l)) byLayer.set(l, [])
+      byLayer.get(l).push(n)
+    }
+
+    const laneOrder = new Map()
+    let maxCountInLayer = 1
+    for (let l = 0; l <= maxLayer; l++) {
+      const grp = byLayer.get(l) || []
+      grp.sort((a, b) => {
+        if (l > 0) {
+          const pa = inAdj.get(a.number) || []
+          const pb = inAdj.get(b.number) || []
+          const avgA = pa.length ? pa.reduce((s, p) => s + (laneOrder.get(p) || 0), 0) / pa.length : 999
+          const avgB = pb.length ? pb.reduce((s, p) => s + (laneOrder.get(p) || 0), 0) / pb.length : 999
+          if (avgA !== avgB) return avgA - avgB
+        }
+        if (a.componentId !== b.componentId) return a.componentId - b.componentId
+        return b.number - a.number
+      })
+      grp.forEach((n, idx) => laneOrder.set(n.number, idx))
+      if (grp.length > maxCountInLayer) maxCountInLayer = grp.length
+    }
+
+    const layerCount = maxLayer + 1
+    const pos = {}
+    let width = 0
+    let height = 0
+
+    if (direction === 'LR') {
+      const maxColH = maxCountInLayer * nodeHeight + Math.max(0, maxCountInLayer - 1) * siblingGap
+      for (let l = 0; l < layerCount; l++) {
+        const grp = byLayer.get(l) || []
+        const colH = grp.length * nodeHeight + Math.max(0, grp.length - 1) * siblingGap
+        const startY = paddingY + Math.round((maxColH - colH) / 2)
+        const x = paddingX + l * (nodeWidth + layerGap)
+        grp.forEach((n, idx) => {
+          pos[n.number] = {
+            number: n.number,
+            layer: l,
+            x,
+            y: startY + idx * (nodeHeight + siblingGap),
+            width: nodeWidth,
+            height: nodeHeight
+          }
+        })
+      }
+      width = paddingX * 2 + layerCount * nodeWidth + Math.max(0, layerCount - 1) * layerGap
+      height = paddingY + 18 + maxColH
+    } else {
+      const maxRowW = maxCountInLayer * nodeWidth + Math.max(0, maxCountInLayer - 1) * siblingGap
+      for (let l = 0; l < layerCount; l++) {
+        const grp = byLayer.get(l) || []
+        const rowW = grp.length * nodeWidth + Math.max(0, grp.length - 1) * siblingGap
+        const startX = paddingX + Math.round((maxRowW - rowW) / 2)
+        const y = paddingY + l * (nodeHeight + layerGap)
+        grp.forEach((n, idx) => {
+          pos[n.number] = {
+            number: n.number,
+            layer: l,
+            x: startX + idx * (nodeWidth + siblingGap),
+            y,
+            width: nodeWidth,
+            height: nodeHeight
+          }
+        })
+      }
+      width = paddingX * 2 + maxRowW
+      height = paddingY * 2 + layerCount * nodeHeight + Math.max(0, layerCount - 1) * layerGap
+    }
+
+    const layoutEdges = []
+    for (const e of filteredEdges) {
+      const src = pos[e.from]
+      const dst = pos[e.to]
+      if (!src || !dst) continue
+      let startX, startY, endX, endY, path
+      if (direction === 'LR') {
+        startX = src.x + src.width
+        startY = src.y + Math.round(src.height / 2)
+        endX = dst.x
+        endY = dst.y + Math.round(dst.height / 2)
+        if (e.isCycle || endX <= startX) {
+          const arcY = Math.min(src.y, dst.y) - 28
+          path = `M ${startX} ${startY} C ${startX + 36} ${arcY}, ${endX - 36} ${arcY}, ${endX} ${endY}`
+        } else {
+          const dx = Math.max(28, Math.round((endX - startX) * 0.5))
+          path = `M ${startX} ${startY} C ${startX + dx} ${startY}, ${endX - dx} ${endY}, ${endX} ${endY}`
+        }
+      } else {
+        startX = src.x + Math.round(src.width / 2)
+        startY = src.y + src.height
+        endX = dst.x + Math.round(dst.width / 2)
+        endY = dst.y
+        if (e.isCycle || endY <= startY) {
+          const arcX = Math.max(src.x + src.width, dst.x + dst.width) + 32
+          path = `M ${startX} ${startY} C ${arcX} ${startY + 20}, ${arcX} ${endY - 20}, ${endX} ${endY}`
+        } else {
+          const dy = Math.max(24, Math.round((endY - startY) * 0.5))
+          path = `M ${startX} ${startY} C ${startX} ${startY + dy}, ${endX} ${endY - dy}, ${endX} ${endY}`
+        }
+      }
+      layoutEdges.push({ ...e, path, startX, startY, endX, endY })
+    }
+
+    return { direction, width, height, layerCount, nodes: pos, edges: layoutEdges, paddingX, nodeWidth, layerGap }
+  }
+
+  function collectRelatedSet(focusNum, edges) {
+    if (focusNum == null) return null
+    const related = new Set([focusNum])
+    // BFS upstream
+    const upQ = [focusNum]
+    while (upQ.length) {
+      const cur = upQ.shift()
+      for (const e of edges) {
+        if (e.to === cur && !related.has(e.from)) {
+          related.add(e.from)
+          upQ.push(e.from)
+        }
+      }
+    }
+    // BFS downstream
+    const dnQ = [focusNum]
+    while (dnQ.length) {
+      const cur = dnQ.shift()
+      for (const e of edges) {
+        if (e.from === cur && !related.has(e.to)) {
+          related.add(e.to)
+          dnQ.push(e.to)
+        }
+      }
+    }
+    return related
+  }
+
+  // ---------------------------------------------------------------------------
+  // Data Fetching via Orca Plugin Worker Bridge
+  // ---------------------------------------------------------------------------
+  async function requestWorker(name, input) {
+    if (!window.orca || !window.orca.plugin || typeof window.orca.plugin.request !== 'function') {
+      throw new Error('Orca plugin worker bridge unavailable')
+    }
+    return window.orca.plugin.request(name, input, { timeoutMs: REQUEST_TIMEOUT_MS })
+  }
+
+  async function refreshDag(force) {
+    if (dagInFlight) return
+    dagInFlight = true
+    if (!state.dag) state.dagLoading = true
+    render()
+    try {
+      const input = { force: Boolean(force) }
+      if (state.selectedBot) input.botName = state.selectedBot
+      const snap = await requestWorker('dag.get', input)
+      state.dag = snap
+      state.dagError = null
+      if (!state.selectedBot && snap && snap.selectedBot) {
+        state.selectedBot = snap.selectedBot
+      }
+      // Clear selection if selected node vanished
+      if (state.selectedNodeNum != null && snap && Array.isArray(snap.nodes)) {
+        if (!snap.nodes.some((n) => n.number === state.selectedNodeNum)) {
+          state.selectedNodeNum = null
+        }
+      }
+    } catch (err) {
+      state.dagError = err && err.message ? err.message : String(err)
+    } finally {
+      dagInFlight = false
+      state.dagLoading = false
+      render()
+    }
+  }
+
+  async function refreshBoard() {
+    if (boardInFlight) return
+    boardInFlight = true
+    if (!state.board) state.boardLoading = true
+    render()
+    try {
+      const snap = await requestWorker('board.get', undefined)
+      state.board = snap
+      state.boardError = null
+    } catch (err) {
+      state.boardError = err && err.message ? err.message : String(err)
+    } finally {
+      boardInFlight = false
+      state.boardLoading = false
+      render()
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Robot Card
+  // ---------------------------------------------------------------------------
+  function shortAgentName(agent) {
+    if (!agent) return ''
+    const a = String(agent).trim().toLowerCase()
+    if (a === 'antigravity') return 'agy'
+    if (a === 'claude-code' || a === 'claude_code') return 'claude'
+    return a
+  }
+
+  function renderRobotCard(node, opts) {
+    const meta = statusMeta(node.dagStatus)
+    const isSelected = state.selectedNodeNum === node.number
+    const dimmed = opts && opts.dimmed ? 'dimmed' : ''
+    const selectedCls = isSelected ? 'selected' : ''
+
+    const liveWorker = node.activeWorkers && node.activeWorkers[0]
+    let footLeft = ''
+    if (liveWorker) {
+      const ag = liveWorker.agent ? `${shortAgentName(liveWorker.agent)} · ` : ''
+      const age = liveWorker.startedAt ? ` ${formatAgo(liveWorker.startedAt)}` : ''
+      footLeft = `<span class="mini-chip worker-live" title="${esc(liveWorker.title)}">⚙ ${esc(ag)}${esc(liveWorker.state)}${esc(age)}</span>`
+    } else if (node.activeBlockers && node.activeBlockers.length > 0) {
+      const bStr = node.activeBlockers.map((b) => `#${b}`).join(', ')
+      footLeft = `<span class="mini-chip blocker-chip">🔒 等 ${esc(bStr)}</span>`
+    } else if (node.dagStatus === 'ready') {
+      footLeft = `<span class="mini-chip worker-live">🚀 无阻塞 · 可派发</span>`
+    } else if (node.dagStatus === 'needs_you') {
+      footLeft = `<span class="mini-chip blocker-chip">⚑ 需主人审批</span>`
+    } else if (node.dagStatus === 'done') {
+      footLeft = `<span class="mini-chip">✓ ${node.closedAt ? formatAgo(node.closedAt) + '前结项' : '已完成'}</span>`
+    } else if (node.chatTitle) {
+      footLeft = `<span class="mini-chip">#${esc(node.chatTitle)}</span>`
+    }
+
+    let footRight = ''
+    if (node.cycleDependsOn && node.cycleDependsOn.length > 0) {
+      footRight = `<span class="mini-chip cycle-chip" title="检测到循环依赖并自动断开">⚠ 环路</span>`
+    } else if (node.dependents && node.dependents.length > 0) {
+      footRight = `<span class="mini-chip">→ ${node.dependents.length} 下游</span>`
+    } else if (node.chatTitle && liveWorker) {
+      footRight = `<span class="mini-chip">${esc(node.chatTitle)}</span>`
+    }
+
+    const portsHtml =
+      opts && opts.showPorts
+        ? `
+          ${node.dependsOn && node.dependsOn.length ? `<span class="dag-port dag-port-in-${opts.dir.toLowerCase()}"></span>` : ''}
+          ${node.dependents && node.dependents.length ? `<span class="dag-port dag-port-out-${opts.dir.toLowerCase()}"></span>` : ''}
+        `
+        : ''
+
+    return `
+      <button
+        type="button"
+        class="robot-card status-${esc(node.dagStatus)} ${selectedCls} ${dimmed}"
+        data-action="select-node"
+        data-node="${node.number}"
+      >
+        ${portsHtml}
+        <div class="card-top">
+          <div class="robot-avatar-box">
+            ${renderRobotSvg(node.dagStatus)}
+          </div>
+          <div class="card-head-info">
+            <div class="card-id-row">
+              <span class="item-num">#${node.number}</span>
+              <span class="state-pill ${meta.pillClass}">${meta.emoji} ${meta.label}</span>
+            </div>
+            <div class="card-title" title="${esc(node.title)}">${esc(node.shortTitle || node.title)}</div>
+          </div>
+        </div>
+        <div class="card-foot">
+          <div class="foot-chips">${footLeft}</div>
+          <div class="foot-chips">${footRight}</div>
+        </div>
+      </button>
+    `
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: DAG Command Deck Main View
+  // ---------------------------------------------------------------------------
+  function matchesStatusFilter(node, filter) {
+    if (filter === 'all') return true
+    if (filter === 'working') return node.dagStatus === 'working'
+    if (filter === 'ready') return node.dagStatus === 'ready'
+    if (filter === 'blocked') return node.dagStatus === 'blocked' || node.dagStatus === 'waiting'
+    if (filter === 'needs_you') return node.dagStatus === 'needs_you'
+    if (filter === 'done') return node.dagStatus === 'done' || node.dagStatus === 'cancelled'
+    return true
+  }
+
+  function renderDagView() {
+    if (state.dagLoading && !state.dag) {
+      return `
+        <div class="boot-splash">
+          <div class="boot-spinner"></div>
+          <span>正在解析实时 Orca Items、活跃 Workers 与依赖拓扑…</span>
+        </div>
+      `
+    }
+
+    const dag = state.dag
+    if (!dag) {
+      return `
+        <div class="empty-box">
+          <div>暂未加载到任务拓扑数据</div>
+          <div style="margin-top:8px;">
+            <button type="button" class="action-btn primary" data-action="refresh-all">重新加载</button>
+          </div>
+        </div>
+      `
+    }
+
+    const stats = dag.stats || {
+      totalOpen: 0,
+      working: 0,
+      ready: 0,
+      blocked: 0,
+      needsYou: 0,
+      waiting: 0,
+      done: 0,
+      activeWorkers: 0,
+      edgeCount: 0
+    }
+
+    const blockedTotal = (stats.blocked || 0) + (stats.waiting || 0)
+
+    // Stat Capsules Strip
+    const capsulesHtml = `
+      <div class="stat-capsules" role="toolbar" aria-label="任务状态筛选">
+        <button type="button" class="capsule ${state.statusFilter === 'all' ? 'active' : ''}" data-action="filter-status" data-status="all">
+          <span>全部活跃</span><span class="cap-count">${stats.totalOpen}</span>
+        </button>
+        <button type="button" class="capsule cap-working ${state.statusFilter === 'working' ? 'active' : ''}" data-action="filter-status" data-status="working">
+          <span>🟢 运行中</span><span class="cap-count">${stats.working}</span>
+        </button>
+        <button type="button" class="capsule cap-ready ${state.statusFilter === 'ready' ? 'active' : ''}" data-action="filter-status" data-status="ready">
+          <span>⚡ 可立刻并发</span><span class="cap-count">${stats.ready}</span>
+        </button>
+        <button type="button" class="capsule cap-blocked ${state.statusFilter === 'blocked' ? 'active' : ''}" data-action="filter-status" data-status="blocked">
+          <span>⏳ 等待上游</span><span class="cap-count">${blockedTotal}</span>
+        </button>
+        <button type="button" class="capsule cap-needs ${state.statusFilter === 'needs_you' ? 'active' : ''}" data-action="filter-status" data-status="needs_you">
+          <span>🟡 待你拍板</span><span class="cap-count">${stats.needsYou}</span>
+        </button>
+        <button type="button" class="capsule cap-done ${state.showDone ? 'active' : ''}" data-action="toggle-done">
+          <span>✅ 已结项 ${state.showDone ? '▴' : '▾'}</span><span class="cap-count">${stats.done}</span>
+        </button>
+      </div>
+    `
+
+    const allNodes = dag.nodes || []
+    const allEdges = dag.edges || []
+
+    const openNodes = allNodes.filter((n) => n.dagStatus !== 'done' && n.dagStatus !== 'cancelled')
+    const doneNodes = allNodes.filter((n) => n.dagStatus === 'done' || n.dagStatus === 'cancelled')
+
+    // Determine visible edges based on whether Done is expanded
+    const visiblePool = state.showDone ? allNodes : openNodes
+    const visiblePoolSet = new Set(visiblePool.map((n) => n.number))
+    const visibleEdges = allEdges.filter((e) => visiblePoolSet.has(e.from) && visiblePoolSet.has(e.to))
+
+    // Nodes participating in at least one visible edge form the DAG Chain Canvas
+    const chainedNums = new Set()
+    for (const e of visibleEdges) {
+      chainedNums.add(e.from)
+      chainedNums.add(e.to)
+    }
+
+    const chainNodes = visiblePool.filter((n) => chainedNums.has(n.number))
+    const standaloneOpenNodes = openNodes.filter((n) => !chainedNums.has(n.number))
+    const standaloneDoneNodes = doneNodes.filter((n) => !chainedNums.has(n.number))
+
+    const focusRelated = collectRelatedSet(state.selectedNodeNum, visibleEdges)
+
+    const isNodeDimmed = (n) => {
+      if (state.statusFilter !== 'all' && !matchesStatusFilter(n, state.statusFilter)) return true
+      if (focusRelated && !focusRelated.has(n.number)) return true
+      return false
+    }
+
+    // 1) Render DAG Dependency Chains Canvas
+    let dagCanvasSection = ''
+    if (chainNodes.length > 0) {
+      const effectiveDir = state.layoutDirManual
+        ? state.layoutDir
+        : window.innerWidth && window.innerWidth < 540
+          ? 'TB'
+          : 'LR'
+      const layout = computeClientDagLayout(chainNodes, visibleEdges, effectiveDir)
+      const layerLabels = ['L0 源头执行', 'L1 一级接力', 'L2 二级接力', 'L3 三级接力', 'L4 深度接力']
+
+      let layerHeadersHtml = ''
+      if (effectiveDir === 'LR') {
+        for (let l = 0; l < layout.layerCount; l++) {
+          const lx = layout.paddingX + l * (layout.nodeWidth + layout.layerGap)
+          const label = layerLabels[l] || `L${l} 拓扑层`
+          layerHeadersHtml += `<span class="dag-layer-tag" style="left:${lx}px;">${label}</span>`
+        }
+      }
+
+      const svgEdgesHtml = layout.edges
+        .map((e) => {
+          const isRel =
+            !focusRelated || (focusRelated.has(e.from) && focusRelated.has(e.to))
+          const relCls = focusRelated ? (isRel ? 'edge-highlight' : 'edge-dim') : ''
+          const markerId =
+            e.state === 'active'
+              ? 'arrow-active'
+              : e.state === 'blocked'
+                ? 'arrow-blocked'
+                : e.state === 'cycle'
+                  ? 'arrow-cycle'
+                  : 'arrow-done'
+          const orbColor =
+            e.state === 'active' ? '#67e8f9' : e.state === 'blocked' ? '#fde68a' : ''
+          const pulseOrbHtml = orbColor
+            ? `<circle r="3.5" fill="${orbColor}" opacity="0.95"><animateMotion dur="${e.state === 'active' ? '1.8s' : '2.6s'}" repeatCount="indefinite" path="${e.path}" /></circle>`
+            : ''
+          return `
+            <g class="edge-group edge-${esc(e.state)} ${relCls}">
+              <path class="edge-glow" d="${e.path}" />
+              <path class="edge-base" d="${e.path}" marker-end="url(#${markerId})" />
+              ${e.state === 'active' || e.state === 'blocked' ? `<path class="edge-flow-overlay" d="${e.path}" />` : ''}
+              ${pulseOrbHtml}
+            </g>
+          `
+        })
+        .join('')
+
+      const stageNodesHtml = chainNodes
+        .map((n) => {
+          const p = layout.nodes[n.number]
+          if (!p) return ''
+          return `
+            <div class="dag-node-wrap" style="left:${p.x}px;top:${p.y}px;width:${p.width}px;height:${p.height}px;">
+              ${renderRobotCard(n, { dimmed: isNodeDimmed(n), showPorts: true, dir: effectiveDir })}
+            </div>
+          `
+        })
+        .join('')
+
+      dagCanvasSection = `
+        <section class="deck-section">
+          <div class="section-bar">
+            <div class="section-title">
+              <span>⚡ 依赖拓扑流水线</span>
+              <span class="section-meta">${chainNodes.length} 节点 · ${visibleEdges.length} 条依赖边 · ${layout.layerCount} 层</span>
+            </div>
+            <div style="display:flex;gap:5px;align-items:center;">
+              <button type="button" class="icon-btn" data-action="toggle-dir" title="切换拓扑流向">
+                ${effectiveDir === 'LR' ? '⇄ 水平流' : '⇅ 垂直流'}
+              </button>
+            </div>
+          </div>
+          <div class="dag-canvas-shell">
+            <div class="dag-stage" style="width:${layout.width}px;height:${layout.height}px;min-width:100%;">
+              ${layerHeadersHtml}
+              <svg class="dag-edges-svg" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}" height="${layout.height}">
+                <defs>
+                  <marker id="arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#10b981" />
+                  </marker>
+                  <marker id="arrow-blocked" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f59e0b" />
+                  </marker>
+                  <marker id="arrow-done" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34d399" />
+                  </marker>
+                  <marker id="arrow-cycle" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f43f5e" />
+                  </marker>
+                </defs>
+                ${svgEdgesHtml}
+              </svg>
+              ${stageNodesHtml}
+            </div>
+          </div>
+        </section>
+      `
+    } else if (openNodes.length > 0) {
+      dagCanvasSection = `
+        <div class="notice-bar warning">
+          <span>当前活跃任务间暂无显式依赖边（在任务描述或备注写 <code>depends_on: #98</code> / <code>依赖 Item 98</code> / <code>排在 Item 98</code> 即可自动连线）</span>
+        </div>
+      `
+    }
+
+    // 2) Parallel Standalone Active Lanes
+    const filteredStandalone =
+      state.statusFilter === 'all'
+        ? standaloneOpenNodes
+        : standaloneOpenNodes.filter((n) => matchesStatusFilter(n, state.statusFilter))
+
+    const parallelSection =
+      standaloneOpenNodes.length > 0
+        ? `
+          <section class="deck-section">
+            <div class="section-bar">
+              <div class="section-title">
+                <span>🚀 并行独立工位</span>
+                <span class="section-meta">${filteredStandalone.length} / ${standaloneOpenNodes.length} 个无上游阻塞任务</span>
+              </div>
+            </div>
+            ${
+              filteredStandalone.length > 0
+                ? `<div class="parallel-grid">${filteredStandalone
+                    .map((n) => renderRobotCard(n, { dimmed: focusRelated ? !focusRelated.has(n.number) : false }))
+                    .join('')}</div>`
+                : `<div class="empty-box">当前筛选条件下无匹配并行任务</div>`
+            }
+          </section>
+        `
+        : ''
+
+    // Empty state if zero open items
+    const noOpenHtml =
+      openNodes.length === 0
+        ? `<div class="empty-box">Bot「${esc(dag.selectedBot)}」当前暂无活跃任务${doneNodes.length > 0 ? `（下方可展开 ${doneNodes.length} 个已结项任务）` : ''}</div>`
+        : ''
+
+    // 3) Collapsible Done Vault
+    const doneSection =
+      doneNodes.length > 0
+        ? `
+          <section class="done-vault">
+            <button type="button" class="done-vault-header" data-action="toggle-done">
+              <span>👑 已结项任务库（${doneNodes.length} 项${state.showDone ? ' · 已同步展开至拓扑链' : ' · 默认收纳以保持画布清爽'}）</span>
+              <span>${state.showDone ? '收起 ▴' : '展开查看 ▾'}</span>
+            </button>
+            ${
+              state.showDone
+                ? `<div class="done-vault-body">${standaloneDoneNodes
+                    .slice(0, 36)
+                    .map((n) => renderRobotCard(n, { dimmed: false }))
+                    .join('')}${
+                    standaloneDoneNodes.length > 36
+                      ? `<div class="empty-box" style="grid-column:1/-1;padding:10px;">还有 ${standaloneDoneNodes.length - 36} 项历史已结项任务</div>`
+                      : ''
+                  }</div>`
+                : ''
+            }
+          </section>
+        `
+        : ''
+
+    // 4) Node Detail Drawer
+    const selectedNode =
+      state.selectedNodeNum != null
+        ? allNodes.find((n) => n.number === state.selectedNodeNum) || null
+        : null
+    const drawerHtml = selectedNode ? renderNodeDrawer(selectedNode, allNodes) : ''
+
+    return `
+      ${state.dagError ? `<div class="notice-bar error"><span>读取拓扑异常：${esc(state.dagError)}</span></div>` : ''}
+      ${dag.note ? `<div class="notice-bar warning"><span>${esc(dag.note)}</span></div>` : ''}
+      ${capsulesHtml}
+      ${dagCanvasSection}
+      ${parallelSection}
+      ${noOpenHtml}
+      ${doneSection}
+      ${drawerHtml}
+    `
+  }
+
+  function renderNodeDrawer(node, allNodes) {
+    const byNum = new Map(allNodes.map((n) => [n.number, n]))
+    const meta = statusMeta(node.dagStatus)
+
+    const upstreamChips =
+      node.dependsOn && node.dependsOn.length
+        ? node.dependsOn
+            .map((depNum) => {
+              const dep = byNum.get(depNum)
+              const isBlocker = node.activeBlockers.includes(depNum)
+              const isDone = dep && (dep.dagStatus === 'done' || dep.dagStatus === 'cancelled')
+              const cls = isBlocker ? 'is-blocker' : isDone ? 'is-done' : ''
+              const icon = isBlocker ? '🔒' : isDone ? '✅' : '→'
+              return `<button type="button" class="dep-jump-chip ${cls}" data-action="select-node" data-node="${depNum}">${icon} #${depNum} ${dep ? esc(dep.shortTitle.slice(0, 26)) : ''}</button>`
+            })
+            .join('')
+        : `<span class="section-meta">无上游依赖（可直接并发执行）</span>`
+
+    const downstreamChips =
+      node.dependents && node.dependents.length
+        ? node.dependents
+            .map((childNum) => {
+              const ch = byNum.get(childNum)
+              return `<button type="button" class="dep-jump-chip" data-action="select-node" data-node="${childNum}">↳ #${childNum} ${ch ? esc(ch.shortTitle.slice(0, 26)) : ''}</button>`
+            })
+            .join('')
+        : `<span class="section-meta">无下游被阻塞项</span>`
+
+    const workersHtml =
+      node.workers && node.workers.length
+        ? node.workers
+            .slice(0, 5)
+            .map((w) => {
+              const isLive = w.state === 'working' || w.state === 'running' || w.state === 'active'
+              return `
+                <div class="worker-row">
+                  <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(w.title)}">
+                    <strong>${esc(w.agent || 'worker')}</strong> · ${esc(w.title)}
+                  </span>
+                  <span class="state-pill ${isLive ? 'pill-working' : 'pill-done'}">${esc(w.state)}${w.startedAt ? ' · ' + formatAgo(w.startedAt) : ''}</span>
+                </div>
+              `
+            })
+            .join('')
+        : `<span class="section-meta">暂未关联活跃 Worker</span>`
+
+    const latestCommentsHtml =
+      node.comments && node.comments.length
+        ? node.comments
+            .slice(-2)
+            .reverse()
+            .map(
+              (c) => `
+              <div class="drawer-text" style="padding:5px 7px;border-radius:6px;background:rgba(148,163,184,0.08);margin-top:4px;">
+                <span class="section-meta">${c.id ? esc(c.id) + ' · ' : ''}${c.at ? formatAgo(c.at) + '前' : ''}</span><br/>
+                ${esc(c.text)}
+              </div>
+            `
+            )
+            .join('')
+        : ''
+
+    return `
+      <aside class="detail-drawer" aria-label="任务详情抽屉">
+        <div class="drawer-header">
+          <div class="drawer-title-group">
+            <div class="robot-avatar-box" style="width:40px;height:40px;">
+              ${renderRobotSvg(node.dagStatus)}
+            </div>
+            <div style="min-width:0;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;">
+                <span class="item-num">Item #${node.number}</span>
+                <span class="state-pill ${meta.pillClass}">${meta.emoji} ${meta.label}</span>
+                <span class="mini-chip">L${node.layer}</span>
+                ${node.chatTitle ? `<span class="mini-chip">窗口: ${esc(node.chatTitle)}</span>` : ''}
+                <span class="mini-chip">Bot: ${esc(node.botName)}</span>
+              </div>
+              <div class="drawer-title">${esc(node.title)}</div>
+            </div>
+          </div>
+          <button type="button" class="drawer-close" data-action="close-drawer" title="关闭详情">×</button>
+        </div>
+
+        <div class="drawer-grid">
+          <div class="drawer-block">
+            <div class="drawer-block-label">上游阻塞 / 依赖项 (${node.dependsOn.length})</div>
+            <div class="dep-chip-list">${upstreamChips}</div>
+          </div>
+          <div class="drawer-block">
+            <div class="drawer-block-label">下游被阻塞项 (${node.dependents.length})</div>
+            <div class="dep-chip-list">${downstreamChips}</div>
+          </div>
+        </div>
+
+        <div class="drawer-block">
+          <div class="drawer-block-label">关联 Worker 实时状态 (${node.activeWorkers.length} 活跃 / ${node.workers.length} 总计)</div>
+          <div style="display:flex;flex-direction:column;gap:4px;">${workersHtml}</div>
+        </div>
+
+        ${
+          node.doneMeans
+            ? `<div class="drawer-block">
+                <div class="drawer-block-label">Done Means（验收标准）</div>
+                <div class="drawer-text">${esc(node.doneMeans)}</div>
+              </div>`
+            : ''
+        }
+
+        ${
+          node.description || node.waitNote || node.questionText
+            ? `<div class="drawer-block">
+                <div class="drawer-block-label">背景 / 等待说明</div>
+                ${node.questionText ? `<div class="drawer-text" style="color:var(--neon-needs);">待确认：${esc(node.questionText)}</div>` : ''}
+                ${node.waitNote ? `<div class="drawer-text" style="color:var(--neon-waiting);">等待条件：${esc(node.waitNote)}</div>` : ''}
+                ${node.description ? `<div class="drawer-text">${esc(node.description)}</div>` : ''}
+              </div>`
+            : ''
+        }
+
+        ${
+          latestCommentsHtml
+            ? `<div class="drawer-block">
+                <div class="drawer-block-label">最新进展备注</div>
+                ${latestCommentsHtml}
+              </div>`
+            : ''
+        }
+      </aside>
+    `
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Board List View (📋 看板列表 — 100% Legacy Feature Parity)
+  // ---------------------------------------------------------------------------
+  function isWorktreeActive(wt) {
+    if (!wt) return false
+    if (wt.status === 'working' || wt.status === 'permission' || wt.status === 'active') return true
+    return Array.isArray(wt.sessions) && wt.sessions.some((s) => s.state === 'working' || s.state === 'permission')
+  }
+
+  function resolveSelectedBoardBot(data) {
+    if (!data || !Array.isArray(data.bots) || data.bots.length === 0) return null
+    if (state.boardManualBot) {
+      const m = data.bots.find((b) => b.name === state.boardManualBot)
+      if (m) return m
+    }
+    if (data.activeBotName) {
+      const a = data.bots.find((b) => b.name === data.activeBotName)
+      if (a) return a
+    }
+    return data.bots[0]
+  }
+
+  function renderBoardView() {
+    if (state.boardLoading && !state.board) {
+      return `
+        <div class="boot-splash">
+          <div class="boot-spinner"></div>
+          <span>正在读取 Bot、项目与 Agent 会话列表…</span>
+        </div>
+      `
+    }
+    const data = state.board
+    if (!data) {
+      return `
+        <div class="empty-box">
+          <div>尚未加载看板数据</div>
+          <div style="margin-top:8px;">
+            <button type="button" class="action-btn primary" data-action="refresh-board">加载看板</button>
+          </div>
+        </div>
+      `
+    }
+
+    const currentBot = resolveSelectedBoardBot(data)
+    const subtabsHtml = `
+      <div class="board-subtabs">
+        <button type="button" class="subtab-btn ${state.boardTab === 'current' ? 'active' : ''}" data-action="board-tab" data-tab="current">🤖 当前 Bot</button>
+        <button type="button" class="subtab-btn ${state.boardTab === 'sessions' ? 'active' : ''}" data-action="board-tab" data-tab="sessions">⚡ 会话分析 (${data.sessionStats ? data.sessionStats.total : 0})</button>
+        <button type="button" class="subtab-btn ${state.boardTab === 'all' ? 'active' : ''}" data-action="board-tab" data-tab="all">🗂 全部 Bot (${data.bots.length})</button>
+      </div>
+    `
+
+    let bodyHtml = ''
+    if (state.boardTab === 'current') {
+      bodyHtml = renderBoardCurrentBot(data, currentBot)
+    } else if (state.boardTab === 'sessions') {
+      bodyHtml = renderBoardSessions(data, currentBot)
+    } else {
+      bodyHtml = renderBoardAllBots(data, currentBot)
+    }
+
+    return `
+      ${state.boardError ? `<div class="notice-bar error"><span>${esc(state.boardError)}</span></div>` : ''}
+      ${state.boardNotice && !state.boardError ? `<div class="notice-bar success"><span>${esc(state.boardNotice)}</span></div>` : ''}
+      ${data.note ? `<div class="notice-bar warning"><span>${esc(data.note)}</span></div>` : ''}
+      ${subtabsHtml}
+      ${bodyHtml}
+    `
+  }
+
+  function renderBoardCurrentBot(data, bot) {
+    if (!bot) {
+      return `<div class="empty-box">未发现 Bot，创建 Bot 后即可在此自动切换对应看板。</div>`
+    }
+    const active = (bot.projects || []).filter(isWorktreeActive)
+    const idle = (bot.projects || []).filter((w) => !isWorktreeActive(w))
+    const uniqueRepos = new Set((bot.projects || []).map((w) => w.repo)).size
+    const cfg = bot.config
+    const botOptions = data.bots
+      .map((b) => `<option value="${esc(b.name)}" ${b.name === bot.name ? 'selected' : ''}>${esc(b.name)}</option>`)
+      .join('')
+
+    const renderWtRow = (wt) => {
+      const agents = Array.from(new Set((wt.sessions || []).map((s) => s.agentBucket))).slice(0, 4)
+      const badges = agents.map((a) => `<span class="mini-chip">${esc(a)}</span>`).join('')
+      return `
+        <div class="board-item clickable" data-action="open-workspace" data-workspace="${esc(wt.id)}">
+          <div class="board-item-main">
+            <div class="board-item-title">${esc(wt.repo)} / ${esc(wt.name)} ${wt.branch ? `<span class="mini-chip">${esc(wt.branch)}</span>` : ''}</div>
+            <div class="board-item-desc">${esc(wt.status)}${wt.path ? ' · ' + esc(wt.path) : ''}</div>
+          </div>
+          <div class="foot-chips">${badges}</div>
+        </div>
+      `
+    }
+
+    return `
+      <div class="board-card">
+        <div class="board-row">
+          <div>
+            <div style="font-size:13.5px;font-weight:700;">${esc((cfg && cfg.title) || bot.name)}</div>
+            ${cfg && cfg.subtitle ? `<div class="section-meta">${esc(cfg.subtitle)}</div>` : ''}
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <select class="bot-select" data-action="board-select-bot">${botOptions}</select>
+            ${
+              bot.workspaceId
+                ? `<button type="button" class="action-btn" data-action="open-workspace" data-workspace="${esc(bot.workspaceId)}">打开 Bot</button>`
+                : ''
+            }
+          </div>
+        </div>
+        <div class="stat-capsules">
+          <span class="mini-chip worker-live">${active.length} 活跃</span>
+          <span class="mini-chip">${uniqueRepos} 项目</span>
+          <span class="mini-chip">${idle.length} 空闲</span>
+          <span class="mini-chip">会话 ${bot.sessionStats ? bot.sessionStats.total : 0}</span>
+          ${
+            cfg && Array.isArray(cfg.metrics)
+              ? cfg.metrics.map((m) => `<span class="mini-chip">${esc(m.label)}: ${esc(m.value)}</span>`).join('')
+              : ''
+          }
+        </div>
+      </div>
+
+      <div class="board-card">
+        <div class="section-title">活跃工作区 (${active.length})</div>
+        ${
+          active.length > 0
+            ? `<div class="board-list">${active.map(renderWtRow).join('')}</div>`
+            : `<div class="section-meta">当前暂无活跃工作区</div>`
+        }
+        ${
+          idle.length > 0
+            ? `
+              <button type="button" class="action-btn" style="align-self:flex-start;" data-action="board-toggle-idle">
+                ${state.boardShowIdle ? '收起' : '展开'}空闲 / 历史工作区 (${idle.length})
+              </button>
+              ${state.boardShowIdle ? `<div class="board-list">${idle.map(renderWtRow).join('')}</div>` : ''}
+            `
+            : ''
+        }
+      </div>
+
+      ${
+        cfg && Array.isArray(cfg.sections) && cfg.sections.length
+          ? cfg.sections
+              .map(
+                (sec) => `
+              <div class="board-card">
+                <div class="section-title">${esc(sec.title)}</div>
+                <div class="board-list">
+                  ${(sec.items || [])
+                    .map(
+                      (it) => `
+                    <div class="board-item ${it.url || it.workspaceId ? 'clickable' : ''}"
+                      ${it.workspaceId ? `data-action="open-workspace" data-workspace="${esc(it.workspaceId)}"` : it.url ? `data-action="open-external" data-url="${esc(it.url)}"` : ''}>
+                      <div class="board-item-main">
+                        <div class="board-item-title">${esc(it.title)}</div>
+                        ${it.description || it.url ? `<div class="board-item-desc">${esc(it.description || it.url)}</div>` : ''}
+                      </div>
+                    </div>
+                  `
+                    )
+                    .join('')}
+                </div>
+              </div>
+            `
+              )
+              .join('')
+          : ''
+      }
+    `
+  }
+
+  function renderBoardAllBots(data, currentBot) {
+    const q = state.boardSearch.trim().toLowerCase()
+    const matchWt = (w) =>
+      !q ||
+      (w.name || '').toLowerCase().includes(q) ||
+      (w.repo || '').toLowerCase().includes(q) ||
+      (w.branch || '').toLowerCase().includes(q)
+
+    const botsHtml = data.bots
+      .map((bot) => {
+        const projects = (bot.projects || []).filter(matchWt)
+        const canTakeover = currentBot && currentBot.name !== bot.name
+        return `
+          <div class="board-card">
+            <div class="board-row">
+              <div class="section-title">🤖 ${esc(bot.name)} <span class="section-meta">(${projects.length} 工作区 · ${bot.sessionStats ? bot.sessionStats.total : 0} 会话)</span></div>
+              ${bot.workspaceId ? `<button type="button" class="action-btn" data-action="open-workspace" data-workspace="${esc(bot.workspaceId)}">打开</button>` : ''}
+            </div>
+            <div class="board-list">
+              ${
+                projects.length
+                  ? projects
+                      .slice(0, 25)
+                      .map(
+                        (wt) => `
+                    <div class="board-item">
+                      <div class="board-item-main clickable" data-action="open-workspace" data-workspace="${esc(wt.id)}">
+                        <div class="board-item-title">${esc(wt.repo)} / ${esc(wt.name)}</div>
+                        <div class="board-item-desc">${esc(wt.status)}${wt.branch ? ' · ' + esc(wt.branch) : ''}</div>
+                      </div>
+                      ${
+                        canTakeover && wt.kind === 'worktree'
+                          ? `<button type="button" class="action-btn" ${state.busyAction ? 'disabled' : ''} data-action="takeover-worktree" data-worktree="${esc(wt.id)}" data-target-bot="${esc(currentBot.name)}">接管到 ${esc(currentBot.name)}</button>`
+                          : ''
+                      }
+                    </div>
+                  `
+                      )
+                      .join('')
+                  : `<div class="section-meta">无匹配工作区</div>`
+              }
+            </div>
+          </div>
+        `
+      })
+      .join('')
+
+    const unassigned = (data.unassigned || []).filter(matchWt)
+    const unassignedHtml = unassigned.length
+      ? `
+        <div class="board-card">
+          <div class="section-title">未归属工作区 (${unassigned.length})</div>
+          <div class="board-list">
+            ${unassigned
+              .slice(0, 30)
+              .map(
+                (wt) => `
+              <div class="board-item">
+                <div class="board-item-main clickable" data-action="open-workspace" data-workspace="${esc(wt.id)}">
+                  <div class="board-item-title">${esc(wt.repo)} / ${esc(wt.name)}</div>
+                  <div class="board-item-desc">${esc(wt.status)}${wt.branch ? ' · ' + esc(wt.branch) : ''}</div>
+                </div>
+                ${
+                  currentBot && wt.kind === 'worktree'
+                    ? `<button type="button" class="action-btn primary" ${state.busyAction ? 'disabled' : ''} data-action="takeover-worktree" data-worktree="${esc(wt.id)}" data-target-bot="${esc(currentBot.name)}">接管到当前 Bot</button>`
+                    : ''
+                }
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+      : ''
+
+    return `
+      <div class="filter-row">
+        <input type="search" class="text-input" placeholder="筛选项目 / worktree / 分支…" value="${esc(state.boardSearch)}" data-action="board-search" />
+      </div>
+      ${botsHtml}
+      ${unassignedHtml}
+    `
+  }
+
+  function renderBoardSessions(data, currentBot) {
+    const allSessions = Array.isArray(data.sessions) ? data.sessions : []
+    const q = state.sessionQuery.trim().toLowerCase()
+    const filtered = allSessions.filter((s) => {
+      if (state.sessionScope === 'current' && currentBot) {
+        const owner = s.assignedBot || s.botName || s.matchedBotName
+        if (owner !== currentBot.name) return false
+      }
+      if (state.sessionSource !== 'all' && s.source !== state.sessionSource) return false
+      if (state.sessionAgent !== 'all' && s.agentBucket !== state.sessionAgent) return false
+      if (state.sessionCategory !== 'all' && s.category !== state.sessionCategory) return false
+      if (q) {
+        const hay = `${s.title || ''} ${s.prompt || ''} ${s.repo || ''} ${s.botName || ''} ${s.id || ''}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+
+    const catDefs = data.categories || []
+    const catMap = new Map(catDefs.map((c) => [c.id, c.label]))
+
+    const inspected =
+      state.inspectedSessionKey != null
+        ? allSessions.find((s) => (s.externalSessionId || s.orcaSessionId || s.id) === state.inspectedSessionKey) || null
+        : null
+
+    const rowsHtml = filtered
+      .slice(0, 60)
+      .map((s) => {
+        const skey = s.externalSessionId || s.orcaSessionId || s.id
+        const catLabel = catMap.get(s.category) || s.category
+        return `
+          <div class="board-item">
+            <div class="board-item-main clickable" data-action="inspect-session" data-skey="${esc(skey)}">
+              <div class="board-item-title">[${esc(s.agentBucket)}] ${esc(s.title)}</div>
+              <div class="board-item-desc">${s.source === 'external' ? '外部待接管' : 'Orca'} · ${esc(catLabel)} · ${esc(s.repo || s.cwd || '')} · ${esc(s.state)}</div>
+            </div>
+            <div style="display:flex;gap:4px;">
+              ${
+                s.source === 'external'
+                  ? `<button type="button" class="action-btn primary" ${state.busyAction ? 'disabled' : ''} data-action="takeover-external" data-skey="${esc(skey)}">Resume 接管</button>`
+                  : `<button type="button" class="action-btn" data-action="focus-session" data-workspace="${esc(s.worktreeId)}" data-pane="${esc(s.paneKey || '')}">跳转</button>`
+              }
+            </div>
+          </div>
+        `
+      })
+      .join('')
+
+    const inspectorHtml = inspected
+      ? `
+        <div class="board-card">
+          <div class="board-row">
+            <div class="section-title">会话详情：[${esc(inspected.agentBucket)}] ${esc(inspected.title)}</div>
+            <button type="button" class="drawer-close" data-action="close-session-inspector">×</button>
+          </div>
+          <div class="section-meta">ID: ${esc(inspected.id)} · 来源: ${esc(inspected.source)} · 状态: ${esc(inspected.state)}</div>
+          ${inspected.prompt ? `<div class="drawer-text">Prompt: ${esc(inspected.prompt)}</div>` : ''}
+          <div class="dep-chip-list">
+            ${catDefs
+              .map(
+                (c) =>
+                  `<button type="button" class="dep-jump-chip ${inspected.category === c.id ? 'is-done' : ''}" data-action="set-session-cat" data-skey="${esc(inspected.externalSessionId || inspected.orcaSessionId || inspected.id)}" data-cat="${esc(c.id)}">${esc(c.label)}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+      : ''
+
+    return `
+      <div class="filter-row">
+        <input type="search" class="text-input" placeholder="搜索会话标题 / Prompt / Repo…" value="${esc(state.sessionQuery)}" data-action="session-search" />
+        <select class="bot-select" data-action="session-source">
+          <option value="all" ${state.sessionSource === 'all' ? 'selected' : ''}>全部来源</option>
+          <option value="orca" ${state.sessionSource === 'orca' ? 'selected' : ''}>Orca 托管</option>
+          <option value="external" ${state.sessionSource === 'external' ? 'selected' : ''}>外部待接管</option>
+        </select>
+        <select class="bot-select" data-action="session-agent">
+          <option value="all" ${state.sessionAgent === 'all' ? 'selected' : ''}>全部 Agent</option>
+          <option value="agy" ${state.sessionAgent === 'agy' ? 'selected' : ''}>agy</option>
+          <option value="claude" ${state.sessionAgent === 'claude' ? 'selected' : ''}>claude</option>
+          <option value="codex" ${state.sessionAgent === 'codex' ? 'selected' : ''}>codex</option>
+        </select>
+        <button type="button" class="action-btn" data-action="export-sessions-json">导出 JSON</button>
+      </div>
+      ${inspectorHtml}
+      <div class="board-card">
+        <div class="section-title">会话列表 (${filtered.length}${filtered.length > 60 ? ' · 显示前 60' : ''})</div>
+        ${filtered.length ? `<div class="board-list">${rowsHtml}</div>` : `<div class="empty-box">当前筛选条件下暂无 Agent 会话</div>`}
+      </div>
+    `
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Render
+  // ---------------------------------------------------------------------------
+  function render() {
+    const root = document.getElementById('app')
+    if (!root) return
+
+    const dag = state.dag
+    const bots = (dag && Array.isArray(dag.bots) && dag.bots) || []
+    const selectedBot = state.selectedBot || (dag && dag.selectedBot) || ''
+
+    const botSelectOptions = bots.length
+      ? bots
+          .map(
+            (b) =>
+              `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)} (${b.openCount})</option>`
+          )
+          .join('') + `<option value="all" ${selectedBot === 'all' ? 'selected' : ''}>全部 Bot</option>`
+      : `<option value="">自动跟随</option>`
+
+    const isRefreshing = dagInFlight || boardInFlight
+    const updatedAt = state.view === 'dag' ? dag && dag.updatedAt : state.board && state.board.updatedAt
+
+    let visibleEdgeCount = 0
+    if (dag && Array.isArray(dag.nodes) && Array.isArray(dag.edges)) {
+      const pool = state.showDone
+        ? dag.nodes
+        : dag.nodes.filter((n) => n.dagStatus !== 'done' && n.dagStatus !== 'cancelled')
+      const set = new Set(pool.map((n) => n.number))
+      visibleEdgeCount = dag.edges.filter((e) => set.has(e.from) && set.has(e.to)).length
+    }
+
+    const subStatus =
+      state.view === 'dag' && dag && dag.stats
+        ? `<span class="live-dot"></span><span>${dag.stats.activeWorkers} 活跃 Worker · ${visibleEdgeCount} ${state.showDone ? '总' : '活跃'}依赖边</span>`
+        : `<span class="live-dot"></span><span>Bot 工作区与会话看板</span>`
+
+    root.innerHTML = `
+      <header class="cmd-header">
+        <div class="brand-group">
+          <div class="brand-icon" aria-hidden="true">🤖</div>
+          <div class="brand-title-wrap">
+            <div class="brand-title">${state.view === 'dag' ? '机器人任务拓扑工坊' : 'Bot 项目看板'}</div>
+            <div class="brand-sub">${subStatus}</div>
+          </div>
+        </div>
+        <div class="header-controls">
+          <div class="view-switch" role="tablist" aria-label="视图切换">
+            <button type="button" role="tab" aria-selected="${state.view === 'dag'}" class="view-btn ${state.view === 'dag' ? 'active' : ''}" data-action="switch-view" data-view="dag">🤖 拓扑工坊</button>
+            <button type="button" role="tab" aria-selected="${state.view === 'board'}" class="view-btn ${state.view === 'board' ? 'active' : ''}" data-action="switch-view" data-view="board">📋 看板列表</button>
+          </div>
+          ${
+            state.view === 'dag'
+              ? `<select class="bot-select" aria-label="选择 Bot" data-action="dag-select-bot">${botSelectOptions}</select>`
+              : ''
+          }
+          <button type="button" class="icon-btn ${isRefreshing ? 'spinning' : ''}" ${isRefreshing ? 'disabled' : ''} data-action="refresh-all" title="立即刷新">
+            <span class="spin-glyph">↻</span>
+          </button>
+        </div>
+      </header>
+      <main class="main-body">
+        ${state.view === 'dag' ? renderDagView() : renderBoardView()}
+      </main>
+      <footer class="cmd-footer">
+        <span>Bot DAG Command Deck · v0.5.0</span>
+        <span>${updatedAt ? `更新于 ${formatAgo(updatedAt)}前 · 15s 自动同步` : '实时连接 Orca Worker'}</span>
+      </footer>
+    `
+  }
+
+  // ---------------------------------------------------------------------------
+  // Event Handling (Single Delegated Listener — Zero Leaks)
+  // ---------------------------------------------------------------------------
+  async function handleClick(ev) {
+    const target = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null
+    if (!target) return
+    const action = target.getAttribute('data-action')
+
+    if (action === 'switch-view') {
+      const next = target.getAttribute('data-view')
+      if (next === 'dag' || next === 'board') {
+        state.view = next
+        render()
+        if (next === 'board' && !state.board) void refreshBoard()
+        if (next === 'dag' && !state.dag) void refreshDag(false)
+      }
+      return
+    }
+
+    if (action === 'refresh-all') {
+      if (state.view === 'dag') void refreshDag(true)
+      else void refreshBoard()
+      return
+    }
+
+    if (action === 'refresh-board') {
+      void refreshBoard()
+      return
+    }
+
+    if (action === 'filter-status') {
+      const st = target.getAttribute('data-status') || 'all'
+      state.statusFilter = state.statusFilter === st && st !== 'all' ? 'all' : st
+      render()
+      return
+    }
+
+    if (action === 'toggle-done') {
+      state.showDone = !state.showDone
+      render()
+      return
+    }
+
+    if (action === 'toggle-dir') {
+      const currentEffective = state.layoutDirManual
+        ? state.layoutDir
+        : window.innerWidth && window.innerWidth < 540
+          ? 'TB'
+          : 'LR'
+      state.layoutDirManual = true
+      state.layoutDir = currentEffective === 'LR' ? 'TB' : 'LR'
+      render()
+      return
+    }
+
+    if (action === 'select-node') {
+      const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
+      if (Number.isInteger(num)) {
+        state.selectedNodeNum = state.selectedNodeNum === num ? null : num
+        render()
+      }
+      return
+    }
+
+    if (action === 'close-drawer') {
+      state.selectedNodeNum = null
+      render()
+      return
+    }
+
+    // Legacy board interactions
+    if (action === 'board-tab') {
+      const t = target.getAttribute('data-tab')
+      if (t === 'current' || t === 'sessions' || t === 'all') {
+        state.boardTab = t
+        render()
+      }
+      return
+    }
+
+    if (action === 'board-toggle-idle') {
+      state.boardShowIdle = !state.boardShowIdle
+      render()
+      return
+    }
+
+    if (action === 'open-workspace') {
+      const workspaceId = target.getAttribute('data-workspace')
+      if (workspaceId) {
+        try {
+          await requestWorker('board.open', { workspaceId })
+        } catch (err) {
+          state.boardError = err.message || String(err)
+          render()
+        }
+      }
+      return
+    }
+
+    if (action === 'open-external') {
+      const url = target.getAttribute('data-url')
+      if (url && window.orca && window.orca.shell && window.orca.shell.openExternal) {
+        await window.orca.shell.openExternal(url).catch(() => {})
+      }
+      return
+    }
+
+    if (action === 'focus-session') {
+      const workspaceId = target.getAttribute('data-workspace') || ''
+      const paneKey = target.getAttribute('data-pane') || null
+      try {
+        await requestWorker('board.focusSession', { workspaceId, paneKey })
+      } catch (err) {
+        state.boardError = err.message || String(err)
+        render()
+      }
+      return
+    }
+
+    if (action === 'takeover-worktree') {
+      const worktreeId = target.getAttribute('data-worktree')
+      const targetBotName = target.getAttribute('data-target-bot')
+      if (!worktreeId || !targetBotName || state.busyAction) return
+      state.busyAction = true
+      state.boardError = null
+      render()
+      try {
+        const res = await requestWorker('board.takeoverWorktree', { worktreeId, targetBotName })
+        if (res && res.snapshot) state.board = res.snapshot
+        state.boardNotice = res && res.message ? res.message : '接管完成'
+        if (res && res.ok === false) state.boardError = res.message || '接管失败'
+      } catch (err) {
+        state.boardError = err.message || String(err)
+      } finally {
+        state.busyAction = false
+        render()
+      }
+      return
+    }
+
+    if (action === 'inspect-session') {
+      const skey = target.getAttribute('data-skey')
+      state.inspectedSessionKey = state.inspectedSessionKey === skey ? null : skey
+      render()
+      return
+    }
+
+    if (action === 'close-session-inspector') {
+      state.inspectedSessionKey = null
+      render()
+      return
+    }
+
+    if (action === 'takeover-external') {
+      const skey = target.getAttribute('data-skey')
+      if (!skey || !state.board || state.busyAction) return
+      const s = (state.board.sessions || []).find(
+        (x) => (x.externalSessionId || x.orcaSessionId || x.id) === skey
+      )
+      if (!s) return
+      const curBot = resolveSelectedBoardBot(state.board)
+      state.busyAction = true
+      state.boardError = null
+      render()
+      try {
+        const res = await requestWorker('board.takeoverExternalSession', {
+          sessionId: s.externalSessionId || s.id,
+          agentBucket: s.agentBucket,
+          cwd: s.cwd,
+          targetWorktreeId: s.matchedWorktreeId,
+          targetBotName: curBot ? curBot.name : null,
+          category: s.category
+        })
+        if (res && res.snapshot) state.board = res.snapshot
+        state.boardNotice = res && res.message ? res.message : '已拉起接管终端'
+        if (res && res.ok === false) state.boardError = res.message || '接管失败'
+      } catch (err) {
+        state.boardError = err.message || String(err)
+      } finally {
+        state.busyAction = false
+        render()
+      }
+      return
+    }
+
+    if (action === 'set-session-cat') {
+      const sessionKey = target.getAttribute('data-skey')
+      const category = target.getAttribute('data-cat')
+      if (!sessionKey || !category || state.busyAction) return
+      state.busyAction = true
+      render()
+      try {
+        const res = await requestWorker('board.setSessionCategory', { sessionKey, category })
+        if (res && res.snapshot) state.board = res.snapshot
+        state.boardNotice = res && res.message ? res.message : '分类已更新'
+      } catch (err) {
+        state.boardError = err.message || String(err)
+      } finally {
+        state.busyAction = false
+        render()
+      }
+      return
+    }
+
+    if (action === 'export-sessions-json') {
+      if (!state.board) return
+      const payload = JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          total: (state.board.sessions || []).length,
+          sessions: state.board.sessions || []
+        },
+        null,
+        2
+      )
+      if (window.orca && window.orca.files && window.orca.files.saveAs) {
+        const res = await window.orca.files.saveAs({
+          suggestedName: 'bot-sessions-analysis.json',
+          mimeType: 'application/json',
+          data: payload
+        })
+        if (res && res.status === 'saved') {
+          state.boardNotice = '已导出会话分析 JSON'
+          render()
+        }
+      }
+    }
+  }
+
+  function handleChangeOrInput(ev) {
+    const target = ev.target
+    if (!target || !target.getAttribute) return
+    const action = target.getAttribute('data-action')
+    if (action === 'dag-select-bot') {
+      state.selectedBot = target.value
+      state.selectedNodeNum = null
+      void refreshDag(true)
+      return
+    }
+    if (action === 'board-select-bot') {
+      state.boardManualBot = target.value
+      render()
+      return
+    }
+    if (action === 'board-search') {
+      state.boardSearch = target.value
+      render()
+      return
+    }
+    if (action === 'session-search') {
+      state.sessionQuery = target.value
+      render()
+      return
+    }
+    if (action === 'session-source') {
+      state.sessionSource = target.value
+      render()
+      return
+    }
+    if (action === 'session-agent') {
+      state.sessionAgent = target.value
+      render()
+      return
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle & Leak-Free Polling
+  // ---------------------------------------------------------------------------
+  function startPolling() {
+    stopPolling()
+    pollTimer = setInterval(() => {
+      if (document.hidden) return
+      if (state.view === 'dag') void refreshDag(false)
+      else void refreshBoard()
+    }, POLL_INTERVAL_MS)
+  }
+
+  function stopPolling() {
+    if (pollTimer != null) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+  }
+
+  function init() {
+    const root = document.getElementById('app')
+    if (root) {
+      root.addEventListener('click', handleClick)
+      root.addEventListener('change', handleChangeOrInput)
+      root.addEventListener('input', handleChangeOrInput)
+    }
+
+    if (window.orca && window.orca.plugin && typeof window.orca.plugin.on === 'function') {
+      disposables.push(
+        window.orca.plugin.on('board.updated', (snap) => {
+          state.board = snap
+          if (state.view === 'board') render()
+        })
+      )
+      disposables.push(
+        window.orca.plugin.on('dag.updated', (snap) => {
+          state.dag = snap
+          if (state.view === 'dag') render()
+        })
+      )
+    }
+
+    if (window.orca && typeof window.orca.on === 'function') {
+      disposables.push(
+        window.orca.on('theme', () => {
+          // CSS variables + html.light/dark already updated by Orca shell
+        })
+      )
+    }
+
+    const onVisibility = () => {
+      if (!document.hidden && state.view === 'dag') {
+        void refreshDag(false)
+      }
+    }
+    let resizeRaf = null
+    const onResize = () => {
+      if (state.layoutDirManual || state.view !== 'dag') return
+      if (resizeRaf != null) cancelAnimationFrame(resizeRaf)
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null
+        render()
+      })
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('resize', onResize)
+
+    window.addEventListener('beforeunload', () => {
+      stopPolling()
+      if (resizeRaf != null) cancelAnimationFrame(resizeRaf)
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('resize', onResize)
+      for (const d of disposables) {
+        try {
+          if (d && typeof d.dispose === 'function') d.dispose()
+        } catch {
+          // ignore
+        }
+      }
+      disposables = []
+    })
+
+    // Default to DAG Command Deck immediately
+    void refreshDag(false)
+    startPolling()
+  }
+
+  init()
+})()

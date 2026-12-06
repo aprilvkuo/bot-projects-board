@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-projects-board",
   "name": "Bot Projects Board",
-  "version": "0.4.2",
-  "description": "Right-sidebar dashboard that follows the active Orca bot, discovers and takes over both Orca-managed and external (agy/claude/codex) sessions, and supports auto/manual session classification, group-by views, and structured JSON analysis export.",
+  "version": "0.5.0",
+  "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊) & Bot Projects Board: visualizes live Orca Items & Workers as animated SVG cyber-robots with auto-parsed dependency DAGs, Ready/Blocked filtering, and one-click toggle to full Bot Projects & Sessions Board.",
   "repository": "https://github.com/aprilvkuo/bot-projects-board",
   "license": "MIT",
   "engines": {
@@ -18,8 +18,7 @@
         "id": "bot-projects-board",
         "title": "Bot 项目看板",
         "icon": "bot",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "panel/index.html"
       }
     ],
     "events": [

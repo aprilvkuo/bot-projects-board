@@ -21,6 +21,8 @@ import type {
   BotBoardMetric,
   BotBoardSection,
   BotGroup,
+  DagGetInput,
+  DagSnapshot,
   ExternalAgentBucket,
   SessionCategoryDef,
   SessionStats,
@@ -35,6 +37,7 @@ import type {
   TakeoverWorktreeOutput,
   WorkspaceState
 } from './protocol'
+import { clearDagCaches, collectDagSnapshot } from './dag-collector'
 
 const execFileAsync = promisify(execFile)
 
@@ -222,6 +225,7 @@ let savedEnvsCache: {
 export function clearWorkerCaches(): void {
   externalCache = null
   savedEnvsCache = null
+  clearDagCaches()
 }
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const EMBEDDED_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
@@ -2791,7 +2795,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   let cachedAt = 0
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
 
-  log('worker activated (v0.4.2)')
+  log('worker activated (v0.5.0)')
 
   const runFullRefresh = (forceBroadcast: boolean): Promise<BoardSnapshot> => {
     if (inFlightRefresh) return inFlightRefresh
@@ -2888,6 +2892,35 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     )
     log(`board.get returned fast bootstrap in ${Date.now() - startedAt}ms (bots=${fast.bots.length})`)
     return fast
+  })
+
+  orca.panels.handle('dag.get', async (input?: DagGetInput): Promise<DagSnapshot> => {
+    const startedAt = Date.now()
+    const settings = await readSettings(orca)
+    const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
+    const [hostWorkspaces, focusedContext] = await Promise.all([
+      loadHostWorkspaces(orca),
+      loadFocusedContext(orca)
+    ])
+    const hostSnap = buildSnapshotFromHostOnly(
+      hostWorkspaces,
+      settings.showUnassigned,
+      focusedContext,
+      {},
+      ''
+    )
+    const activeBotName = cachedSnapshot?.activeBotName ?? hostSnap.activeBotName ?? null
+    const dag = await collectDagSnapshot({
+      orcaBin,
+      env: buildCliEnv(),
+      runner,
+      activeBotName,
+      input
+    })
+    log(
+      `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, edges=${dag.stats.edgeCount})`
+    )
+    return dag
   })
 
   orca.panels.handle('board.open', async ({ workspaceId }) => {
