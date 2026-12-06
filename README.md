@@ -1,8 +1,23 @@
 # Bot Projects Board (`bot-projects-board`)
 
-Orca 右边侧栏常驻插件：自动跟随当前切换的 Bot 展示专属看板，完整呈现 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 Antigravity/agy、Claude Code、Codex）**，并支持**一键接管会话/工作区**、**自动 + 手动持久化分类**、**多维度分组视图**和**结构化 JSON 分析导出**。
+Orca 右边侧栏常驻插件：**机器人任务拓扑工坊（Bot DAG Command Deck）** + **Bot 项目与会话看板**双视图一键切换。默认打开「🤖 拓扑工坊」，将实时 Orca Items 与活跃 Workers 渲染为动态 SVG 赛博小机器人与带电流脉冲连线的自动分层 DAG 拓扑图；一键切回「📋 看板列表」可无损使用原有 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 agy / claude / codex）** 接管、分类与 JSON 导出功能。
 
-## 功能（v0.4.0）
+## 功能（v0.5.0）
+
+### 0. 机器人任务拓扑工坊（Bot DAG Command Deck，默认主视图）
+
+- **双视图一键切换**：顶部工具栏提供 `🤖 拓扑工坊`（默认）与 `📋 看板列表` 一键切换，完整保留原有看板能力。
+- **动态 SVG 动画赛博小机器人**：纯内联 SVG + CSS 动画，玻璃拟态霓虹质感，自动适配 Orca 深/浅色主题：
+  - **🟢 运行中（Working）**：天线脉冲辐射、眼睛眨动、敲代码微动效 + 卡片霓虹扫光；
+  - **⚡ 可立刻并发（Ready）**：跃跃欲试微跳动 + 绿色呼吸脉冲 `READY 可并发` 徽章；
+  - **⏳ 等待上游（Blocked）**：戴护目镜扫描 + 迷你信号灯闪烁 + 虚线电流脉冲连线；
+  - **🟡 待你拍板（Needs You）**：挥舞高亮提示旗 + 脉动提醒信标；
+  - **✅ 已结项（Done）**：戴小皇冠 + 胜利手势，默认收纳折叠以保持画布清爽，支持一键展开完整依赖链。
+- **真实依赖拓扑自动解析与防环布局**：
+  - 实时通过 Orca CLI 读取 `bot list`、`bot item list --all`、`bot item show`（按 `lastEventId` 缓存零冗余）与 `bot work list`。
+  - 自动解析标题、描述、Done means、等待说明与评论中的中英文依赖写法：`depends_on: #N / item:N / N / [N, M]`、`blocked by #N`、`依赖 Item N / #N / item:N`、`排在 Item N / #N`、`阻塞于 Item N`、`前置 Item N`、`待 Item N ... 后`、`item:N`；自动去重、排除自环并通过三色 DFS 安全断环防止死循环。
+  - 按最长路径拓扑分层（`L0 源头执行 → L1 一级接力 → L2 二级接力`），绘制平滑 SVG 三次贝塞尔曲线与流动能量粒子；支持水平流/垂直流切换与窄侧栏自适应。
+  - 顶部状态统计胶囊（`全部活跃` / `运行中` / `可立刻并发` / `等待上游` / `待你拍板` / `已结项折叠开关`）一键筛选高亮；点击任意节点展开底部详情抽屉，查看实时 Worker、可跳转上下游阻塞项、Done means 与最新备注。
 
 ### 1. 会话与工作区一键接管（Orca 内部 + 外部 agy / claude / codex）
 

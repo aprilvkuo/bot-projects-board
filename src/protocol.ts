@@ -272,10 +272,129 @@ export interface SetSessionCategoryOutput {
   snapshot?: BoardSnapshot
 }
 
+// ---------------------------------------------------------------------------
+// Bot DAG Command Deck (机器人任务拓扑工坊) protocol types
+// ---------------------------------------------------------------------------
+
+export type DagRawItemStatus =
+  | 'in_progress'
+  | 'planned'
+  | 'needs_you'
+  | 'waiting'
+  | 'done'
+  | 'cancelled'
+  | 'unknown'
+
+export type DagNodeStatus =
+  | 'working'
+  | 'ready'
+  | 'blocked'
+  | 'needs_you'
+  | 'waiting'
+  | 'done'
+  | 'cancelled'
+
+export interface DagLinkedWorker {
+  id: string | null
+  dispatchId: string
+  title: string
+  agent: string | null
+  state: string
+  startedAt: number | null
+  pr: string | null
+  sourceTitle: string | null
+}
+
+export interface DagItemComment {
+  id: string
+  at: number | null
+  text: string
+}
+
+export interface DagNode {
+  number: number
+  uid: string
+  botName: string
+  title: string
+  shortTitle: string
+  description: string | null
+  doneMeans: string | null
+  rawStatus: DagRawItemStatus
+  dagStatus: DagNodeStatus
+  chatTitle: string | null
+  chatKind: string | null
+  waitNote: string | null
+  questionText: string | null
+  closeNote: string | null
+  dependsOn: number[]
+  activeBlockers: number[]
+  dependents: number[]
+  cycleDependsOn: number[]
+  layer: number
+  laneIndex: number
+  componentId: number
+  isInChain: boolean
+  workers: DagLinkedWorker[]
+  activeWorkers: DagLinkedWorker[]
+  comments: DagItemComment[]
+  createdAt: number | null
+  updatedAt: number | null
+  closedAt: number | null
+}
+
+export interface DagEdge {
+  id: string
+  from: number
+  to: number
+  state: 'active' | 'blocked' | 'done' | 'cycle'
+  isCycle: boolean
+}
+
+export interface DagStats {
+  totalOpen: number
+  totalAll: number
+  working: number
+  ready: number
+  blocked: number
+  needsYou: number
+  waiting: number
+  done: number
+  cancelled: number
+  activeWorkers: number
+  edgeCount: number
+  cycleEdgeCount: number
+}
+
+export interface DagBotSummary {
+  name: string
+  openCount: number
+  doneCount: number
+  workingCount: number
+  activeWorkerCount: number
+}
+
+export interface DagSnapshot {
+  selectedBot: string
+  activeBotName: string | null
+  bots: DagBotSummary[]
+  nodes: DagNode[]
+  edges: DagEdge[]
+  stats: DagStats
+  note: string | null
+  updatedAt: number
+}
+
+export interface DagGetInput {
+  botName?: string | null
+  force?: boolean
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Reads the current bot -> attached projects/worktrees -> agent sessions (Orca + external) tree and categories. */
     'board.get': { output: BoardSnapshot }
+    /** Reads Orca items and active workers to build the interactive Bot DAG Command Deck snapshot. */
+    'dag.get': { input?: DagGetInput; output: DagSnapshot }
     /** Focuses or opens a workspace/worktree in Orca. */
     'board.open': { input: { workspaceId: string }; output: { ok: boolean } }
     /** Focuses a specific agent session terminal when supported, falling back to opening its workspace. */
@@ -307,5 +426,7 @@ declare module 'orca' {
   interface PluginPanelEvents {
     /** Posted to every open panel when workspaces, focus, categories, or settings change. */
     'board.updated': BoardSnapshot
+    /** Posted to open panels when bot items / workers DAG state refreshes. */
+    'dag.updated': DagSnapshot
   }
 }
