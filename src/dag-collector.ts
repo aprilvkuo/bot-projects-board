@@ -377,6 +377,7 @@ export async function collectDagSnapshotWithWorkers(opts: {
     let openCount = 0
     let doneCount = 0
     let workingCount = 0
+    let needsYouCount = 0
     for (const it of items) {
       const st = normalizeRawItemStatus(it.status)
       if (isTerminalItemStatus(st)) {
@@ -384,6 +385,7 @@ export async function collectDagSnapshotWithWorkers(opts: {
       } else {
         openCount++
         if (st === 'in_progress') workingCount++
+        if (st === 'needs_you') needsYouCount++
       }
     }
     const wStats = summarizeWorkers(workers)
@@ -392,6 +394,7 @@ export async function collectDagSnapshotWithWorkers(opts: {
       openCount,
       doneCount,
       workingCount,
+      needsYouCount,
       activeWorkerCount: wStats.active,
       finishedWorkerCount: wStats.finished,
       totalWorkerCount: wStats.total
@@ -482,6 +485,12 @@ export async function collectDagSnapshotWithWorkers(opts: {
           workers: allRawWorkers,
           note: null
         })
+
+  const globalNeedsYouItems = globalDag.nodes.filter((n) => n.dagStatus === 'needs_you')
+  dag.globalNeedsYouItems = globalNeedsYouItems
+  dag.stats.globalNeedsYou = globalNeedsYouItems.length
+  globalDag.globalNeedsYouItems = globalNeedsYouItems
+  globalDag.stats.globalNeedsYou = globalNeedsYouItems.length
 
   return { dag, globalDag, allWorkers }
 }

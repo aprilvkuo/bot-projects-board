@@ -188,6 +188,7 @@ export interface BotGroup {
   homeSessions: BoardAgentSession[]
   sessionStats: SessionStats
   workerStats?: WorkerStats
+  needsYouCount?: number
   config: BotBoardConfig | null
 }
 
@@ -197,6 +198,7 @@ export interface BoardSnapshot {
   sessions: BoardAgentSession[]
   sessionStats: SessionStats
   workerStats?: WorkerStats
+  needsYouItems?: DagNode[]
   categories: SessionCategoryDef[]
   externalDiscoveryEnabled: boolean
   externalSessionCount: number
@@ -319,6 +321,18 @@ export interface DagItemComment {
   text: string
 }
 
+export interface DagQuestionReply {
+  label: string
+  detail?: string | null
+  recommended?: boolean
+}
+
+export interface DagQuestionDecision {
+  question: string
+  replies: DagQuestionReply[]
+  multi?: boolean
+}
+
 export interface DagNode {
   number: number
   uid: string
@@ -329,10 +343,13 @@ export interface DagNode {
   doneMeans: string | null
   rawStatus: DagRawItemStatus
   dagStatus: DagNodeStatus
+  chatId?: string | null
   chatTitle: string | null
   chatKind: string | null
   waitNote: string | null
   questionText: string | null
+  questionGist?: string | null
+  questionDecisions?: DagQuestionDecision[]
   closeNote: string | null
   dependsOn: number[]
   activeBlockers: number[]
@@ -365,6 +382,7 @@ export interface DagStats {
   ready: number
   blocked: number
   needsYou: number
+  globalNeedsYou?: number
   waiting: number
   done: number
   cancelled: number
@@ -383,6 +401,7 @@ export interface DagBotSummary {
   openCount: number
   doneCount: number
   workingCount: number
+  needsYouCount?: number
   activeWorkerCount: number
   finishedWorkerCount: number
   totalWorkerCount: number
@@ -394,6 +413,7 @@ export interface DagSnapshot {
   bots: DagBotSummary[]
   nodes: DagNode[]
   edges: DagEdge[]
+  globalNeedsYouItems?: DagNode[]
   stats: DagStats
   note: string | null
   updatedAt: number
@@ -404,12 +424,27 @@ export interface DagGetInput {
   force?: boolean
 }
 
+export interface DagOpenItemInput {
+  botName: string
+  chatId?: string | null
+  itemNumber?: number | null
+}
+
+export interface DagOpenItemOutput {
+  ok: boolean
+  openedChat: boolean
+  openedWorkspace: boolean
+  message: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Reads the current bot -> attached projects/worktrees -> agent sessions (Orca + external) tree and categories. */
     'board.get': { output: BoardSnapshot }
     /** Reads Orca items and active workers to build the interactive Bot DAG Command Deck snapshot. */
     'dag.get': { input?: DagGetInput; output: DagSnapshot }
+    /** Opens the owning Bot workspace and focuses the item's chat tab in Orca. */
+    'dag.openItem': { input: DagOpenItemInput; output: DagOpenItemOutput }
     /** Focuses or opens a workspace/worktree in Orca. */
     'board.open': { input: { workspaceId: string }; output: { ok: boolean } }
     /** Focuses a specific agent session terminal when supported, falling back to opening its workspace. */
