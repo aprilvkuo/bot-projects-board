@@ -14,6 +14,7 @@ import {
   type CliBotItemRow,
   type CliBotWorkRow
 } from './dag'
+import type { BotWorkerRecord } from './status-bar'
 
 export type DagCliRunner = (
   file: string,
@@ -328,13 +329,19 @@ async function fetchItemComments(
   return comments
 }
 
-export async function collectDagSnapshot(opts: {
+export interface CollectedDagResult {
+  dag: DagSnapshot
+  globalDag: DagSnapshot
+  allWorkers: BotWorkerRecord[]
+}
+
+export async function collectDagSnapshotWithWorkers(opts: {
   orcaBin: string
   env: NodeJS.ProcessEnv
   runner: DagCliRunner
   activeBotName: string | null
   input?: DagGetInput
-}): Promise<DagSnapshot> {
+}): Promise<CollectedDagResult> {
   const force = Boolean(opts.input?.force)
   const discoveredBots = await queryBotList(opts.orcaBin, opts.env, opts.runner, force)
 
@@ -344,7 +351,7 @@ export async function collectDagSnapshot(opts: {
   }
 
   if (botNames.length === 0) {
-    return buildDagSnapshot({
+    const empty = buildDagSnapshot({
       selectedBot: opts.activeBotName || 'default',
       activeBotName: opts.activeBotName,
       bots: [],
@@ -352,6 +359,7 @@ export async function collectDagSnapshot(opts: {
       workers: [],
       note: '未发现可用的 Orca Bot（请确认 orca CLI 可访问）'
     })
+    return { dag: empty, globalDag: empty, allWorkers: [] }
   }
 
   // Fetch item lists & work lists for all bots in parallel (typically 1-5 bots, ~300ms total)
@@ -443,7 +451,7 @@ export async function collectDagSnapshot(opts: {
     ).catch(() => [])
   })
 
-  return buildDagSnapshot({
+  const dag = buildDagSnapshot({
     selectedBot,
     activeBotName: opts.activeBotName,
     bots: botSummaries,
@@ -451,4 +459,57 @@ export async function collectDagSnapshot(opts: {
     workers: combinedWorkers,
     note: null
   })
+
+  const allWorkers: BotWorkerRecord[] = []
+  const allItems: CliBotItemRow[] = []
+  const allRawWorkers: CliBotWorkRow[] = []
+  for (const g of perBotData) {
+    allItems.push(...g.items)
+    allRawWorkers.push(...g.workers)
+    for (const w of g.workers) {
+      allWorkers.push({ botName: g.botName, worker: w })
+    }
+  }
+
+  const globalDag =
+    selectedBot === 'all'
+      ? dag
+      : buildDagSnapshot({
+          selectedBot: 'all',
+          activeBotName: opts.activeBotName,
+          bots: botSummaries,
+          items: allItems,
+          workers: allRawWorkers,
+          note: null
+        })
+
+  return { dag, globalDag, allWorkers }
+}
+
+export async function collectDagSnapshot(opts: {
+  orcaBin: string
+  env: NodeJS.ProcessEnv
+  runner: DagCliRunner
+  activeBotName: string | null
+  input?: DagGetInput
+}): Promise<DagSnapshot> {
+  const { dag } = await collectDagSnapshotWithWorkers(opts)
+  return dag
+}
+
+export async function collectStatusBarData(opts: {
+  orcaBin: string
+  env: NodeJS.ProcessEnv
+  runner: DagCliRunner
+  activeBotName: string | null
+  force?: boolean
+}): Promise<{ dag: DagSnapshot; allWorkers: BotWorkerRecord[] }> {
+  const { globalDag, allWorkers } = await collectDagSnapshotWithWorkers({
+    orcaBin: opts.orcaBin,
+    env: opts.env,
+    runner: opts.runner,
+    activeBotName: opts.activeBotName,
+    input: { botName: 'all', force: Boolean(opts.force) }
+  })
+  return { dag: globalDag, allWorkers }
 }

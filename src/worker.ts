@@ -42,9 +42,22 @@ import { buildDagSnapshot, emptyWorkerStats } from './dag'
 import {
   clearDagCaches,
   collectAllBotsWorkerStats,
-  collectDagSnapshot,
+  collectDagSnapshotWithWorkers,
+  collectStatusBarData,
   parseJsonSafe
 } from './dag-collector'
+import {
+  buildDegradedStatusBarPayload,
+  buildStatusBarPayload,
+  DEFAULT_STATUS_BAR_POLL_SECONDS,
+  MAX_STATUS_BAR_POLL_SECONDS,
+  MIN_STATUS_BAR_POLL_SECONDS,
+  OPEN_PANEL_COMMAND_ID,
+  STATUS_BAR_ITEM_ID,
+  statusBarSignature,
+  type BotWorkerRecord,
+  type StatusBarPayload
+} from './status-bar'
 
 const execFileAsync = promisify(execFile)
 
@@ -147,6 +160,10 @@ export interface WorkerRuntimeDeps {
   externalDirs?: ExternalSessionDirConfig
   bootstrapWaitMs?: number
   skipExternalCache?: boolean
+  statusBarPollMs?: number
+  statusBarInitialDelayMs?: number
+  statusBarNow?: () => number
+  disableStatusBarPolling?: boolean
 }
 
 interface FocusedContext {
@@ -2303,6 +2320,8 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
   environment: string
   orcaCliPath: string
   botConfigsJson: string
+  statusBar: boolean
+  statusBarPollSeconds: number
 }> {
   const defaults = {
     showUnassigned: true,
@@ -2312,7 +2331,9 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
     customCategoriesJson: '',
     environment: '',
     orcaCliPath: '',
-    botConfigsJson: ''
+    botConfigsJson: '',
+    statusBar: true,
+    statusBarPollSeconds: DEFAULT_STATUS_BAR_POLL_SECONDS
   }
   try {
     const raw = await withTimeout(
@@ -2324,7 +2345,9 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
         orca.settings.get('customCategoriesJson'),
         orca.settings.get('environment'),
         orca.settings.get('orcaCliPath'),
-        orca.settings.get('botConfigsJson')
+        orca.settings.get('botConfigsJson'),
+        orca.settings.get('statusBar'),
+        orca.settings.get('statusBarPollSeconds')
       ]),
       HOST_RPC_TIMEOUT_MS,
       null
@@ -2338,7 +2361,9 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
       customCategoriesJson,
       environment,
       orcaCliPath,
-      botConfigsJson
+      botConfigsJson,
+      statusBarRaw,
+      statusBarPollSecondsRaw
     ] = raw
 
     const parsedMax = Number.parseInt(String(maxExternalSessionsRaw ?? ''), 10)
@@ -2346,6 +2371,12 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
       Number.isFinite(parsedMax) && parsedMax > 0
         ? Math.min(MAX_EXTERNAL_SESSIONS_CAP, parsedMax)
         : DEFAULT_MAX_EXTERNAL_SESSIONS
+
+    const parsedPoll = Number.parseInt(String(statusBarPollSecondsRaw ?? ''), 10)
+    const statusBarPollSeconds =
+      Number.isFinite(parsedPoll) && parsedPoll > 0
+        ? Math.min(MAX_STATUS_BAR_POLL_SECONDS, Math.max(MIN_STATUS_BAR_POLL_SECONDS, parsedPoll))
+        : DEFAULT_STATUS_BAR_POLL_SECONDS
 
     return {
       showUnassigned: typeof showUnassigned === 'boolean' ? showUnassigned : true,
@@ -2358,7 +2389,9 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
         typeof customCategoriesJson === 'string' ? customCategoriesJson : '',
       environment: typeof environment === 'string' ? environment.trim() : '',
       orcaCliPath: typeof orcaCliPath === 'string' ? orcaCliPath.trim() : '',
-      botConfigsJson: typeof botConfigsJson === 'string' ? botConfigsJson : ''
+      botConfigsJson: typeof botConfigsJson === 'string' ? botConfigsJson : '',
+      statusBar: typeof statusBarRaw === 'boolean' ? statusBarRaw : true,
+      statusBarPollSeconds
     }
   } catch {
     return defaults
@@ -2854,9 +2887,20 @@ export function fitSnapshotForTransport(
   return toStrictJsonValue(orcaOnly)
 }
 
+let activeWorkerCleanup: (() => void) | null = null
+
+export function deactivate(): void {
+  activeWorkerCleanup?.()
+  activeWorkerCleanup = null
+}
+
 export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = {}): void {
+  activeWorkerCleanup?.()
+  activeWorkerCleanup = null
+
   const runner: CliRunner = deps.cliRunner ?? execFileAsync
   const bootstrapWaitMs = deps.bootstrapWaitMs ?? DEFAULT_BOOTSTRAP_WAIT_MS
+  const nowFn = deps.statusBarNow ?? (() => Date.now())
   const log = (msg: string) => {
     try {
       orca.log?.(`[bot-projects-board] ${msg}`)
@@ -2872,13 +2916,121 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       log(`board.updated post failed: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
+  let disposed = false
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
+  let statusBarTimer: ReturnType<typeof setInterval> | null = null
+  let initialStatusBarTimer: ReturnType<typeof setTimeout> | null = null
+  let activeStatusBarPollMs = 0
+  let lastStatusBarSignature: string | null = null
+  let lastStatusBarUpdatedAt = 0
+  let inFlightStatusBarRefresh: Promise<void> | null = null
   let lastBroadcastFingerprint: string | null = null
   let cachedSnapshot: BoardSnapshot | null = null
   let cachedAt = 0
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
 
-  log('worker activated (v0.5.1)')
+  log('worker activated (v0.5.2)')
+
+  const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
+    if (disposed) return
+    if (typeof orca.host?.call !== 'function') return
+    if (typeof orca.host?.has === 'function' && !orca.host.has('statusBar.update')) return
+    const sig = statusBarSignature(payload)
+    if (sig === lastStatusBarSignature) return
+    try {
+      await orca.host.call('statusBar.update', {
+        id: payload.id || STATUS_BAR_ITEM_ID,
+        text: payload.text,
+        icon: payload.icon,
+        tone: payload.tone,
+        tooltip: payload.tooltip,
+        visible: payload.visible
+      })
+      lastStatusBarSignature = sig
+      lastStatusBarUpdatedAt = Date.now()
+      const tooltipInline = payload.tooltip.replace(/\n/g, ' | ')
+      log(
+        `statusBar updated (visible=${payload.visible}, tone=${payload.tone}, icon=${payload.icon}, text="${payload.text}", tooltip="${tooltipInline}")`
+      )
+    } catch (err) {
+      log(`statusBar.update failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const syncStatusBarFromCollected = async (
+    collected: { dag: DagSnapshot; allWorkers: BotWorkerRecord[] },
+    enabled: boolean
+  ): Promise<void> => {
+    const payload = buildStatusBarPayload({
+      dag: collected.dag,
+      allWorkers: collected.allWorkers,
+      visible: enabled,
+      now: nowFn()
+    })
+    await pushStatusBarPayload(payload)
+  }
+
+  const configureStatusBarInterval = (pollMs: number): void => {
+    if (disposed || deps.disableStatusBarPolling) return
+    const clampedMs = Math.max(250, pollMs)
+    if (statusBarTimer && activeStatusBarPollMs === clampedMs) return
+    if (statusBarTimer) {
+      clearInterval(statusBarTimer)
+      statusBarTimer = null
+    }
+    activeStatusBarPollMs = clampedMs
+    statusBarTimer = setInterval(() => {
+      if (disposed) return
+      void refreshStatusBar(false)
+    }, clampedMs)
+    statusBarTimer.unref?.()
+  }
+
+  const refreshStatusBar = (force = false): Promise<void> => {
+    if (disposed) return Promise.resolve()
+    if (inFlightStatusBarRefresh) return inFlightStatusBarRefresh
+    const p = (async () => {
+      let enabled = true
+      try {
+        const settings = await readSettings(orca)
+        enabled = settings.statusBar
+        const targetPollMs = deps.statusBarPollMs ?? settings.statusBarPollSeconds * 1000
+        configureStatusBarInterval(targetPollMs)
+
+        if (!enabled) {
+          await pushStatusBarPayload({
+            id: STATUS_BAR_ITEM_ID,
+            text: 'Bot看板',
+            icon: 'bot',
+            tone: 'neutral',
+            tooltip: '机器人任务拓扑工坊状态栏已在设置中关闭',
+            visible: false
+          })
+          return
+        }
+
+        const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
+        const collected = await collectStatusBarData({
+          orcaBin,
+          env: buildCliEnv(),
+          runner,
+          activeBotName: cachedSnapshot?.activeBotName ?? null,
+          force
+        })
+        await syncStatusBarFromCollected(collected, true)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        log(`statusBar refresh failed: ${msg}`)
+        if (enabled) {
+          await pushStatusBarPayload(buildDegradedStatusBarPayload(msg, true))
+        }
+      }
+    })().finally(() => {
+      inFlightStatusBarRefresh = null
+    })
+    inFlightStatusBarRefresh = p
+    return p
+  }
 
   const runFullRefresh = (forceBroadcast: boolean): Promise<BoardSnapshot> => {
     if (inFlightRefresh) return inFlightRefresh
@@ -2896,6 +3048,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         log(
           `full refresh ok in ${Date.now() - startedAt}ms (source=${fitted.source}, bots=${fitted.bots.length}, sessions=${fitted.sessions.length})`
         )
+        if (!disposed && Date.now() - lastStatusBarUpdatedAt > 3000) {
+          void refreshStatusBar(false)
+        }
         return fitted
       })
       .finally(() => {
@@ -3006,13 +3161,18 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         ''
       )
       const activeBotName = cachedSnapshot?.activeBotName ?? hostSnap.activeBotName ?? null
-      const dag = await collectDagSnapshot({
+      const collected = await collectDagSnapshotWithWorkers({
         orcaBin,
         env: buildCliEnv(),
         runner,
         activeBotName,
         input
       })
+      const dag = collected.dag
+      void syncStatusBarFromCollected(
+        { dag: collected.globalDag, allWorkers: collected.allWorkers },
+        settings.statusBar
+      )
       log(
         `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, workers=${dag.stats.activeWorkers}/${dag.stats.totalWorkers}, edges=${dag.stats.edgeCount})`
       )
@@ -3289,8 +3449,81 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     }
   )
 
-  orca.events.on('workspace.created', scheduleBroadcast)
-  orca.events.on('workspace.removed', scheduleBroadcast)
-  orca.events.on('workspace.changed', scheduleBroadcast)
-  orca.settings.onDidChange(() => scheduleBroadcast())
+  orca.commands?.register(OPEN_PANEL_COMMAND_ID, async () => {
+    try {
+      const settings = await readSettings(orca)
+      const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
+      const cliEnv = buildCliEnv()
+      for (const pluginKey of ['aprilvkuo.bot-projects-board', 'local.bot-projects-board']) {
+        try {
+          const { stdout } = await runner(
+            orcaBin,
+            ['plugin', 'open', pluginKey, '--panel', 'bot-projects-board', '--json'],
+            { timeout: 4000, maxBuffer: 2 * 1024 * 1024, env: cliEnv }
+          )
+          const parsed = parseJsonSafe(stdout)
+          if (parsed && parsed.ok !== false) {
+            log(`openPanel succeeded via CLI (${pluginKey})`)
+            return '已打开机器人任务拓扑工坊面板'
+          }
+        } catch {
+          // Try next pluginKey or fall back to built-in sidebar toggle
+        }
+      }
+      if (typeof orca.host?.call === 'function' && (!orca.host.has || orca.host.has('commands.run'))) {
+        await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
+        log('openPanel fell back to commands.run(sidebar.right.toggle)')
+        return '已切换右侧看板边栏（Bot 项目看板）'
+      }
+      return '请在 Orca 右侧边栏打开 Bot 项目看板'
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      log(`openPanel failed: ${msg}`)
+      return `打开看板面板失败：${msg}`
+    }
+  })
+
+  const onWorkspaceChanged = () => {
+    scheduleBroadcast()
+  }
+
+  orca.events.on('workspace.created', onWorkspaceChanged)
+  orca.events.on('workspace.removed', onWorkspaceChanged)
+  orca.events.on('workspace.changed', onWorkspaceChanged)
+  orca.settings.onDidChange(() => {
+    scheduleBroadcast()
+    void refreshStatusBar(false)
+  })
+
+  if (!deps.disableStatusBarPolling) {
+    const initialDelay = deps.statusBarInitialDelayMs ?? 150
+    if (initialDelay <= 0) {
+      void refreshStatusBar(false)
+    } else {
+      initialStatusBarTimer = setTimeout(() => {
+        initialStatusBarTimer = null
+        if (!disposed) void refreshStatusBar(false)
+      }, initialDelay)
+      initialStatusBarTimer.unref?.()
+    }
+    const defaultPollMs = deps.statusBarPollMs ?? DEFAULT_STATUS_BAR_POLL_SECONDS * 1000
+    configureStatusBarInterval(defaultPollMs)
+  }
+
+  activeWorkerCleanup = () => {
+    disposed = true
+    if (refreshTimer) {
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+    }
+    if (initialStatusBarTimer) {
+      clearTimeout(initialStatusBarTimer)
+      initialStatusBarTimer = null
+    }
+    if (statusBarTimer) {
+      clearInterval(statusBarTimer)
+      statusBarTimer = null
+    }
+    activeStatusBarPollMs = 0
+  }
 }
