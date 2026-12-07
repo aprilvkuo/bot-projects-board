@@ -1203,3 +1203,119 @@ test('v0.5.5 regression: canonical ID dedup eliminates Host+CLI double-count, pr
   assert.equal(stats.byBot?.egg?.running, 1)
   assert.equal(stats.byBot?.['rsi-kaggle']?.running, 0)
 })
+
+test('v0.5.5 regression: real Orca Host structured-session rows (terminalId=null, title=null, provider sessionId != orcaSessionId) deduplicate via state fingerprint and never emit 未命名对话 ghosts', () => {
+  const realChatUuid = '47e7b4d4-2da4-4ee3-bf30-53bc9167a966'
+  const realChatSubUuid = 'd26f2e6f-03d8-424d-a0f8-a7c558d3b261'
+  const monitoringUuid = '2b82a37c-24d0-4197-999d-5c74feb8586f'
+  const monitoringSubUuid = 'c64b9eeb-ed50-42c0-a19d-b2330257bc21'
+  const childWorkerUuid = '9574269e-5ad9-43c7-9eb2-4a3e48ee37a8'
+  const childWorkerSubUuid = '57f112eb-314c-460c-ac2d-a3bd2fdad839'
+  const parentChatPane = 'structured-agent-session-6c06e1b7-68d9-4ee0-a1a0-c271fde0d9e6:d193a721-5920-492e-a661-3d406fdc0c42'
+
+  const stats = extractActiveChatsFromSources({
+    hostAgents: [
+      {
+        botId: 'egg',
+        workspaceId: 'folder:egg',
+        agents: [
+          // Real Orca Host shape for structured bot chat: terminalId=null, title=null, sessionId=provider UUID (differs from orcaSessionId!)
+          {
+            terminalId: null,
+            sessionId: 'provider-agy-conv-11111111-1111-1111-1111-111111111111',
+            title: null,
+            agent: 'antigravity',
+            state: 'working',
+            stateStartedAt: NOW - 21 * 60_000,
+            task: null
+          },
+          // Host shadow of monitoring chat whose stateStartedAt drifted 3s from CLI
+          {
+            terminalId: null,
+            sessionId: 'provider-claude-conv-22222222-2222-2222-2222-222222222222',
+            title: null,
+            agent: 'claude',
+            state: 'working',
+            stateStartedAt: NOW - 3_000,
+            task: null
+          }
+        ]
+      },
+      {
+        botId: 'dashboard',
+        workspaceId: 'folder:dashboard',
+        agents: [
+          // Host shadow of child Worker with terminalId=null, title=null, task=null, matching CLI stateStartedAt
+          {
+            terminalId: null,
+            sessionId: 'provider-agy-worker-33333333-3333-3333-3333-333333333333',
+            title: null,
+            agent: 'antigravity',
+            state: 'working',
+            stateStartedAt: NOW - 21 * 60_000,
+            task: null
+          }
+        ]
+      }
+    ],
+    cliWorktrees: [
+      {
+        worktreeId: 'folder:egg',
+        bot: 'egg',
+        botHome: true,
+        agents: [
+          {
+            paneKey: `structured-agent-session-${realChatUuid}:${realChatSubUuid}`,
+            address: `orca_session_id:${realChatUuid}`,
+            orcaSessionId: realChatUuid,
+            parentPaneKey: null,
+            state: 'working',
+            workingMode: null,
+            agentType: 'antigravity',
+            activity: { title: 'Qwen4 部署', status: 'working' },
+            stateStartedAt: NOW - 21 * 60_000
+          },
+          {
+            paneKey: `structured-agent-session-${monitoringUuid}:${monitoringSubUuid}`,
+            address: `orca_session_id:${monitoringUuid}`,
+            orcaSessionId: monitoringUuid,
+            parentPaneKey: null,
+            state: 'working',
+            workingMode: 'monitoring',
+            agentType: 'claude',
+            activity: { title: 'ai 播客', status: 'monitoring' },
+            stateStartedAt: NOW - 60_000
+          }
+        ]
+      },
+      {
+        worktreeId: 'folder:dashboard',
+        bot: 'dashboard',
+        botHome: true,
+        agents: [
+          {
+            paneKey: `structured-agent-session-${childWorkerUuid}:${childWorkerSubUuid}`,
+            address: `orca_session_id:${childWorkerUuid}`,
+            orcaSessionId: childWorkerUuid,
+            parentPaneKey: parentChatPane,
+            state: 'working',
+            workingMode: null,
+            agentType: 'antigravity',
+            activity: { title: '任务目标：system_dashboard...', status: 'working', childOf: parentChatPane },
+            stateStartedAt: NOW - 21 * 60_000
+          }
+        ]
+      }
+    ],
+    allWorkers: [],
+    knownBotNames: ['egg', 'dashboard', 'rsi-kaggle']
+  })
+
+  // Exactly 1 real active chat (egg / Qwen4 部署) — ZERO 未命名对话, ZERO doubled entries, ZERO monitoring/child leakage!
+  assert.equal(stats.running, 1)
+  assert.equal(stats.items.length, 1)
+  assert.equal(stats.items[0].botId, 'egg')
+  assert.equal(stats.items[0].sessionId, realChatUuid)
+  assert.equal(stats.items[0].title, 'Qwen4 部署')
+  assert.equal(stats.byBot?.dashboard?.running, 0)
+})

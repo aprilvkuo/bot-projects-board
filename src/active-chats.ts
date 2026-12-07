@@ -454,6 +454,30 @@ function isGenericTitle(title: string | null | undefined, botId: string): boolea
   return false
 }
 
+function normalizeAgentKey(agent: string | null | undefined): string {
+  const raw = (agent || '').trim().toLowerCase()
+  if (!raw) return ''
+  if (raw === 'claude-code' || raw === 'claude_code') return 'claude'
+  if (raw === 'agy') return 'antigravity'
+  return raw
+}
+
+function buildStateFingerprint(
+  workspaceId: string,
+  agent: string | null | undefined,
+  stateStartedAt: number | null | undefined
+): string {
+  if (
+    !workspaceId ||
+    typeof stateStartedAt !== 'number' ||
+    !Number.isFinite(stateStartedAt) ||
+    stateStartedAt <= 0
+  ) {
+    return ''
+  }
+  return `${workspaceId}::${normalizeAgentKey(agent)}::${Math.trunc(stateStartedAt)}`
+}
+
 /**
  * Pure extraction & deduplication engine combining Host `agents.list` results and optional
  * CLI `worktree ps` rows against `orca bot work list` (`allWorkers`).
@@ -470,12 +494,20 @@ export function extractActiveChatsFromSources(input: {
 
   // Track authoritative non-active states from live Host `agents.list` so stale CLI cache never ghosts
   const hostNonActiveIds = new Set<string>()
-  // Track authoritative monitoring / child-worker IDs from CLI `worktree ps` so Host entries lacking
-  // `workingMode` or `parentPaneKey` cannot re-admit them as running interactive chats.
+  // Track workspaces covered by CLI `worktree ps` plus authoritative monitoring / child-worker
+  // canonical IDs AND (workspaceId, agent, stateStartedAt) fingerprints.
+  // NOTE: Orca's Host `agents.list` reports structured bot chats with `terminalId: null`, `title: null`,
+  // and provider resume `sessionId` (different from `orcaSessionId`), while sharing exact `stateStartedAt`.
+  const cliCoveredWorkspaces = new Set<string>()
   const cliMonitoringIds = new Set<string>()
   const cliSubagentIds = new Set<string>()
+  const cliMonitoringFingerprints = new Set<string>()
+  const cliSubagentFingerprints = new Set<string>()
 
-  const markCliChildrenRecursive = (children: readonly CliAgentLike[] | null | undefined): void => {
+  const markCliChildrenRecursive = (
+    workspaceId: string,
+    children: readonly CliAgentLike[] | null | undefined
+  ): void => {
     if (!Array.isArray(children)) return
     for (const child of children) {
       if (!child || typeof child !== 'object') continue
@@ -486,7 +518,9 @@ export function extractActiveChatsFromSources(input: {
       })) {
         cliSubagentIds.add(cid)
       }
-      if (child.children) markCliChildrenRecursive(child.children)
+      const fp = buildStateFingerprint(workspaceId, child.agentType, child.stateStartedAt)
+      if (fp) cliSubagentFingerprints.add(fp)
+      if (child.children) markCliChildrenRecursive(workspaceId, child.children)
     }
   }
 
@@ -564,6 +598,7 @@ export function extractActiveChatsFromSources(input: {
     if (!wt || typeof wt !== 'object') continue
     const workspaceId = (typeof wt.worktreeId === 'string' ? wt.worktreeId.trim() : '') || ''
     if (!workspaceId) continue
+    cliCoveredWorkspaces.add(workspaceId)
     const botId =
       (typeof wt.bot === 'string' && wt.bot.trim()) ||
       (wt.botHome && typeof wt.displayName === 'string' && wt.displayName.trim()) ||
@@ -573,7 +608,7 @@ export function extractActiveChatsFromSources(input: {
 
     for (const row of wt.agents ?? []) {
       if (!row || typeof row !== 'object') continue
-      if (row.children) markCliChildrenRecursive(row.children)
+      if (row.children) markCliChildrenRecursive(workspaceId, row.children)
 
       const paneKey = typeof row.paneKey === 'string' && row.paneKey.trim() ? row.paneKey.trim() : null
       const address = typeof row.address === 'string' && row.address.trim() ? row.address.trim() : null
@@ -587,6 +622,12 @@ export function extractActiveChatsFromSources(input: {
       const workingMode =
         (typeof row.workingMode === 'string' && row.workingMode.trim() ? row.workingMode.trim() : null) ||
         (isMonitoringMode(row.activity?.status) ? 'monitoring' : null)
+      const agent = typeof row.agentType === 'string' && row.agentType.trim() ? row.agentType.trim() : null
+      const stateStartedAt =
+        typeof row.stateStartedAt === 'number' && Number.isFinite(row.stateStartedAt) && row.stateStartedAt > 0
+          ? row.stateStartedAt
+          : null
+      const cliFingerprint = buildStateFingerprint(workspaceId, agent, stateStartedAt)
 
       const cliCanonIds = extractCanonicalIds({
         orcaSessionId,
@@ -597,12 +638,14 @@ export function extractActiveChatsFromSources(input: {
       // Record child workers (`parentPaneKey != null`) across sources so Host cannot re-admit them as chats
       if (parentPaneKey) {
         for (const cid of cliCanonIds) cliSubagentIds.add(cid)
+        if (cliFingerprint) cliSubagentFingerprints.add(cliFingerprint)
         continue
       }
 
       // Record `workingMode === "monitoring"` coordinator sessions across sources so Host cannot re-admit them
       if (isMonitoringMode(workingMode)) {
         for (const cid of cliCanonIds) cliMonitoringIds.add(cid)
+        if (cliFingerprint) cliMonitoringFingerprints.add(cliFingerprint)
       }
 
       const normalized = normalizeActiveChatState(row.state)
@@ -636,11 +679,6 @@ export function extractActiveChatsFromSources(input: {
         activityTitle ||
         displayName ||
         (prompt ? prompt.replace(/\s+/g, ' ').slice(0, 60) : null)
-      const agent = typeof row.agentType === 'string' && row.agentType.trim() ? row.agentType.trim() : null
-      const stateStartedAt =
-        typeof row.stateStartedAt === 'number' && Number.isFinite(row.stateStartedAt) && row.stateStartedAt > 0
-          ? row.stateStartedAt
-          : null
 
       candidates.push({
         botId,
@@ -664,25 +702,32 @@ export function extractActiveChatsFromSources(input: {
     }
   }
 
-  // 3) Deduplicate across Host + CLI sources via shared canonical IDs (preserving worker/monitoring/child signals!)
+  // 3) Deduplicate across Host + CLI sources via canonical IDs, state fingerprint, or scope+title
   interface MergedChatEntry extends ActiveChatCandidate {
     canonicalIds: Set<string>
+    fingerprint: string
+    seenCli: boolean
     isWorker: boolean
     isMonitoring: boolean
     isChildWorker: boolean
   }
   const merged: MergedChatEntry[] = []
   const byCanonicalIdIdx = new Map<string, number>()
+  const byFingerprintIdx = new Map<string, number>()
   const byScopeTitleIdx = new Map<string, number>()
 
   for (const cand of candidates) {
     const candIds = extractCanonicalIds(cand)
+    const fingerprint = buildStateFingerprint(cand.workspaceId, cand.agent, cand.stateStartedAt)
     const isWorker = isDispatchedWorkerCandidate(cand, workerIndex)
     const isMonitoring =
-      isMonitoringMode(cand.workingMode) || hasAnyCanonicalId(candIds, cliMonitoringIds)
+      isMonitoringMode(cand.workingMode) ||
+      hasAnyCanonicalId(candIds, cliMonitoringIds) ||
+      Boolean(fingerprint && cliMonitoringFingerprints.has(fingerprint))
     const isChildWorker =
       Boolean(cand.parentPaneKey && cand.parentPaneKey.trim()) ||
-      hasAnyCanonicalId(candIds, cliSubagentIds)
+      hasAnyCanonicalId(candIds, cliSubagentIds) ||
+      Boolean(fingerprint && cliSubagentFingerprints.has(fingerprint))
     const scopeTitleKey =
       cand.title && !isGenericTitle(cand.title, cand.botId)
         ? `${normalizeTextKey(cand.botId)}::${cand.workspaceId}::${normalizeTextKey(cand.title)}`
@@ -695,12 +740,16 @@ export function extractActiveChatsFromSources(input: {
         break
       }
     }
+    if (existingIdx === undefined && fingerprint && byFingerprintIdx.has(fingerprint)) {
+      existingIdx = byFingerprintIdx.get(fingerprint)
+    }
     if (existingIdx === undefined && scopeTitleKey && byScopeTitleIdx.has(scopeTitleKey)) {
       existingIdx = byScopeTitleIdx.get(scopeTitleKey)
     }
 
     if (existingIdx !== undefined) {
       const prev = merged[existingIdx]
+      prev.seenCli = prev.seenCli || cand.source === 'cli'
       prev.isWorker = prev.isWorker || isWorker
       prev.isMonitoring = prev.isMonitoring || isMonitoring
       prev.isChildWorker = prev.isChildWorker || isChildWorker
@@ -724,6 +773,7 @@ export function extractActiveChatsFromSources(input: {
       if (mergedPrimarySession) prev.sessionId = mergedPrimarySession
       if (!prev.agent && cand.agent) prev.agent = cand.agent
       if (!prev.stateStartedAt && cand.stateStartedAt) prev.stateStartedAt = cand.stateStartedAt
+      if (!prev.fingerprint && fingerprint) prev.fingerprint = fingerprint
       // Prefer a non-generic title (e.g. CLI activity.title when Host title was null/botName/未命名对话)
       if (isGenericTitle(prev.title, prev.botId) && cand.title && !isGenericTitle(cand.title, prev.botId)) {
         prev.title = cand.title
@@ -732,12 +782,15 @@ export function extractActiveChatsFromSources(input: {
         prev.canonicalIds.add(cid)
         byCanonicalIdIdx.set(cid, existingIdx)
       }
+      if (fingerprint) byFingerprintIdx.set(fingerprint, existingIdx)
       if (scopeTitleKey) byScopeTitleIdx.set(scopeTitleKey, existingIdx)
     } else {
       const idx = merged.length
       merged.push({
         ...cand,
         canonicalIds: new Set(candIds),
+        fingerprint,
+        seenCli: cand.source === 'cli',
         isWorker,
         isMonitoring,
         isChildWorker
@@ -745,11 +798,12 @@ export function extractActiveChatsFromSources(input: {
       for (const cid of candIds) {
         byCanonicalIdIdx.set(cid, idx)
       }
+      if (fingerprint) byFingerprintIdx.set(fingerprint, idx)
       if (scopeTitleKey) byScopeTitleIdx.set(scopeTitleKey, idx)
     }
   }
 
-  // 4) Filter out dispatched workers, child workers, and `monitoring` coordinators; keep actively running chats
+  // 4) Filter out dispatched workers, child workers, `monitoring` coordinators, and unmatched anonymous Host shadows
   const runningItems: ActiveChatSummary[] = []
   for (const item of merged) {
     if (item.isWorker) continue
@@ -757,7 +811,22 @@ export function extractActiveChatsFromSources(input: {
     if (item.isMonitoring || isMonitoringMode(item.workingMode)) continue
     if (hasAnyCanonicalId(item.canonicalIds, cliMonitoringIds)) continue
     if (hasAnyCanonicalId(item.canonicalIds, cliSubagentIds)) continue
+    if (item.fingerprint && cliMonitoringFingerprints.has(item.fingerprint)) continue
+    if (item.fingerprint && cliSubagentFingerprints.has(item.fingerprint)) continue
     if (item.state !== 'working') continue
+    // When CLI `worktree ps` already covered this workspace, suppress unmatched anonymous Host
+    // structured-session shadows (`terminalId === null` & generic/null title): real structured
+    // chats are already present from CLI with full metadata, whereas unmatched anonymous Host rows
+    // are transient monitoring/child-worker ticks whose provider sessionId cannot be matched.
+    if (
+      !item.seenCli &&
+      item.source === 'host' &&
+      cliCoveredWorkspaces.has(item.workspaceId) &&
+      !item.terminalId &&
+      isGenericTitle(item.title, item.botId)
+    ) {
+      continue
+    }
     runningItems.push({
       botId: item.botId,
       workspaceId: item.workspaceId,
