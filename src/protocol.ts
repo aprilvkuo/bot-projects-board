@@ -177,6 +177,32 @@ export interface WorkerStats {
   total: number
 }
 
+export type ActiveChatState = 'working' | 'blocked' | 'waiting'
+
+export interface ActiveChatSummary {
+  botId: string
+  workspaceId: string
+  sessionId: string | null
+  terminalId: string | null
+  title: string
+  agent: string | null
+  state: ActiveChatState
+  stateStartedAt: number | null
+}
+
+export interface BotChatStats {
+  running: number
+  items: ActiveChatSummary[]
+}
+
+export interface ChatStats {
+  running: number
+  items: ActiveChatSummary[]
+  globalRunning?: number
+  globalItems?: ActiveChatSummary[]
+  byBot?: Record<string, BotChatStats>
+}
+
 export interface BotGroup {
   name: string
   workspaceId: string | null
@@ -188,6 +214,7 @@ export interface BotGroup {
   homeSessions: BoardAgentSession[]
   sessionStats: SessionStats
   workerStats?: WorkerStats
+  chatStats?: BotChatStats
   needsYouCount?: number
   config: BotBoardConfig | null
 }
@@ -198,6 +225,7 @@ export interface BoardSnapshot {
   sessions: BoardAgentSession[]
   sessionStats: SessionStats
   workerStats?: WorkerStats
+  chatStats?: ChatStats
   needsYouItems?: DagNode[]
   categories: SessionCategoryDef[]
   externalDiscoveryEnabled: boolean
@@ -392,6 +420,8 @@ export interface DagStats {
   globalActiveWorkers: number
   globalFinishedWorkers: number
   globalTotalWorkers: number
+  runningChats?: number
+  globalRunningChats?: number
   edgeCount: number
   cycleEdgeCount: number
 }
@@ -405,6 +435,7 @@ export interface DagBotSummary {
   activeWorkerCount: number
   finishedWorkerCount: number
   totalWorkerCount: number
+  runningChatCount?: number
 }
 
 export interface DagSnapshot {
@@ -414,6 +445,7 @@ export interface DagSnapshot {
   nodes: DagNode[]
   edges: DagEdge[]
   globalNeedsYouItems?: DagNode[]
+  chatStats?: ChatStats
   stats: DagStats
   note: string | null
   updatedAt: number
@@ -428,6 +460,8 @@ export interface DagOpenItemInput {
   botName: string
   chatId?: string | null
   itemNumber?: number | null
+  workspaceId?: string | null
+  terminalId?: string | null
 }
 
 export interface DagOpenItemOutput {

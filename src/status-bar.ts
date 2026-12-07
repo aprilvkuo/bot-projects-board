@@ -1,4 +1,4 @@
-import type { DagBotSummary, DagNode, DagSnapshot } from './protocol'
+import type { ActiveChatSummary, ChatStats, DagBotSummary, DagNode, DagSnapshot } from './protocol'
 import { isActiveWorkerState, isTerminalItemStatus, type CliBotWorkRow } from './dag'
 
 export const STATUS_BAR_ITEM_ID = 'bot-board-status'
@@ -29,6 +29,7 @@ export interface StatusBarOutOfContactWorker {
 export interface StatusBarSummary {
   workingWorkers: number
   totalWorkers: number
+  runningChats: ActiveChatSummary[]
   inProgressItems: number
   readyItems: number
   needsYouItems: DagNode[]
@@ -155,11 +156,21 @@ export function extractOutOfContactWorkers(input: {
 export function summarizeStatusBar(input: {
   dag: DagSnapshot
   allWorkers?: readonly BotWorkerRecord[]
+  chatStats?: ChatStats | null
   now?: number
   maxOutOfContactAgeMs?: number
 }): StatusBarSummary {
   const { dag } = input
   const allWorkers = input.allWorkers ?? []
+  const effectiveChatStats = input.chatStats ?? dag.chatStats ?? null
+  const rawChats = effectiveChatStats
+    ? Array.isArray(effectiveChatStats.globalItems)
+      ? effectiveChatStats.globalItems
+      : Array.isArray(effectiveChatStats.items)
+        ? effectiveChatStats.items
+        : []
+    : []
+  const runningChats = rawChats.filter((c) => c && c.state === 'working')
 
   const needsYouItems: DagNode[] = []
   const blockedItems: DagNode[] = []
@@ -215,6 +226,7 @@ export function summarizeStatusBar(input: {
   return {
     workingWorkers,
     totalWorkers,
+    runningChats,
     inProgressItems: runningItems.length,
     readyItems,
     needsYouItems,
@@ -237,14 +249,20 @@ function buildCompactText(summary: StatusBarSummary): {
   const nBlocked = summary.blockedItems.length
   const nWaiting = summary.waitingItems.length
   const nBlockers = nNeeds + nLost + nBlocked + nWaiting
-  const hasRunning = summary.workingWorkers > 0 || summary.inProgressItems > 0
+  const nWorkers = summary.workingWorkers
+  const nChats = summary.runningChats.length
+  const hasRunning = nWorkers > 0 || nChats > 0 || summary.inProgressItems > 0
 
-  const runLabel =
-    summary.workingWorkers > 0
-      ? `运行 ${summary.workingWorkers}W`
-      : summary.inProgressItems > 0
-        ? `进行 ${summary.inProgressItems}项`
-        : ''
+  let runLabel = ''
+  if (nWorkers > 0 && nChats > 0) {
+    runLabel = `运行 ${nWorkers}W + ${nChats}对话`
+  } else if (nWorkers > 0) {
+    runLabel = `运行 ${nWorkers}W`
+  } else if (nChats > 0) {
+    runLabel = `运行 ${nChats}对话`
+  } else if (summary.inProgressItems > 0) {
+    runLabel = `进行 ${summary.inProgressItems}项`
+  }
 
   if (nNeeds > 0) {
     const otherBlockers: string[] = []
@@ -314,12 +332,22 @@ function formatItemEntry(node: DagNode, titleMax: number, withBlockers = false):
   return `#${node.number} ${short}`
 }
 
+function formatChatEntry(chat: ActiveChatSummary, titleMax: number): string {
+  const short = compactTitle(chat.title, titleMax)
+  return `${chat.botId}/${short}`
+}
+
 function formatBotHeader(summary: StatusBarSummary): string {
   if (summary.perBot.length === 0) {
-    return `总计: ${summary.workingWorkers}/${summary.totalWorkers}W · 可并发${summary.readyItems}`
+    const chatPart = summary.runningChats.length > 0 ? ` · ${summary.runningChats.length}对话` : ''
+    return `总计: ${summary.workingWorkers}/${summary.totalWorkers}W${chatPart} · 可并发${summary.readyItems}`
   }
   const activeOrOpen = summary.perBot.filter(
-    (b) => b.activeWorkerCount > 0 || b.openCount > 0 || b.totalWorkerCount > 0
+    (b) =>
+      b.activeWorkerCount > 0 ||
+      b.openCount > 0 ||
+      b.totalWorkerCount > 0 ||
+      (b.runningChatCount ?? 0) > 0
   )
   const list = activeOrOpen.length > 0 ? activeOrOpen : summary.perBot
   const botChunks = list
@@ -337,7 +365,12 @@ export function buildStatusBarTooltip(summary: StatusBarSummary): string {
   const footer = '点击打开机器人任务拓扑工坊'
   const header = formatBotHeader(summary)
 
-  const assemble = (titleLen: number, maxPerSection: number, includeRunning: boolean): string => {
+  const assemble = (
+    titleLen: number,
+    maxPerSection: number,
+    includeRunningWorkers: boolean,
+    includeRunningChats: boolean
+  ): string => {
     const lines: string[] = [header]
 
     if (summary.needsYouItems.length > 0) {
@@ -384,7 +417,18 @@ export function buildStatusBarTooltip(summary: StatusBarSummary): string {
       lines.push(`🕒 等待(${summary.waitingItems.length}): ${shown.join('; ')}${extra}`)
     }
 
-    if (includeRunning) {
+    if (includeRunningChats && summary.runningChats.length > 0) {
+      const shown = summary.runningChats
+        .slice(0, maxPerSection)
+        .map((c) => formatChatEntry(c, titleLen))
+      const extra =
+        summary.runningChats.length > shown.length
+          ? ` +${summary.runningChats.length - shown.length}`
+          : ''
+      lines.push(`💬 对话(${summary.runningChats.length}): ${shown.join('; ')}${extra}`)
+    }
+
+    if (includeRunningWorkers) {
       if (summary.runningItems.length > 0) {
         const shown = summary.runningItems
           .slice(0, maxPerSection)
@@ -419,16 +463,18 @@ export function buildStatusBarTooltip(summary: StatusBarSummary): string {
   }
 
   // Try progressively tighter packing presets to preserve structure and never exceed 256 chars
-  const presets: Array<[number, number, boolean]> = [
-    [18, 3, true],
-    [14, 2, true],
-    [10, 2, true],
-    [10, 1, true],
-    [10, 1, false],
-    [6, 1, false]
+  const presets: Array<[number, number, boolean, boolean]> = [
+    [18, 3, true, true],
+    [14, 2, true, true],
+    [10, 2, true, true],
+    [10, 1, true, true],
+    [8, 1, true, true],
+    [8, 1, false, true],
+    [10, 1, false, false],
+    [6, 1, false, false]
   ]
-  for (const [titleLen, maxPerSection, includeRunning] of presets) {
-    const candidate = assemble(titleLen, maxPerSection, includeRunning)
+  for (const [titleLen, maxPerSection, includeRunningWorkers, includeRunningChats] of presets) {
+    const candidate = assemble(titleLen, maxPerSection, includeRunningWorkers, includeRunningChats)
     if (candidate.length <= MAX_STATUS_BAR_TOOLTIP_CHARS) return candidate
   }
 
@@ -438,6 +484,8 @@ export function buildStatusBarTooltip(summary: StatusBarSummary): string {
   if (summary.outOfContactWorkers.length > 0) counts.push(`🔴失联W${summary.outOfContactWorkers.length}`)
   if (summary.blockedItems.length > 0) counts.push(`⏳阻塞${summary.blockedItems.length}`)
   if (summary.waitingItems.length > 0) counts.push(`🕒等待${summary.waitingItems.length}`)
+  if (summary.runningChats.length > 0) counts.push(`💬对话${summary.runningChats.length}`)
+  if (summary.workingWorkers > 0) counts.push(`▶${summary.workingWorkers}W`)
   const fallbackLines = [
     clampText(header, 80),
     counts.length > 0 ? counts.join(' · ') : `运行 ${summary.workingWorkers}W · 可并发 ${summary.readyItems}`,
@@ -452,6 +500,7 @@ export function buildStatusBarTooltip(summary: StatusBarSummary): string {
 export function buildStatusBarPayload(input: {
   dag: DagSnapshot
   allWorkers?: readonly BotWorkerRecord[]
+  chatStats?: ChatStats | null
   visible?: boolean
   now?: number
   maxOutOfContactAgeMs?: number
@@ -463,6 +512,7 @@ export function buildStatusBarPayload(input: {
   const summary = summarizeStatusBar({
     dag: input.dag,
     allWorkers: input.allWorkers,
+    chatStats: input.chatStats,
     now: input.now,
     maxOutOfContactAgeMs: input.maxOutOfContactAgeMs
   })

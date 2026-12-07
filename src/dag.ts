@@ -794,6 +794,8 @@ export function buildDagSnapshot(input: {
     globalActiveWorkers: 0,
     globalFinishedWorkers: 0,
     globalTotalWorkers: 0,
+    runningChats: 0,
+    globalRunningChats: 0,
     edgeCount: edges.length,
     cycleEdgeCount: cycleEdges.length
   }
@@ -850,20 +852,24 @@ export function buildDagSnapshot(input: {
     let gActive = 0
     let gTotal = 0
     let gNeeds = 0
+    let gChats = 0
     for (const b of input.bots) {
       gActive += Math.max(0, b.activeWorkerCount || 0)
       gTotal += Math.max(0, b.totalWorkerCount || 0)
       gNeeds += Math.max(0, b.needsYouCount || 0)
+      gChats += Math.max(0, b.runningChatCount || 0)
     }
     stats.globalActiveWorkers = Math.max(gActive, stats.activeWorkers)
     stats.globalTotalWorkers = Math.max(gTotal, stats.totalWorkers, stats.globalActiveWorkers)
     stats.globalFinishedWorkers = Math.max(0, stats.globalTotalWorkers - stats.globalActiveWorkers)
     stats.globalNeedsYou = Math.max(gNeeds, stats.needsYou)
+    stats.globalRunningChats = Math.max(gChats, stats.runningChats || 0)
   } else {
     stats.globalActiveWorkers = stats.activeWorkers
     stats.globalTotalWorkers = stats.totalWorkers
     stats.globalFinishedWorkers = stats.finishedWorkers
     stats.globalNeedsYou = stats.needsYou
+    stats.globalRunningChats = stats.runningChats || 0
   }
 
   return {
@@ -873,6 +879,13 @@ export function buildDagSnapshot(input: {
     nodes,
     edges,
     globalNeedsYouItems: nodes.filter((n) => n.dagStatus === 'needs_you'),
+    chatStats: {
+      running: 0,
+      items: [],
+      globalRunning: 0,
+      globalItems: [],
+      byBot: {}
+    },
     stats,
     note: input.note ?? null,
     updatedAt

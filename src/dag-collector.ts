@@ -224,7 +224,11 @@ export async function collectAllBotsWorkerStats(opts: {
   botNamesHint?: readonly string[]
   force?: boolean
   timeoutMs?: number
-}): Promise<{ total: WorkerStats; byBot: Record<string, WorkerStats> }> {
+}): Promise<{
+  total: WorkerStats
+  byBot: Record<string, WorkerStats>
+  allWorkers: BotWorkerRecord[]
+}> {
   const timeout = opts.timeoutMs ?? 3500
   const botSet = new Set<string>()
   for (const name of opts.botNamesHint || []) {
@@ -242,7 +246,7 @@ export async function collectAllBotsWorkerStats(opts: {
 
   const botNames = [...botSet]
   if (botNames.length === 0) {
-    return { total: emptyWorkerStats(), byBot: {} }
+    return { total: emptyWorkerStats(), byBot: {}, allWorkers: [] }
   }
 
   const perBot = await Promise.all(
@@ -256,20 +260,24 @@ export async function collectAllBotsWorkerStats(opts: {
           Boolean(opts.force),
           timeout
         )
-        return { botName, stats: summarizeWorkers(workers) }
+        return { botName, workers, stats: summarizeWorkers(workers) }
       } catch {
-        return { botName, stats: emptyWorkerStats() }
+        return { botName, workers: [] as CliBotWorkRow[], stats: emptyWorkerStats() }
       }
     })
   )
 
   const byBot: Record<string, WorkerStats> = {}
+  const allWorkers: BotWorkerRecord[] = []
   let totalActive = 0
   let totalCount = 0
   for (const row of perBot) {
     byBot[row.botName] = row.stats
     totalActive += row.stats.active
     totalCount += row.stats.total
+    for (const w of row.workers) {
+      allWorkers.push({ botName: row.botName, worker: w })
+    }
   }
   return {
     total: {
@@ -277,7 +285,8 @@ export async function collectAllBotsWorkerStats(opts: {
       finished: Math.max(0, totalCount - totalActive),
       total: totalCount
     },
-    byBot
+    byBot,
+    allWorkers
   }
 }
 
@@ -397,7 +406,8 @@ export async function collectDagSnapshotWithWorkers(opts: {
       needsYouCount,
       activeWorkerCount: wStats.active,
       finishedWorkerCount: wStats.finished,
-      totalWorkerCount: wStats.total
+      totalWorkerCount: wStats.total,
+      runningChatCount: 0
     }
   })
 

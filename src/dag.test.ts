@@ -903,7 +903,7 @@ test('v0.5.3 regression: clicking Needs You in both DAG view and Board List view
   // 1) Initial DAG view on rsi-kaggle (0 needs_you) shows cross-bot spotlight for egg #125
   assert.ok(html.includes('needs-spotlight-bar'))
   assert.ok(html.includes('egg · #125'))
-  assert.ok(html.includes('v0.5.3'))
+  assert.ok(html.includes('v0.5.4'))
 
   // Background poll with identical data must NOT wipe root.innerHTML (prevents click swallowing)
   const rendersBeforePoll = renderCount
