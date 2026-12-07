@@ -2992,7 +2992,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   let latestGlobalDag: DagSnapshot | null = null
   let latestGlobalChatStats: ChatStats | null = null
   let cachedCliWorktrees: { rows: CliWorktreeRow[]; expiresAt: number } | null = null
-  const CLI_WORKTREES_CHAT_CACHE_TTL_MS = 8000
+  const CLI_WORKTREES_CHAT_CACHE_TTL_MS = 1500
 
   const loadCliWorktreesCached = async (
     settings: WorkerSettings,
