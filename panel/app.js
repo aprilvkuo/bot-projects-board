@@ -574,8 +574,36 @@
       waiting: 0,
       done: 0,
       activeWorkers: 0,
+      finishedWorkers: 0,
+      totalWorkers: 0,
+      globalActiveWorkers: 0,
+      globalFinishedWorkers: 0,
+      globalTotalWorkers: 0,
       edgeCount: 0
     }
+
+    const activeWorkers = Number(stats.activeWorkers) || 0
+    const totalWorkers = Math.max(activeWorkers, Number(stats.totalWorkers) || 0)
+    const finishedWorkers = Number.isFinite(stats.finishedWorkers)
+      ? stats.finishedWorkers
+      : Math.max(0, totalWorkers - activeWorkers)
+    const globalActiveWorkers = Number.isFinite(stats.globalActiveWorkers)
+      ? stats.globalActiveWorkers
+      : activeWorkers
+    const globalTotalWorkers = Math.max(
+      globalActiveWorkers,
+      Number.isFinite(stats.globalTotalWorkers) ? stats.globalTotalWorkers : totalWorkers
+    )
+
+    const workerOverviewHtml = renderWorkerOverviewBar({
+      scopeLabel: dag.selectedBot === 'all' ? '全部 Bot Worker' : `${dag.selectedBot} Worker`,
+      active: activeWorkers,
+      total: totalWorkers,
+      finished: finishedWorkers,
+      globalActive: globalActiveWorkers,
+      globalTotal: globalTotalWorkers,
+      showGlobal: dag.selectedBot !== 'all' && Array.isArray(dag.bots) && dag.bots.length > 1
+    })
 
     const blockedTotal = (stats.blocked || 0) + (stats.waiting || 0)
 
@@ -808,6 +836,7 @@
     return `
       ${state.dagError ? `<div class="notice-bar error"><span>读取拓扑异常：${esc(state.dagError)}</span></div>` : ''}
       ${dag.note ? `<div class="notice-bar warning"><span>${esc(dag.note)}</span></div>` : ''}
+      ${workerOverviewHtml}
       ${capsulesHtml}
       ${dagCanvasSection}
       ${parallelSection}
@@ -948,6 +977,34 @@
     `
   }
 
+  function renderWorkerOverviewBar(opts) {
+    const active = Number(opts.active) || 0
+    const total = Math.max(active, Number(opts.total) || 0)
+    const finished = Number.isFinite(opts.finished)
+      ? Math.max(0, opts.finished)
+      : Math.max(0, total - active)
+    const showGlobal = Boolean(opts.showGlobal)
+    const gActive = Number(opts.globalActive) || 0
+    const gTotal = Math.max(gActive, Number(opts.globalTotal) || 0)
+    return `
+      <div class="worker-overview-strip" role="region" aria-label="Worker 统计总览">
+        <div class="worker-overview-main">
+          <span class="worker-overview-title">⚙ ${esc(opts.scopeLabel || 'Worker 统计')}</span>
+          <span class="worker-metric-pill ${active > 0 ? 'is-live' : ''}">
+            <span class="worker-metric-dot"></span>
+            <span>运行中 <strong>${active}</strong> / 总 Worker <strong>${total}</strong></span>
+          </span>
+          <span class="worker-metric-sub">已结束 ${finished}</span>
+        </div>
+        ${
+          showGlobal
+            ? `<div class="worker-overview-global" title="全部 Bot 汇总运行中 / 总 Worker 数">全部 Bot <strong>${gActive}</strong> / <strong>${gTotal}</strong></div>`
+            : ''
+        }
+      </div>
+    `
+  }
+
   // ---------------------------------------------------------------------------
   // Rendering: Board List View (📋 看板列表 — 100% Legacy Feature Parity)
   // ---------------------------------------------------------------------------
@@ -992,6 +1049,14 @@
     }
 
     const currentBot = resolveSelectedBoardBot(data)
+    const globalWs = data.workerStats || { active: 0, finished: 0, total: 0 }
+    const boardWorkerOverviewHtml = renderWorkerOverviewBar({
+      scopeLabel: '全局 Worker',
+      active: globalWs.active,
+      total: globalWs.total,
+      finished: globalWs.finished,
+      showGlobal: false
+    })
     const subtabsHtml = `
       <div class="board-subtabs">
         <button type="button" class="subtab-btn ${state.boardTab === 'current' ? 'active' : ''}" data-action="board-tab" data-tab="current">🤖 当前 Bot</button>
@@ -1013,6 +1078,7 @@
       ${state.boardError ? `<div class="notice-bar error"><span>${esc(state.boardError)}</span></div>` : ''}
       ${state.boardNotice && !state.boardError ? `<div class="notice-bar success"><span>${esc(state.boardNotice)}</span></div>` : ''}
       ${data.note ? `<div class="notice-bar warning"><span>${esc(data.note)}</span></div>` : ''}
+      ${boardWorkerOverviewHtml}
       ${subtabsHtml}
       ${bodyHtml}
     `
@@ -1061,7 +1127,8 @@
           </div>
         </div>
         <div class="stat-capsules">
-          <span class="mini-chip worker-live">${active.length} 活跃</span>
+          <span class="mini-chip ${bot.workerStats && bot.workerStats.active > 0 ? 'worker-live' : ''}" title="运行中 ${bot.workerStats ? bot.workerStats.active : 0} / 总 Worker ${bot.workerStats ? bot.workerStats.total : 0}（已结束 ${bot.workerStats ? bot.workerStats.finished : 0}）">⚙ Worker ${bot.workerStats ? bot.workerStats.active : 0}/${bot.workerStats ? bot.workerStats.total : 0}</span>
+          <span class="mini-chip worker-live">${active.length} 活跃工作区</span>
           <span class="mini-chip">${uniqueRepos} 项目</span>
           <span class="mini-chip">${idle.length} 空闲</span>
           <span class="mini-chip">会话 ${bot.sessionStats ? bot.sessionStats.total : 0}</span>
@@ -1135,10 +1202,11 @@
       .map((bot) => {
         const projects = (bot.projects || []).filter(matchWt)
         const canTakeover = currentBot && currentBot.name !== bot.name
+        const bw = bot.workerStats || { active: 0, finished: 0, total: 0 }
         return `
           <div class="board-card">
             <div class="board-row">
-              <div class="section-title">🤖 ${esc(bot.name)} <span class="section-meta">(${projects.length} 工作区 · ${bot.sessionStats ? bot.sessionStats.total : 0} 会话)</span></div>
+              <div class="section-title">🤖 ${esc(bot.name)} <span class="section-meta">(${projects.length} 工作区 · ⚙ ${bw.active}/${bw.total} Worker · ${bot.sessionStats ? bot.sessionStats.total : 0} 会话)</span></div>
               ${bot.workspaceId ? `<button type="button" class="action-btn" data-action="open-workspace" data-workspace="${esc(bot.workspaceId)}">打开</button>` : ''}
             </div>
             <div class="board-list">
@@ -1317,7 +1385,7 @@
       ? bots
           .map(
             (b) =>
-              `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)} (${b.openCount})</option>`
+              `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)} (${b.openCount}项 · ${b.activeWorkerCount || 0}/${b.totalWorkerCount || 0}W)</option>`
           )
           .join('') + `<option value="all" ${selectedBot === 'all' ? 'selected' : ''}>全部 Bot</option>`
       : `<option value="">自动跟随</option>`
@@ -1334,10 +1402,13 @@
       visibleEdgeCount = dag.edges.filter((e) => set.has(e.from) && set.has(e.to)).length
     }
 
+    const boardWs = state.board && state.board.workerStats
     const subStatus =
       state.view === 'dag' && dag && dag.stats
-        ? `<span class="live-dot"></span><span>${dag.stats.activeWorkers} 活跃 Worker · ${visibleEdgeCount} ${state.showDone ? '总' : '活跃'}依赖边</span>`
-        : `<span class="live-dot"></span><span>Bot 工作区与会话看板</span>`
+        ? `<span class="live-dot"></span><span>运行中 ${dag.stats.activeWorkers} / 总 Worker ${dag.stats.totalWorkers ?? dag.stats.activeWorkers} · ${visibleEdgeCount} ${state.showDone ? '总' : '活跃'}依赖边</span>`
+        : state.view === 'board' && state.board
+          ? `<span class="live-dot"></span><span>运行中 ${boardWs ? boardWs.active : 0} / 总 Worker ${boardWs ? boardWs.total : 0} · ${state.board.bots.length} Bot</span>`
+          : `<span class="live-dot"></span><span>Bot 工作区与会话看板</span>`
 
     root.innerHTML = `
       <header class="cmd-header">
@@ -1367,7 +1438,7 @@
         ${state.view === 'dag' ? renderDagView() : renderBoardView()}
       </main>
       <footer class="cmd-footer">
-        <span>Bot DAG Command Deck · v0.5.0</span>
+        <span>Bot DAG Command Deck · v0.5.1</span>
         <span>${updatedAt ? `更新于 ${formatAgo(updatedAt)}前 · 15s 自动同步` : '实时连接 Orca Worker'}</span>
       </footer>
     `

@@ -171,6 +171,12 @@ export interface BoardWorktree {
   sessions: BoardAgentSession[]
 }
 
+export interface WorkerStats {
+  active: number
+  finished: number
+  total: number
+}
+
 export interface BotGroup {
   name: string
   workspaceId: string | null
@@ -181,6 +187,7 @@ export interface BotGroup {
   projects: BoardWorktree[]
   homeSessions: BoardAgentSession[]
   sessionStats: SessionStats
+  workerStats?: WorkerStats
   config: BotBoardConfig | null
 }
 
@@ -189,6 +196,7 @@ export interface BoardSnapshot {
   unassigned: BoardWorktree[]
   sessions: BoardAgentSession[]
   sessionStats: SessionStats
+  workerStats?: WorkerStats
   categories: SessionCategoryDef[]
   externalDiscoveryEnabled: boolean
   externalSessionCount: number
@@ -361,6 +369,11 @@ export interface DagStats {
   done: number
   cancelled: number
   activeWorkers: number
+  finishedWorkers: number
+  totalWorkers: number
+  globalActiveWorkers: number
+  globalFinishedWorkers: number
+  globalTotalWorkers: number
   edgeCount: number
   cycleEdgeCount: number
 }
@@ -371,6 +384,8 @@ export interface DagBotSummary {
   doneCount: number
   workingCount: number
   activeWorkerCount: number
+  finishedWorkerCount: number
+  totalWorkerCount: number
 }
 
 export interface DagSnapshot {

@@ -23,6 +23,7 @@ import activate, {
   snapshotStructuralFingerprint,
   sortBots,
   sortWorktrees,
+  toStrictJsonValue,
   updateSessionMeta
 } from './worker'
 
@@ -1154,4 +1155,234 @@ test('buildSnapshotFromHostOnly deduplicates duplicate bot names across hosts', 
   )
   assert.equal(snap.bots.length, 1)
   assert.equal(snap.bots[0].name, 'dashboard')
+})
+
+/**
+ * Strict recursive JSON checker matching Orca's PluginPanelBridge `z.json()` contract:
+ * fails on any `undefined` own property, `NaN`, `Infinity`, `bigint`, `function`, `symbol`, or cycle.
+ */
+function assertStrictJson(value: unknown, path = '$', seen = new WeakSet<object>()): void {
+  if (value === null) return
+  const t = typeof value
+  if (t === 'string' || t === 'boolean') return
+  if (t === 'number') {
+    assert.ok(Number.isFinite(value), `${path} must be a finite number, got ${String(value)}`)
+    return
+  }
+  assert.equal(t, 'object', `${path} has non-JSON type ${t}`)
+  const obj = value as object
+  assert.ok(!seen.has(obj), `${path} contains a circular reference`)
+  seen.add(obj)
+  try {
+    if (Array.isArray(obj)) {
+      for (let i = 0; i < obj.length; i += 1) {
+        assertStrictJson(obj[i], `${path}[${i}]`, seen)
+      }
+      return
+    }
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      assert.notEqual(v, undefined, `${path}.${k} must not be undefined (breaks Orca z.json() validation)`)
+      assertStrictJson(v, `${path}.${k}`, seen)
+    }
+  } finally {
+    seen.delete(obj)
+  }
+}
+
+test('regression v0.5.1: sanitizeBotConfig and board.get never emit undefined keys or non-JSON values (dashboard board.json)', async () => {
+  // Exact shape of local board.json omitting optional workspaceId / url / description / tone
+  const cfg = sanitizeBotConfig({
+    title: '系统运维看板',
+    metrics: [{ label: '主项目', value: 'system_dashboard' }],
+    sections: [
+      {
+        title: '运维入口',
+        description: '快速访问',
+        items: [{ title: 'GPU Ops', url: 'https://ops.egguo.com/', icon: 'activity' }]
+      },
+      {
+        title: '项目与配置',
+        items: [{ title: '本地仓库', description: '/mnt/disk2/Projects/system_dashboard', icon: 'folder' }]
+      }
+    ]
+  })
+  assert.ok(cfg)
+  assertStrictJson(cfg)
+  assert.equal('tone' in cfg!.metrics![0], false)
+  assert.equal('workspaceId' in cfg!.sections![0].items[0], false)
+  assert.equal('description' in cfg!.sections![1], false)
+  assert.equal('url' in cfg!.sections![1].items[0], false)
+
+  // Verify toStrictJsonValue strips undefined, converts NaN/Infinity/cycles to null
+  const cyclic: Record<string, unknown> = {
+    a: 1,
+    b: undefined,
+    c: Number.NaN,
+    d: Number.POSITIVE_INFINITY,
+    arr: [1, undefined, Number.NaN]
+  }
+  cyclic.self = cyclic
+  const cleaned = toStrictJsonValue(cyclic) as Record<string, unknown>
+  assertStrictJson(cleaned)
+  assert.equal('b' in cleaned, false)
+  assert.equal(cleaned.c, null)
+  assert.equal(cleaned.d, null)
+  assert.equal(cleaned.self, null)
+  assert.deepEqual(cleaned.arr, [1, null, null])
+
+  // Full board.get integration with local board.json, noisy ANSI CLI stdout, and multi-bot worker stats
+  const tmpDir = await mkdtemp(join(tmpdir(), 'bpb-item117-'))
+  try {
+    const botHome = join(tmpDir, 'dashboard')
+    await mkdir(botHome, { recursive: true })
+    await writeFile(
+      join(botHome, 'board.json'),
+      JSON.stringify({
+        title: '系统运维看板',
+        metrics: [{ label: '节点', value: 'gpu3' }],
+        sections: [
+          {
+            title: '项目与配置',
+            items: [{ title: 'system_dashboard', description: 'gpu3 repo', icon: 'folder' }]
+          }
+        ]
+      }),
+      'utf8'
+    )
+
+    const handlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    const posted: Array<{ event: string; payload: unknown }> = []
+    const mockOrca: any = {
+      log: () => {},
+      panels: {
+        handle: (name: string, fn: (input?: unknown) => Promise<unknown>) => {
+          handlers.set(name, fn)
+          return { dispose: () => {} }
+        },
+        post: (event: string, payload: unknown) => {
+          posted.push({ event, payload })
+        }
+      },
+      events: { on: () => ({ dispose: () => {} }) },
+      settings: {
+        get: async (key: string) => {
+          if (key === 'discoverExternalSessions') return false
+          return undefined
+        },
+        onDidChange: () => ({ dispose: () => {} })
+      },
+      host: {
+        has: () => true,
+        call: async (method: string) => {
+          if (method === 'workspace.list') {
+            return {
+              workspaces: [
+                {
+                  id: 'folder:bot-dashboard',
+                  kind: 'folder',
+                  name: 'dashboard',
+                  project: 'Bots',
+                  path: botHome,
+                  branch: null,
+                  hostId: 'local'
+                }
+              ]
+            }
+          }
+          return null
+        }
+      }
+    }
+
+    const noisyRunner = async (_bin: string, args: string[]) => {
+      const joined = args.join(' ')
+      if (joined.startsWith('environment list')) {
+        return { stdout: '\x1b[33mwarn: slow remote\x1b[0m\n{"ok":true,"result":{"environments":[]}}', stderr: '' }
+      }
+      if (joined.startsWith('worktree ps')) {
+        return {
+          stdout:
+            'WARNING: experimental flag\n' +
+            JSON.stringify({
+              ok: true,
+              result: {
+                worktrees: [
+                  {
+                    displayName: 'dashboard',
+                    workspaceKind: 'folder-workspace',
+                    worktreeId: 'folder:bot-dashboard',
+                    repo: 'Bots',
+                    path: botHome,
+                    bot: 'dashboard',
+                    botHome: true,
+                    status: 'working',
+                    hostId: 'local'
+                  }
+                ]
+              }
+            }),
+          stderr: ''
+        }
+      }
+      if (joined.startsWith('bot list')) {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { bots: [{ name: 'dashboard' }, { name: 'rsi-kaggle' }] }
+          }),
+          stderr: ''
+        }
+      }
+      if (joined.startsWith('bot work list --bot dashboard')) {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              items: [
+                { id: 'w1', dispatchId: 'ctx_1', state: 'working', title: 'Live task' },
+                { id: 'w2', dispatchId: 'ctx_2', state: 'completed', title: 'Old task' },
+                { id: 'w3', dispatchId: 'ctx_3', state: 'failed', title: 'Failed task' }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (joined.startsWith('bot work list --bot rsi-kaggle')) {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              items: [
+                { id: 'w4', dispatchId: 'ctx_4', state: 'working', title: 'RSI active' },
+                { id: 'w5', dispatchId: 'ctx_5', state: 'completed', title: 'RSI done' }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      return { stdout: '{"ok":true,"result":{}}', stderr: '' }
+    }
+
+    activate(mockOrca, {
+      cliRunner: noisyRunner,
+      sessionMetaPath: join(tmpDir, 'session-meta.json'),
+      skipExternalCache: true
+    })
+
+    const boardGet = handlers.get('board.get')
+    assert.ok(boardGet)
+    const snap: any = await boardGet!()
+    assertStrictJson(snap)
+    assert.equal(snap.source, 'cli+host')
+    assert.equal(snap.bots[0].config.title, '系统运维看板')
+    assert.deepEqual(snap.bots[0].workerStats, { active: 1, finished: 2, total: 3 })
+    assert.deepEqual(snap.workerStats, { active: 2, finished: 3, total: 5 })
+    for (const p of posted) {
+      assertStrictJson(p.payload)
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
 })

@@ -355,6 +355,111 @@ html.light .app-shell {
 }
 
 /* =========================================================================
+   Worker Overview Strip (Clearly separates Worker counts from Item counts)
+   ========================================================================= */
+.worker-overview-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(
+    90deg,
+    rgba(6, 182, 212, 0.12),
+    rgba(16, 185, 129, 0.08) 55%,
+    var(--bg-surface)
+  );
+  border: 1px solid rgba(6, 182, 212, 0.28);
+  backdrop-filter: blur(10px);
+}
+
+html.light .worker-overview-strip {
+  background: linear-gradient(
+    90deg,
+    rgba(2, 132, 199, 0.09),
+    rgba(5, 150, 105, 0.06) 55%,
+    var(--bg-surface)
+  );
+  border-color: rgba(2, 132, 199, 0.24);
+}
+
+.worker-overview-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.worker-overview-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: 0.02em;
+}
+
+.worker-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid var(--border-subtle);
+}
+
+.worker-metric-pill.is-live {
+  background: var(--neon-working-bg);
+  border-color: rgba(16, 185, 129, 0.42);
+  color: var(--neon-working);
+}
+
+.worker-metric-pill strong {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-weight: 800;
+}
+
+.worker-metric-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.worker-metric-pill.is-live .worker-metric-dot {
+  background: var(--neon-working);
+  box-shadow: 0 0 7px var(--neon-working);
+  animation: live-pulse 2s ease-in-out infinite;
+}
+
+.worker-metric-sub {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.worker-overview-global {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-pill);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
+.worker-overview-global strong {
+  color: var(--text-primary);
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+}
+
+/* =========================================================================
    Stat Capsules Strip
    ========================================================================= */
 .stat-capsules {

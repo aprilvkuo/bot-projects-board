@@ -1,9 +1,16 @@
-import type { DagBotSummary, DagGetInput, DagItemComment, DagSnapshot } from './protocol'
+import type {
+  DagBotSummary,
+  DagGetInput,
+  DagItemComment,
+  DagSnapshot,
+  WorkerStats
+} from './protocol'
 import {
   buildDagSnapshot,
-  isActiveWorkerState,
+  emptyWorkerStats,
   isTerminalItemStatus,
   normalizeRawItemStatus,
+  summarizeWorkers,
   type CliBotItemRow,
   type CliBotWorkRow
 } from './dag'
@@ -15,10 +22,12 @@ export type DagCliRunner = (
 ) => Promise<{ stdout: string; stderr: string }>
 
 const BOT_LIST_CACHE_TTL_MS = 30_000
+const WORK_LIST_CACHE_TTL_MS = 10_000
 const CLI_TIMEOUT_MS = 5000
 const ITEM_SHOW_TIMEOUT_MS = 4000
 const ITEM_SHOW_CONCURRENCY = 6
 const MAX_ITEM_PAGES = 3
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g
 
 interface BotListEntry {
   name: string
@@ -31,19 +40,46 @@ let botListCache: {
   bots: BotListEntry[]
 } | null = null
 
+const workListCache = new Map<
+  string,
+  {
+    expiresAt: number
+    workers: CliBotWorkRow[]
+  }
+>()
+
 const itemCommentsCache = new Map<string, DagItemComment[]>()
 const MAX_COMMENTS_CACHE_ENTRIES = 400
 
 export function clearDagCaches(): void {
   botListCache = null
+  workListCache.clear()
   itemCommentsCache.clear()
 }
 
-function parseJsonSafe(raw: string): Record<string, unknown> | null {
+export function parseJsonSafe(raw: string): Record<string, unknown> | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const cleaned = raw.replace(ANSI_ESCAPE_RE, '').trim()
+  if (!cleaned) return null
   try {
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+    const parsed = JSON.parse(cleaned)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
   } catch {
+    // Tolerate leading/trailing CLI warnings or log lines wrapping a JSON object
+    const firstBrace = cleaned.indexOf('{')
+    const lastBrace = cleaned.lastIndexOf('}')
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        const sliced = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1))
+        return sliced && typeof sliced === 'object' && !Array.isArray(sliced)
+          ? (sliced as Record<string, unknown>)
+          : null
+      } catch {
+        return null
+      }
+    }
     return null
   }
 }
@@ -153,11 +189,95 @@ export async function queryBotWorks(
   orcaBin: string,
   botName: string,
   env: NodeJS.ProcessEnv,
-  runner: DagCliRunner
+  runner: DagCliRunner,
+  force = false,
+  timeout = CLI_TIMEOUT_MS
 ): Promise<CliBotWorkRow[]> {
-  const parsed = await runJson(orcaBin, ['bot', 'work', 'list', '--bot', botName, '--json'], env, runner)
+  const cacheKey = `${orcaBin}::${botName}`
+  const cached = !force ? workListCache.get(cacheKey) : undefined
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.workers
+  }
+  const parsed = await runJson(
+    orcaBin,
+    ['bot', 'work', 'list', '--bot', botName, '--json'],
+    env,
+    runner,
+    timeout
+  )
   const result = parsed?.result as { items?: CliBotWorkRow[] } | undefined
-  return Array.isArray(result?.items) ? result.items : []
+  const workers = Array.isArray(result?.items) ? result.items : []
+  if (parsed) {
+    workListCache.set(cacheKey, {
+      expiresAt: Date.now() + WORK_LIST_CACHE_TTL_MS,
+      workers
+    })
+  }
+  return workers
+}
+
+export async function collectAllBotsWorkerStats(opts: {
+  orcaBin: string
+  env: NodeJS.ProcessEnv
+  runner: DagCliRunner
+  botNamesHint?: readonly string[]
+  force?: boolean
+  timeoutMs?: number
+}): Promise<{ total: WorkerStats; byBot: Record<string, WorkerStats> }> {
+  const timeout = opts.timeoutMs ?? 3500
+  const botSet = new Set<string>()
+  for (const name of opts.botNamesHint || []) {
+    const trimmed = name.trim()
+    if (trimmed) botSet.add(trimmed)
+  }
+  try {
+    const discovered = await queryBotList(opts.orcaBin, opts.env, opts.runner, Boolean(opts.force))
+    for (const b of discovered) {
+      if (b.name) botSet.add(b.name)
+    }
+  } catch {
+    // ignore bot list error; use hint names if available
+  }
+
+  const botNames = [...botSet]
+  if (botNames.length === 0) {
+    return { total: emptyWorkerStats(), byBot: {} }
+  }
+
+  const perBot = await Promise.all(
+    botNames.map(async (botName) => {
+      try {
+        const workers = await queryBotWorks(
+          opts.orcaBin,
+          botName,
+          opts.env,
+          opts.runner,
+          Boolean(opts.force),
+          timeout
+        )
+        return { botName, stats: summarizeWorkers(workers) }
+      } catch {
+        return { botName, stats: emptyWorkerStats() }
+      }
+    })
+  )
+
+  const byBot: Record<string, WorkerStats> = {}
+  let totalActive = 0
+  let totalCount = 0
+  for (const row of perBot) {
+    byBot[row.botName] = row.stats
+    totalActive += row.stats.active
+    totalCount += row.stats.total
+  }
+  return {
+    total: {
+      active: totalActive,
+      finished: Math.max(0, totalCount - totalActive),
+      total: totalCount
+    },
+    byBot
+  }
 }
 
 async function fetchItemComments(
@@ -238,8 +358,8 @@ export async function collectDagSnapshot(opts: {
   const perBotData = await Promise.all(
     botNames.map(async (botName) => {
       const [items, workers] = await Promise.all([
-        queryBotItems(opts.orcaBin, botName, opts.env, opts.runner),
-        queryBotWorks(opts.orcaBin, botName, opts.env, opts.runner)
+        queryBotItems(opts.orcaBin, botName, opts.env, opts.runner).catch(() => []),
+        queryBotWorks(opts.orcaBin, botName, opts.env, opts.runner, force).catch(() => [])
       ])
       return { botName, items, workers }
     })
@@ -258,8 +378,16 @@ export async function collectDagSnapshot(opts: {
         if (st === 'in_progress') workingCount++
       }
     }
-    const activeWorkerCount = workers.filter((w) => isActiveWorkerState(w.state)).length
-    return { name: botName, openCount, doneCount, workingCount, activeWorkerCount }
+    const wStats = summarizeWorkers(workers)
+    return {
+      name: botName,
+      openCount,
+      doneCount,
+      workingCount,
+      activeWorkerCount: wStats.active,
+      finishedWorkerCount: wStats.finished,
+      totalWorkerCount: wStats.total
+    }
   })
 
   // Determine selectedBot cleanly
@@ -306,7 +434,13 @@ export async function collectDagSnapshot(opts: {
   )
   await mapBatched(openItems, ITEM_SHOW_CONCURRENCY, async (item) => {
     const ownerName = item.owner?.name || (selectedBot === 'all' ? 'default' : selectedBot)
-    item.comments = await fetchItemComments(opts.orcaBin, ownerName, item, opts.env, opts.runner)
+    item.comments = await fetchItemComments(
+      opts.orcaBin,
+      ownerName,
+      item,
+      opts.env,
+      opts.runner
+    ).catch(() => [])
   })
 
   return buildDagSnapshot({

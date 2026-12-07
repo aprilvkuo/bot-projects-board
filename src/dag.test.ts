@@ -245,7 +245,14 @@ test('collectDagSnapshot and worker dag.get handler parse live-shaped CLI output
 
   const mockWorks: CliBotWorkRow[] = [
     { id: 'w98', dispatchId: 'ctx_98', title: 'Item 98 worker', agent: 'antigravity', state: 'working', startedAt: 1700000000000 },
-    { id: 'w100', dispatchId: 'ctx_100', title: 'Item 100 worker', agent: 'antigravity', state: 'working', startedAt: 1700000001000 }
+    { id: 'w100', dispatchId: 'ctx_100', title: 'Item 100 worker', agent: 'antigravity', state: 'working', startedAt: 1700000001000 },
+    { id: 'w_unlinked', dispatchId: 'ctx_unlinked', title: 'Ad-hoc helper worker', agent: 'codex', state: 'working', startedAt: 1700000002000 },
+    { id: 'w_done1', dispatchId: 'ctx_done1', title: 'Completed worker 1', agent: 'antigravity', state: 'completed', startedAt: 1699999000000 },
+    { id: 'w_done2', dispatchId: 'ctx_done2', title: 'Unverifiable worker', agent: 'antigravity', state: 'unverifiable', startedAt: 1699998000000 }
+  ]
+  const mockDashboardWorks: CliBotWorkRow[] = [
+    { id: 'dw1', dispatchId: 'ctx_d1', title: 'Dashboard finished 1', agent: 'antigravity', state: 'completed', startedAt: 1699997000000 },
+    { id: 'dw2', dispatchId: 'ctx_d2', title: 'Dashboard finished 2', agent: 'antigravity', state: 'completed', startedAt: 1699996000000 }
   ]
 
   const runner: DagCliRunner = async (_bin, args) => {
@@ -267,6 +274,9 @@ test('collectDagSnapshot and worker dag.get handler parse live-shaped CLI output
     }
     if (joined.startsWith('bot work list --bot rsi-kaggle')) {
       return { stdout: JSON.stringify({ ok: true, result: { items: mockWorks } }), stderr: '' }
+    }
+    if (joined.startsWith('bot work list --bot dashboard')) {
+      return { stdout: JSON.stringify({ ok: true, result: { items: mockDashboardWorks } }), stderr: '' }
     }
     if (joined.startsWith('bot work list')) {
       return { stdout: JSON.stringify({ ok: true, result: { items: [] } }), stderr: '' }
@@ -304,7 +314,22 @@ test('collectDagSnapshot and worker dag.get handler parse live-shaped CLI output
   assert.equal(snap1.stats.working, 2)
   assert.equal(snap1.stats.blocked, 2)
   assert.equal(snap1.stats.done, 1)
-  assert.equal(snap1.stats.activeWorkers, 2)
+  // Includes unlinked active worker (3 active) + 2 historical finished workers (5 total)
+  assert.equal(snap1.stats.activeWorkers, 3)
+  assert.equal(snap1.stats.finishedWorkers, 2)
+  assert.equal(snap1.stats.totalWorkers, 5)
+  // Global totals include dashboard's 2 finished workers (3 active / 7 total / 4 finished)
+  assert.equal(snap1.stats.globalActiveWorkers, 3)
+  assert.equal(snap1.stats.globalFinishedWorkers, 4)
+  assert.equal(snap1.stats.globalTotalWorkers, 7)
+  const rsiBot = snap1.bots.find((b) => b.name === 'rsi-kaggle')!
+  const dashBot = snap1.bots.find((b) => b.name === 'dashboard')!
+  assert.equal(rsiBot.activeWorkerCount, 3)
+  assert.equal(rsiBot.totalWorkerCount, 5)
+  assert.equal(rsiBot.finishedWorkerCount, 2)
+  assert.equal(dashBot.activeWorkerCount, 0)
+  assert.equal(dashBot.totalWorkerCount, 2)
+  assert.equal(dashBot.finishedWorkerCount, 2)
   assert.deepEqual(
     snap1.edges.map((e) => e.id).sort(),
     ['98->99', '99->101']
@@ -370,6 +395,9 @@ test('HTML panel assets contain dual-view toggle, all 5 animated SVG robot state
   assert.ok(js.includes('robot-blocked'))
   assert.ok(js.includes('robot-needs_you'))
   assert.ok(js.includes('robot-done'))
+  assert.ok(js.includes('worker-overview-strip'))
+  assert.ok(js.includes('总 Worker'))
+  assert.ok(css.includes('.worker-overview-strip'))
   assert.ok(css.includes('html.light'))
   assert.ok(css.includes('@keyframes edge-stream'))
   assert.ok(css.includes('@keyframes robot-blink'))
