@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-projects-board",
   "name": "Bot Projects Board",
-  "version": "0.5.1",
-  "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊) & Bot Projects Board: visualizes live Orca Items & Workers as animated SVG cyber-robots with auto-parsed dependency DAGs, Ready/Blocked filtering, and one-click toggle to full Bot Projects & Sessions Board.",
+  "version": "0.5.2",
+  "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊), bottom Status Bar (实时运行中 Worker 与卡点告警), & Bot Projects Board: visualizes live Orca Items & Workers as animated SVG cyber-robots with auto-parsed dependency DAGs, live status bar bottleneck alerts, and one-click toggle to full Bot Projects & Sessions Board.",
   "repository": "https://github.com/aprilvkuo/bot-projects-board",
   "license": "MIT",
   "engines": {
@@ -19,6 +19,23 @@
         "title": "Bot 项目看板",
         "icon": "bot",
         "entry": "panel/index.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "bot-projects-board.openPanel",
+        "title": "Bot Projects Board: 打开机器人任务拓扑工坊",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bot-board-status",
+        "text": "Bot看板",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "机器人任务拓扑工坊：正在同步运行中 Worker 与卡点状态…",
+        "command": "bot-projects-board.openPanel"
       }
     ],
     "events": [
@@ -97,6 +114,22 @@
         "default": "",
         "multiline": true,
         "placeholder": "{\"rsi-kaggle\": {\"title\": \"RSI Kaggle 看板\", \"metrics\": [{\"label\": \"主项目\", \"value\": \"kaggle-auto\", \"tone\": \"accent\"}]}}"
+      },
+      {
+        "key": "statusBar",
+        "title": "Show bottom status bar",
+        "description": "Display live running Worker counts and bottleneck alerts (Needs You / out-of-contact Workers / Blocked / Waiting) in Orca's bottom status bar.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "statusBarPollSeconds",
+        "title": "Status bar polling interval (seconds)",
+        "description": "How often the background worker refreshes the bottom status bar (10 to 300 seconds, default 15).",
+        "type": "integer",
+        "default": 15,
+        "minimum": 10,
+        "maximum": 300
       }
     ]
   },
