@@ -525,6 +525,7 @@ test('worker lifecycle: startup pushes valid statusBar.update, openPanel command
   assert.ok(first.tooltip.includes('#111'))
 
   // Clicking status bar invokes openPanel command -> runs `orca plugin open aprilvkuo.bot-projects-board --panel bot-projects-board --json`
+  // AND posts panel.focusScope({ botName: 'all', view: 'dag' }) so open panels switch to All Bots
   const openMsg = await worker.command(OPEN_PANEL_COMMAND_ID)
   assert.equal(openMsg, '已打开机器人任务拓扑工坊面板')
   assert.ok(
@@ -536,15 +537,21 @@ test('worker lifecycle: startup pushes valid statusBar.update, openPanel command
         a[4] === 'bot-projects-board'
     )
   )
+  const focusPosts = worker.posts.filter((p) => p.event === 'panel.focusScope')
+  assert.ok(focusPosts.length >= 1, 'openPanel should emit panel.focusScope event')
+  assert.deepEqual(focusPosts.at(-1)?.payload, { botName: 'all', view: 'dag' })
 
-  // Fallback when CLI plugin open fails -> calls built-in commands.run('sidebar.right.toggle')
+  // Fallback when CLI plugin open fails -> calls built-in commands.run('sidebar.right.toggle') and still emits panel.focusScope
   failOpenCli = true
   const fallbackMsg = await worker.command(OPEN_PANEL_COMMAND_ID)
   assert.equal(fallbackMsg, '已切换右侧看板边栏（Bot 项目看板）')
   assert.deepEqual(host.callsOf('commands.run').at(-1), { action: 'sidebar.right.toggle' })
   assert.deepEqual(worker.refusals, [])
 
-  // dag.get returns strict JSON and keeps working seamlessly
+  // dag.get without botName defaults to 'all', while explicit botName scopes to that bot
+  const dagDefaultAll = (await worker.request('dag.get', {})) as { selectedBot: string }
+  assert.equal(dagDefaultAll.selectedBot, 'all')
+
   const dagResp = (await worker.request('dag.get', { botName: 'rsi-kaggle' })) as {
     selectedBot: string
     stats: { needsYou: number; activeWorkers: number }

@@ -8,6 +8,7 @@ import {
   clearActiveChatsCaches,
   collectActiveChats,
   extractActiveChatsFromSources,
+  extractCanonicalIds,
   scopeChatStatsForBot
 } from './active-chats'
 import { buildDagSnapshot } from './dag'
@@ -699,10 +700,12 @@ test('worker integration: board.get, dag.get, and statusBar.update emit strict J
   await worker.deactivate()
 })
 
-test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand running chats list, and jump on click', async () => {
+test('panel UI v0.5.5: defaults to all bots, auto-expands Active Chats list when running > 0, collapses/expands on header click, and resets to all on panel.focusScope', async () => {
   const appJs = readFileSync(join(process.cwd(), 'panel/app.js'), 'utf8')
   let html = ''
   let clickHandler: ((ev: unknown) => void) | null = null
+  let changeHandler: ((ev: unknown) => void) | null = null
+  const panelEventHandlers = new Map<string, (payload: unknown) => void>()
   const requests: Array<{ name: string; input: Record<string, unknown> }> = []
 
   const rootEl = {
@@ -714,6 +717,7 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
     },
     addEventListener(evt: string, fn: (ev: unknown) => void) {
       if (evt === 'click') clickHandler = fn
+      if (evt === 'change') changeHandler = fn
     },
     removeEventListener() {},
     querySelector: () => null,
@@ -731,7 +735,7 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
   }
 
   const mockChatStats: ChatStats = {
-    running: 1,
+    running: 2,
     globalRunning: 2,
     items: [
       {
@@ -743,6 +747,16 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
         agent: 'antigravity',
         state: 'working',
         stateStartedAt: NOW - 15_000
+      },
+      {
+        botId: 'egg',
+        workspaceId: 'folder:egg',
+        sessionId: 'chat-egg-1',
+        terminalId: 'term-egg-1',
+        title: 'Qwen4 部署',
+        agent: 'claude',
+        state: 'working',
+        stateStartedAt: NOW - 8_000
       }
     ],
     globalItems: [
@@ -801,6 +815,8 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
     }
   }
 
+  let zeroChatMode = false
+
   const sandbox: Record<string, unknown> = {
     console,
     setTimeout,
@@ -836,8 +852,14 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
           request: async (name: string, input: Record<string, unknown>) => {
             requests.push({ name, input })
             if (name === 'dag.get') {
+              const reqBot = typeof input?.botName === 'string' && input.botName ? input.botName : 'all'
+              const effectiveChatStats: ChatStats = zeroChatMode
+                ? { running: 0, globalRunning: 0, items: [], globalItems: [], byBot: {} }
+                : reqBot === 'all'
+                  ? mockChatStats
+                  : scopeChatStatsForBot(mockChatStats, reqBot)
               return {
-                selectedBot: 'rsi-kaggle',
+                selectedBot: reqBot,
                 activeBotName: 'rsi-kaggle',
                 bots: [
                   {
@@ -849,7 +871,7 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
                     activeWorkerCount: 1,
                     finishedWorkerCount: 9,
                     totalWorkerCount: 10,
-                    runningChatCount: 1
+                    runningChatCount: zeroChatMode ? 0 : 1
                   },
                   {
                     name: 'egg',
@@ -860,13 +882,13 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
                     activeWorkerCount: 0,
                     finishedWorkerCount: 4,
                     totalWorkerCount: 4,
-                    runningChatCount: 1
+                    runningChatCount: zeroChatMode ? 0 : 1
                   }
                 ],
                 nodes: [],
                 edges: [],
                 globalNeedsYouItems: [],
-                chatStats: mockChatStats,
+                chatStats: effectiveChatStats,
                 stats: {
                   totalOpen: 1,
                   totalAll: 1,
@@ -884,8 +906,8 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
                   globalActiveWorkers: 1,
                   globalFinishedWorkers: 13,
                   globalTotalWorkers: 14,
-                  runningChats: 1,
-                  globalRunningChats: 2,
+                  runningChats: effectiveChatStats.running,
+                  globalRunningChats: effectiveChatStats.globalRunning ?? 0,
                   edgeCount: 0,
                   cycleEdgeCount: 0
                 },
@@ -955,7 +977,10 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
             }
             return { ok: true }
           },
-          on: () => ({ dispose: () => {} })
+          on: (evt: string, fn: (payload: unknown) => void) => {
+            panelEventHandlers.set(evt, fn)
+            return { dispose: () => {} }
+          }
         },
         on: () => ({ dispose: () => {} })
       }
@@ -970,16 +995,23 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
   vm.runInNewContext(appJs, sandbox)
   await new Promise((r) => setTimeout(r, 20))
 
-  // 1) DAG view displays active chats pill alongside Worker pill & v0.5.4 footer
+  // 1) Initial load defaults to botName='all', renders v0.5.5 footer, and DIRECTLY expands Active Chats list when running > 0
+  const firstDagReq = requests.find((r) => r.name === 'dag.get')
+  assert.equal(firstDagReq?.input?.botName, 'all')
   assert.ok(html.includes('💬 运行中对话'))
   assert.ok(html.includes('chat-metric-pill is-live'))
-  assert.ok(html.includes('v0.5.4'))
-
-  // 2) Clicking DAG active chats pill expands panel showing rsi-kaggle + other bot egg chats
-  await click({ 'data-action': 'dag-toggle-active-chats' })
-  assert.ok(html.includes('active-chats-panel'))
+  assert.ok(html.includes('v0.5.5'))
+  assert.ok(html.includes('active-chats-panel'), 'Active Chats section must auto-expand when running > 0')
+  assert.ok(html.includes('chat-bot-chip'))
   assert.ok(html.includes('bot看板'))
   assert.ok(html.includes('Qwen4 部署'))
+  assert.ok(html.indexOf('value="all" selected') < html.indexOf('value="rsi-kaggle"'), 'All Bots option should be first and selected')
+
+  // 2) Clicking header / toggle button collapses Active Chats list, and clicking again re-expands it
+  await click({ 'data-action': 'dag-toggle-active-chats' })
+  assert.ok(!html.includes('active-chats-panel'), 'clicking toggle collapses active-chats-panel')
+  await click({ 'data-action': 'dag-toggle-active-chats' })
+  assert.ok(html.includes('active-chats-panel'), 'clicking toggle again re-expands active-chats-panel')
 
   // 3) Clicking an active chat row jumps via dag.openItem with workspaceId, sessionId, terminalId
   await click({
@@ -996,15 +1028,33 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
   assert.equal(jumpCall!.input.workspaceId, 'folder:egg')
   assert.equal(jumpCall!.input.terminalId, 'term-egg-1')
 
-  // 4) Board List view shows global and per-Bot "💬 对话运行中" pills and expands inline list
+  // 4) User manually switches to single bot ('egg'), then `panel.focusScope` (from openPanel) switches back to 'all'
+  assert.ok(changeHandler, 'change handler registered')
+  changeHandler!({
+    target: {
+      getAttribute: (k: string) => (k === 'data-action' ? 'dag-select-bot' : null),
+      value: 'egg'
+    }
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(requests.filter((r) => r.name === 'dag.get').at(-1)?.input?.botName, 'egg')
+
+  const focusHandler = panelEventHandlers.get('panel.focusScope')
+  assert.ok(focusHandler, 'panel.focusScope listener must be registered')
+  focusHandler!({ botName: 'all', view: 'dag' })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(requests.filter((r) => r.name === 'dag.get').at(-1)?.input?.botName, 'all')
+
+  // 5) Board List view defaults to All Bots tab and auto-expands Active Chats list when running > 0
   await click({ 'data-action': 'switch-view', 'data-view': 'board' })
   assert.ok(html.includes('💬 对话运行中'))
   assert.ok(html.includes('data-action="board-toggle-active-chats"'))
   assert.ok(html.includes('data-action="board-toggle-bot-chats"'))
+  assert.ok(html.includes('active-chats-panel'), 'Board view must auto-expand active-chats-panel when running > 0')
+  assert.ok(html.includes('Qwen4 部署'))
 
   await click({ 'data-action': 'board-toggle-active-chats' })
-  assert.ok(html.includes('active-chats-panel'))
-  assert.ok(html.includes('Qwen4 部署'))
+  assert.ok(!html.includes('active-chats-panel'))
 
   await click({ 'data-action': 'board-toggle-bot-chats', 'data-bot': 'rsi-kaggle' })
   assert.ok(html.includes('board-chats-inline'))
@@ -1013,4 +1063,143 @@ test('panel UI v0.5.4: DAG & Board views render Active Chats pills, expand runni
   await click({ 'data-action': 'board-tab', 'data-tab': 'all' })
   await click({ 'data-action': 'board-toggle-bot-chats', 'data-bot': 'egg' })
   assert.ok(html.includes('Qwen4 部署'))
+
+  // 6) When running chats drops to 0, auto mode keeps active-chats-panel collapsed cleanly
+  zeroChatMode = true
+  focusHandler!({ botName: 'all', view: 'dag' })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.ok(!html.includes('active-chats-panel'), 'Active Chats section must stay collapsed when running === 0')
+})
+
+test('v0.5.5 regression: canonical ID dedup eliminates Host+CLI double-count, preserves real titles, and excludes monitoring & parentPaneKey child workers across sources', () => {
+  const realChatUuid = '47e7b4d4-2da4-4ee3-bf30-53bc9167a966'
+  const realChatSubUuid = 'd26f2e6f-03d8-424d-a0f8-a7c558d3b261'
+  const monitoringUuid = '2b82a37c-24d0-4197-999d-5c74feb8586f'
+  const monitoringSubUuid = 'c64b9eeb-ed50-42c0-a19d-b2330257bc21'
+  const childWorkerUuid = '1339d52c-797d-4356-9d03-3882b91be18f'
+  const childWorkerSubUuid = '7ce1b413-2f56-4c00-af75-f3cd9dada97a'
+  const parentChatPane = 'structured-agent-session-32e69bec-5abb-438d-8686-09bd2ae4a306:bd235aa0-b62b-43f3-ab14-6c75ad1e4e83'
+
+  // Verify canonical ID extraction handles all real Orca ID prefixes and bare UUIDs
+  const canon = extractCanonicalIds({
+    sessionId: `orca_session_id:${realChatUuid}`,
+    terminalId: `structured-agent-session-${realChatUuid}:${realChatSubUuid}`
+  })
+  assert.ok(canon.has(realChatUuid))
+  assert.ok(canon.has(realChatSubUuid))
+  assert.ok(canon.has(`structured-agent-session-${realChatUuid}:${realChatSubUuid}`))
+
+  const stats = extractActiveChatsFromSources({
+    hostAgents: [
+      {
+        botId: 'egg',
+        workspaceId: 'folder:egg',
+        agents: [
+          // 1) Same real chat as CLI, but Host uses structured-agent-session terminalId + sub-UUID sessionId + null title
+          {
+            terminalId: `structured-agent-session-${realChatUuid}:${realChatSubUuid}`,
+            sessionId: realChatSubUuid,
+            title: null,
+            agent: 'antigravity',
+            state: 'working',
+            stateStartedAt: NOW - 12_000,
+            task: null
+          },
+          // 2) Monitoring coordinator chat: Host lacks workingMode and reports state='working' with null title!
+          {
+            terminalId: `structured-agent-session-${monitoringUuid}:${monitoringSubUuid}`,
+            sessionId: `orca_session_id:${monitoringUuid}`,
+            title: null,
+            agent: 'claude',
+            state: 'working',
+            stateStartedAt: NOW - 30_000,
+            task: null
+          }
+        ]
+      },
+      {
+        botId: 'rsi-kaggle',
+        workspaceId: 'folder:rsi',
+        agents: [
+          // 3) Child Worker: Host reports state='working', task=null, title=null (no parentPaneKey on Host)
+          {
+            terminalId: `structured-agent-session-${childWorkerUuid}:${childWorkerSubUuid}`,
+            sessionId: childWorkerUuid,
+            title: null,
+            agent: 'antigravity',
+            state: 'working',
+            stateStartedAt: NOW - 5_000,
+            task: null
+          }
+        ]
+      }
+    ],
+    cliWorktrees: [
+      {
+        worktreeId: 'folder:egg',
+        bot: 'egg',
+        botHome: true,
+        agents: [
+          // 1) CLI counterpart of real chat with orcaSessionId + address + activity.title
+          {
+            paneKey: `structured-agent-session-${realChatUuid}:${realChatSubUuid}`,
+            address: `orca_session_id:${realChatUuid}`,
+            orcaSessionId: realChatUuid,
+            parentPaneKey: null,
+            state: 'working',
+            workingMode: null,
+            agentType: 'antigravity',
+            activity: { title: 'Qwen4 部署', status: 'working' },
+            stateStartedAt: NOW - 12_000
+          },
+          // 2) CLI counterpart of monitoring coordinator: state='working' + workingMode='monitoring'
+          {
+            paneKey: `structured-agent-session-${monitoringUuid}:${monitoringSubUuid}`,
+            address: `orca_session_id:${monitoringUuid}`,
+            orcaSessionId: monitoringUuid,
+            parentPaneKey: null,
+            state: 'working',
+            workingMode: 'monitoring',
+            agentType: 'claude',
+            activity: { title: 'ai 播客', status: 'monitoring' },
+            stateStartedAt: NOW - 30_000
+          }
+        ]
+      },
+      {
+        worktreeId: 'folder:rsi',
+        bot: 'rsi-kaggle',
+        botHome: true,
+        agents: [
+          // 3) CLI counterpart of child Worker: parentPaneKey != null
+          {
+            paneKey: `structured-agent-session-${childWorkerUuid}:${childWorkerSubUuid}`,
+            address: `orca_session_id:${childWorkerUuid}`,
+            orcaSessionId: childWorkerUuid,
+            parentPaneKey: parentChatPane,
+            state: 'working',
+            workingMode: null,
+            agentType: 'antigravity',
+            activity: { title: 'Feat studies sections', status: 'working', childOf: parentChatPane },
+            stateStartedAt: NOW - 5_000
+          }
+        ]
+      }
+    ],
+    allWorkers: [],
+    chatTitlesByBot: new Map([
+      ['egg', new Map([[realChatUuid, 'Qwen4 部署']])]
+    ]),
+    knownBotNames: ['egg', 'rsi-kaggle', 'dashboard']
+  })
+
+  // Strictly 1 real running chat (NOT 2x doubled, NO monitoring 'ai 播客', NO child worker, NO '未命名对话')
+  assert.equal(stats.running, 1)
+  assert.equal(stats.globalRunning, 1)
+  assert.equal(stats.items.length, 1)
+  assert.equal(stats.items[0].botId, 'egg')
+  assert.equal(stats.items[0].sessionId, realChatUuid)
+  assert.equal(stats.items[0].title, 'Qwen4 部署')
+  assert.equal(stats.byBot?.egg?.running, 1)
+  assert.equal(stats.byBot?.['rsi-kaggle']?.running, 0)
 })

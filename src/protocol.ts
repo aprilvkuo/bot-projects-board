@@ -471,6 +471,11 @@ export interface DagOpenItemOutput {
   message: string
 }
 
+export interface PanelFocusScopeEvent {
+  botName: string
+  view?: 'dag' | 'board'
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Reads the current bot -> attached projects/worktrees -> agent sessions (Orca + external) tree and categories. */
@@ -512,5 +517,7 @@ declare module 'orca' {
     'board.updated': BoardSnapshot
     /** Posted to open panels when bot items / workers DAG state refreshes. */
     'dag.updated': DagSnapshot
+    /** Posted when openPanel command activates the panel so it switches to the requested Bot scope (default 'all'). */
+    'panel.focusScope': PanelFocusScopeEvent
   }
 }

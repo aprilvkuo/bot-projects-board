@@ -566,6 +566,30 @@ html.light .active-chats-panel {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  width: 100%;
+  padding: 2px 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.active-chats-panel-head.is-collapsible {
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 3px 5px;
+  transition: background 120ms ease;
+}
+
+.active-chats-panel-head.is-collapsible:hover {
+  background: rgba(34, 211, 238, 0.08);
+}
+
+.active-chats-collapse-hint {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .active-chats-panel-title {

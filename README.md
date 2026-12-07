@@ -2,7 +2,17 @@
 
 Orca 右边侧栏常驻插件：**机器人任务拓扑工坊（Bot DAG Command Deck）** + **Bot 项目与会话看板**双视图一键切换。默认打开「🤖 拓扑工坊」，将实时 Orca Items 与活跃 Workers 渲染为动态 SVG 赛博小机器人与带电流脉冲连线的自动分层 DAG 拓扑图；一键切回「📋 看板列表」可无损使用原有 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 agy / claude / codex）** 接管、分类与 JSON 导出功能。
 
-## 功能（v0.5.4）
+## 功能（v0.5.5）
+
+### v0.5.5 更新要点
+
+- **彻底修复「运行中对话」翻倍误报与 `monitoring` / 子 Worker 过滤**：
+  - 新增统一规范化 ID 提取（`extractCanonicalIds`），跨 `sessionId`、`terminalId`、`paneKey`、`address`、`orcaSessionId` 提取全部裸 UUID 与前缀剥离 ID；Host `agents.list` 与 CLI `worktree ps` 共享任意规范化 ID 即严格合并去重，并优先保留非泛化的真实对话标题（结合 `orca bot chats` 补齐），彻底消除 ×2 翻倍与 `未命名对话` 噪声。
+  - 严格过滤 `workingMode === "monitoring"`（如等待子 Worker 汇报的协调者会话）与 `parentPaneKey != null`（子 Worker），并在跨源合并时保留该排除标记，避免 Host 侧缺失字段导致重新放行。
+- **点开面板默认优先展示「全部 Bot（all）」**：
+  - 首次打开右侧看板、请求 `dag.get` 未指定单 Bot、或点击底部状态栏（`bot-projects-board.openPanel` 推送 `panel.focusScope`）均默认展示「全部 Bot（all）」，与底部状态栏全局数字 1:1 对齐；顶部下拉框把「全部 Bot」置于首位，仍可随时手动切换到单个 Bot。
+- **面板顶部直接展开「💬 运行中对话 (N)」列表（支持一键跳转与点击标题栏折叠）**：
+  - 在「🤖 拓扑工坊」与「📋 看板列表」视图顶部，当存在运行中对话时自动直接展开紧凑列表，清晰展示所属 Bot 徽章、真实对话标题、Agent 类型与运行时长以及一键跳转按钮；点击标题栏即可折叠/展开，无运行中对话时默认收起不占版面。
 
 ### v0.5.4 更新要点
 

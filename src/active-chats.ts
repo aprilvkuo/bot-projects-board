@@ -18,6 +18,10 @@ export interface HostAgentListItem {
   title?: string | null
   agent?: string | null
   state?: string | null
+  workingMode?: string | null
+  parentPaneKey?: string | null
+  address?: string | null
+  orcaSessionId?: string | null
   stateStartedAt?: number | null
   sessionId?: string | null
   task?: { title?: string | null } | null
@@ -40,18 +44,25 @@ export interface HostWorkspaceLike {
 
 export interface CliAgentLike {
   paneKey?: string | null
+  address?: string | null
   orcaSessionId?: string | null
   parentPaneKey?: string | null
   state?: string | null
+  workingMode?: string | null
   agentType?: string | null
   prompt?: string | null
   taskTitle?: string | null
   displayName?: string | null
   conversationName?: string | null
   stateStartedAt?: number | null
+  children?: CliAgentLike[] | null
+  mainAgent?: {
+    state?: string | null
+  } | null
   activity?: {
     title?: string | null
     status?: string | null
+    childOf?: string | null
   } | null
 }
 
@@ -77,6 +88,11 @@ export interface ActiveChatCandidate {
   workspaceId: string
   sessionId: string | null
   terminalId: string | null
+  paneKey?: string | null
+  address?: string | null
+  orcaSessionId?: string | null
+  parentPaneKey?: string | null
+  workingMode?: string | null
   title: string | null
   agent: string | null
   state: string
@@ -162,6 +178,113 @@ export function isWorkerPromptPreamble(prompt: string | null | undefined): boole
   return WORKER_PROMPT_PATTERNS.some((re) => re.test(prompt))
 }
 
+const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+const STRUCTURED_SESSION_PREFIX = 'structured-agent-session-'
+const ORCA_SESSION_PREFIX = 'orca_session_id:'
+
+export interface CanonicalIdFields {
+  sessionId?: string | null
+  terminalId?: string | null
+  paneKey?: string | null
+  address?: string | null
+  orcaSessionId?: string | null
+}
+
+/**
+ * Extracts all canonical session/pane identifiers (full IDs, prefix-stripped IDs,
+ * structured-agent-session segments, and bare UUIDs) so Host `agents.list` and CLI
+ * `worktree ps` entries for the same chat strictly deduplicate across format differences.
+ */
+export function extractCanonicalIds(fields: CanonicalIdFields): Set<string> {
+  const ids = new Set<string>()
+  const rawValues = [
+    fields.orcaSessionId,
+    fields.sessionId,
+    fields.address,
+    fields.paneKey,
+    fields.terminalId
+  ]
+
+  for (const rawVal of rawValues) {
+    if (typeof rawVal !== 'string') continue
+    const trimmed = rawVal.trim()
+    if (!trimmed) continue
+    const lower = trimmed.toLowerCase()
+    ids.add(lower)
+
+    if (lower.startsWith(ORCA_SESSION_PREFIX)) {
+      const rest = lower.slice(ORCA_SESSION_PREFIX.length).trim()
+      if (rest) ids.add(rest)
+    }
+
+    if (lower.startsWith(STRUCTURED_SESSION_PREFIX)) {
+      const rest = lower.slice(STRUCTURED_SESSION_PREFIX.length).trim()
+      if (rest) {
+        ids.add(rest)
+        const parts = rest.split(':')
+        for (const p of parts) {
+          const seg = p.trim()
+          if (seg.length >= 6) ids.add(seg)
+        }
+      }
+    }
+
+    const uuids = lower.match(UUID_GLOBAL_RE)
+    if (uuids) {
+      for (const u of uuids) {
+        ids.add(u)
+      }
+    }
+  }
+
+  return ids
+}
+
+function stripSessionPrefix(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (trimmed.toLowerCase().startsWith(ORCA_SESSION_PREFIX)) {
+    const rest = trimmed.slice(ORCA_SESSION_PREFIX.length).trim()
+    return rest || null
+  }
+  if (trimmed.toLowerCase().startsWith(STRUCTURED_SESSION_PREFIX)) {
+    const rest = trimmed.slice(STRUCTURED_SESSION_PREFIX.length).trim()
+    const first = rest.split(':')[0]?.trim()
+    return first || null
+  }
+  return trimmed
+}
+
+function extractPrimarySessionId(fields: CanonicalIdFields): string | null {
+  const fromOrca = stripSessionPrefix(fields.orcaSessionId)
+  if (fromOrca) return fromOrca
+
+  const fromAddress = stripSessionPrefix(fields.address)
+  if (fromAddress) return fromAddress
+
+  for (const candidate of [fields.paneKey, fields.terminalId, fields.sessionId]) {
+    if (typeof candidate === 'string' && candidate.trim().toLowerCase().startsWith(STRUCTURED_SESSION_PREFIX)) {
+      const extracted = stripSessionPrefix(candidate)
+      if (extracted) return extracted
+    }
+  }
+
+  return stripSessionPrefix(fields.sessionId)
+}
+
+function hasAnyCanonicalId(ids: ReadonlySet<string>, target: ReadonlySet<string>): boolean {
+  if (ids.size === 0 || target.size === 0) return false
+  for (const id of ids) {
+    if (target.has(id)) return true
+  }
+  return false
+}
+
+function isMonitoringMode(value: string | null | undefined): boolean {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'monitoring'
+}
+
 function normalizeActiveChatState(raw: string | null | undefined): ActiveChatState | null {
   const s = (raw || '').trim().toLowerCase()
   if (s === 'working' || s === 'running') return 'working'
@@ -172,8 +295,8 @@ function normalizeActiveChatState(raw: string | null | undefined): ActiveChatSta
 
 function extractSessionIdFromPaneKey(paneKey: string | null | undefined): string | null {
   if (typeof paneKey !== 'string') return null
-  const m = paneKey.match(/structured-agent-session-([0-9a-f-]{8,})/i)
-  return m ? m[1] : null
+  const m = paneKey.match(/structured-agent-session-([^:\s]+)/i)
+  return m && m[1].length >= 6 ? m[1] : null
 }
 
 interface WorkerMatchIndex {
@@ -203,11 +326,19 @@ function buildWorkerMatchIndex(allWorkers: readonly BotWorkerRecord[]): WorkerMa
     const dispatchId = typeof w.dispatchId === 'string' ? w.dispatchId.trim() : ''
     if (id) {
       allIds.add(id)
-      if (active) activeIds.add(id)
+      allIds.add(id.toLowerCase())
+      if (active) {
+        activeIds.add(id)
+        activeIds.add(id.toLowerCase())
+      }
     }
     if (dispatchId) {
       allIds.add(dispatchId)
-      if (active) activeIds.add(dispatchId)
+      allIds.add(dispatchId.toLowerCase())
+      if (active) {
+        activeIds.add(dispatchId)
+        activeIds.add(dispatchId.toLowerCase())
+      }
     }
   }
 
@@ -240,11 +371,18 @@ export function isDispatchedWorkerCandidate(
   // 3) Dispatched worker prompt preamble ("You are working inside Orca, a multi-agent IDE...")
   if (isWorkerPromptPreamble(candidate.prompt)) return true
 
-  // 4) Exact ID / terminal / paneKey match against known workers from `orca bot work list`
+  // 3.5) Child Worker spawned from a parent chat (`parentPaneKey != null`)
+  if (candidate.parentPaneKey && candidate.parentPaneKey.trim().length > 0) return true
+
+  // 4) Exact / canonical ID / terminal / paneKey match against known workers from `orca bot work list`
   if (
     idMatchesSet(candidate.sessionId, workerIndex.allIds) ||
     idMatchesSet(candidate.terminalId, workerIndex.allIds)
   ) {
+    return true
+  }
+  const candIds = extractCanonicalIds(candidate)
+  if (hasAnyCanonicalId(candIds, workerIndex.allIds)) {
     return true
   }
 
@@ -279,14 +417,27 @@ function cleanChatTitle(
   rawTitle: string | null | undefined,
   botId: string,
   sessionId: string | null,
-  chatTitlesByBot?: ReadonlyMap<string, ReadonlyMap<string, string>>
+  chatTitlesByBot?: ReadonlyMap<string, ReadonlyMap<string, string>>,
+  canonicalIds?: ReadonlySet<string>
 ): string {
   // Prefer authoritative chat tab title from `orca bot chats` when available
-  if (sessionId && chatTitlesByBot) {
+  if (chatTitlesByBot) {
     const botMap = chatTitlesByBot.get(botId)
-    const fromChats = botMap?.get(sessionId)
-    if (fromChats && fromChats.trim()) {
-      return fromChats.trim()
+    if (botMap) {
+      if (sessionId) {
+        const fromChats = botMap.get(sessionId) ?? botMap.get(sessionId.toLowerCase())
+        if (fromChats && fromChats.trim()) {
+          return fromChats.trim()
+        }
+      }
+      if (canonicalIds) {
+        for (const cid of canonicalIds) {
+          const fromChats = botMap.get(cid)
+          if (fromChats && fromChats.trim()) {
+            return fromChats.trim()
+          }
+        }
+      }
     }
   }
   if (typeof rawTitle === 'string' && rawTitle.trim()) {
@@ -318,8 +469,26 @@ export function extractActiveChatsFromSources(input: {
   const candidates: ActiveChatCandidate[] = []
 
   // Track authoritative non-active states from live Host `agents.list` so stale CLI cache never ghosts
-  const hostNonActiveBySession = new Set<string>()
-  const hostNonActiveByTerminal = new Set<string>()
+  const hostNonActiveIds = new Set<string>()
+  // Track authoritative monitoring / child-worker IDs from CLI `worktree ps` so Host entries lacking
+  // `workingMode` or `parentPaneKey` cannot re-admit them as running interactive chats.
+  const cliMonitoringIds = new Set<string>()
+  const cliSubagentIds = new Set<string>()
+
+  const markCliChildrenRecursive = (children: readonly CliAgentLike[] | null | undefined): void => {
+    if (!Array.isArray(children)) return
+    for (const child of children) {
+      if (!child || typeof child !== 'object') continue
+      for (const cid of extractCanonicalIds({
+        orcaSessionId: child.orcaSessionId,
+        address: child.address,
+        paneKey: child.paneKey
+      })) {
+        cliSubagentIds.add(cid)
+      }
+      if (child.children) markCliChildrenRecursive(child.children)
+    }
+  }
 
   // 1) Ingest Host API `agents.list({ workspaceId })`
   for (const entry of input.hostAgents ?? []) {
@@ -328,14 +497,33 @@ export function extractActiveChatsFromSources(input: {
     if (!workspaceId) continue
     for (const a of entry.agents ?? []) {
       if (!a || typeof a !== 'object') continue
-      const sessionId = typeof a.sessionId === 'string' && a.sessionId.trim() ? a.sessionId.trim() : null
+      const rawSessionId = typeof a.sessionId === 'string' && a.sessionId.trim() ? a.sessionId.trim() : null
       const terminalId =
         typeof a.terminalId === 'string' && a.terminalId.trim() ? a.terminalId.trim() : null
+      const address = typeof a.address === 'string' && a.address.trim() ? a.address.trim() : null
+      const orcaSessionId =
+        typeof a.orcaSessionId === 'string' && a.orcaSessionId.trim() ? a.orcaSessionId.trim() : null
+      const parentPaneKey =
+        typeof a.parentPaneKey === 'string' && a.parentPaneKey.trim() ? a.parentPaneKey.trim() : null
+      const workingMode =
+        typeof a.workingMode === 'string' && a.workingMode.trim() ? a.workingMode.trim() : null
+      const hostCanonIds = extractCanonicalIds({
+        sessionId: rawSessionId,
+        terminalId,
+        address,
+        orcaSessionId
+      })
+      const sessionId =
+        extractPrimarySessionId({
+          orcaSessionId,
+          address,
+          terminalId,
+          sessionId: rawSessionId
+        }) || rawSessionId
       const rawState = typeof a.state === 'string' ? a.state.trim().toLowerCase() : ''
       const normalized = normalizeActiveChatState(rawState)
       if (!normalized) {
-        if (sessionId) hostNonActiveBySession.add(sessionId)
-        if (terminalId) hostNonActiveByTerminal.add(terminalId)
+        for (const cid of hostCanonIds) hostNonActiveIds.add(cid)
         continue
       }
       const taskTitle =
@@ -354,6 +542,11 @@ export function extractActiveChatsFromSources(input: {
         workspaceId,
         sessionId,
         terminalId,
+        paneKey: terminalId,
+        address,
+        orcaSessionId,
+        parentPaneKey,
+        workingMode,
         title,
         agent,
         state: normalized,
@@ -380,22 +573,52 @@ export function extractActiveChatsFromSources(input: {
 
     for (const row of wt.agents ?? []) {
       if (!row || typeof row !== 'object') continue
-      // Ignore child subagents — only top-level chat sessions
-      if (row.parentPaneKey) continue
+      if (row.children) markCliChildrenRecursive(row.children)
+
+      const paneKey = typeof row.paneKey === 'string' && row.paneKey.trim() ? row.paneKey.trim() : null
+      const address = typeof row.address === 'string' && row.address.trim() ? row.address.trim() : null
+      const orcaSessionId =
+        typeof row.orcaSessionId === 'string' && row.orcaSessionId.trim() ? row.orcaSessionId.trim() : null
+      const parentPaneKey =
+        (typeof row.parentPaneKey === 'string' && row.parentPaneKey.trim() ? row.parentPaneKey.trim() : null) ||
+        (typeof row.activity?.childOf === 'string' && row.activity.childOf.trim()
+          ? row.activity.childOf.trim()
+          : null)
+      const workingMode =
+        (typeof row.workingMode === 'string' && row.workingMode.trim() ? row.workingMode.trim() : null) ||
+        (isMonitoringMode(row.activity?.status) ? 'monitoring' : null)
+
+      const cliCanonIds = extractCanonicalIds({
+        orcaSessionId,
+        address,
+        paneKey
+      })
+
+      // Record child workers (`parentPaneKey != null`) across sources so Host cannot re-admit them as chats
+      if (parentPaneKey) {
+        for (const cid of cliCanonIds) cliSubagentIds.add(cid)
+        continue
+      }
+
+      // Record `workingMode === "monitoring"` coordinator sessions across sources so Host cannot re-admit them
+      if (isMonitoringMode(workingMode)) {
+        for (const cid of cliCanonIds) cliMonitoringIds.add(cid)
+      }
+
       const normalized = normalizeActiveChatState(row.state)
       if (!normalized) continue
 
-      const paneKey = typeof row.paneKey === 'string' && row.paneKey.trim() ? row.paneKey.trim() : null
       const sessionId =
-        (typeof row.orcaSessionId === 'string' && row.orcaSessionId.trim()) ||
+        extractPrimarySessionId({
+          orcaSessionId,
+          address,
+          paneKey
+        }) ||
         extractSessionIdFromPaneKey(paneKey) ||
         null
 
       // If live Host `agents.list` explicitly reported this session as done/idle, skip stale CLI row
-      if (
-        (sessionId && hostNonActiveBySession.has(sessionId)) ||
-        (paneKey && hostNonActiveByTerminal.has(paneKey))
-      ) {
+      if (hasAnyCanonicalId(cliCanonIds, hostNonActiveIds)) {
         continue
       }
 
@@ -424,6 +647,11 @@ export function extractActiveChatsFromSources(input: {
         workspaceId,
         sessionId,
         terminalId: paneKey,
+        paneKey,
+        address,
+        orcaSessionId,
+        parentPaneKey: null,
+        workingMode,
         title,
         agent,
         state: normalized,
@@ -436,64 +664,106 @@ export function extractActiveChatsFromSources(input: {
     }
   }
 
-  // 3) Deduplicate across Host + CLI sources (preserving worker signals from either source!)
-  const merged: Array<ActiveChatCandidate & { isWorker: boolean }> = []
-  const bySessionIdx = new Map<string, number>()
-  const byTerminalIdx = new Map<string, number>()
+  // 3) Deduplicate across Host + CLI sources via shared canonical IDs (preserving worker/monitoring/child signals!)
+  interface MergedChatEntry extends ActiveChatCandidate {
+    canonicalIds: Set<string>
+    isWorker: boolean
+    isMonitoring: boolean
+    isChildWorker: boolean
+  }
+  const merged: MergedChatEntry[] = []
+  const byCanonicalIdIdx = new Map<string, number>()
   const byScopeTitleIdx = new Map<string, number>()
 
   for (const cand of candidates) {
+    const candIds = extractCanonicalIds(cand)
     const isWorker = isDispatchedWorkerCandidate(cand, workerIndex)
+    const isMonitoring =
+      isMonitoringMode(cand.workingMode) || hasAnyCanonicalId(candIds, cliMonitoringIds)
+    const isChildWorker =
+      Boolean(cand.parentPaneKey && cand.parentPaneKey.trim()) ||
+      hasAnyCanonicalId(candIds, cliSubagentIds)
     const scopeTitleKey =
       cand.title && !isGenericTitle(cand.title, cand.botId)
         ? `${normalizeTextKey(cand.botId)}::${cand.workspaceId}::${normalizeTextKey(cand.title)}`
         : ''
 
     let existingIdx: number | undefined
-    if (cand.sessionId && bySessionIdx.has(cand.sessionId)) {
-      existingIdx = bySessionIdx.get(cand.sessionId)
-    } else if (cand.terminalId && byTerminalIdx.has(cand.terminalId)) {
-      existingIdx = byTerminalIdx.get(cand.terminalId)
-    } else if (scopeTitleKey && byScopeTitleIdx.has(scopeTitleKey)) {
+    for (const cid of candIds) {
+      if (byCanonicalIdIdx.has(cid)) {
+        existingIdx = byCanonicalIdIdx.get(cid)
+        break
+      }
+    }
+    if (existingIdx === undefined && scopeTitleKey && byScopeTitleIdx.has(scopeTitleKey)) {
       existingIdx = byScopeTitleIdx.get(scopeTitleKey)
     }
 
     if (existingIdx !== undefined) {
       const prev = merged[existingIdx]
       prev.isWorker = prev.isWorker || isWorker
+      prev.isMonitoring = prev.isMonitoring || isMonitoring
+      prev.isChildWorker = prev.isChildWorker || isChildWorker
       prev.hasTask = prev.hasTask || cand.hasTask
+      if (!prev.workingMode && cand.workingMode) prev.workingMode = cand.workingMode
+      if (isMonitoringMode(cand.workingMode)) prev.workingMode = 'monitoring'
+      if (!prev.parentPaneKey && cand.parentPaneKey) prev.parentPaneKey = cand.parentPaneKey
       if (!prev.taskTitle && cand.taskTitle) prev.taskTitle = cand.taskTitle
       if (!prev.prompt && cand.prompt) prev.prompt = cand.prompt
-      if (!prev.sessionId && cand.sessionId) prev.sessionId = cand.sessionId
+      if (!prev.orcaSessionId && cand.orcaSessionId) prev.orcaSessionId = cand.orcaSessionId
+      if (!prev.address && cand.address) prev.address = cand.address
+      if (!prev.paneKey && cand.paneKey) prev.paneKey = cand.paneKey
       if (!prev.terminalId && cand.terminalId) prev.terminalId = cand.terminalId
+      const mergedPrimarySession = extractPrimarySessionId({
+        orcaSessionId: prev.orcaSessionId || cand.orcaSessionId,
+        address: prev.address || cand.address,
+        paneKey: prev.paneKey || cand.paneKey,
+        terminalId: prev.terminalId || cand.terminalId,
+        sessionId: prev.sessionId || cand.sessionId
+      })
+      if (mergedPrimarySession) prev.sessionId = mergedPrimarySession
       if (!prev.agent && cand.agent) prev.agent = cand.agent
       if (!prev.stateStartedAt && cand.stateStartedAt) prev.stateStartedAt = cand.stateStartedAt
-      // Prefer a non-generic title (e.g. CLI activity.title when Host title was null/botName)
-      if (isGenericTitle(prev.title, prev.botId) && cand.title && !isGenericTitle(cand.title, cand.botId)) {
+      // Prefer a non-generic title (e.g. CLI activity.title when Host title was null/botName/未命名对话)
+      if (isGenericTitle(prev.title, prev.botId) && cand.title && !isGenericTitle(cand.title, prev.botId)) {
         prev.title = cand.title
       }
-      if (prev.sessionId) bySessionIdx.set(prev.sessionId, existingIdx)
-      if (prev.terminalId) byTerminalIdx.set(prev.terminalId, existingIdx)
+      for (const cid of candIds) {
+        prev.canonicalIds.add(cid)
+        byCanonicalIdIdx.set(cid, existingIdx)
+      }
+      if (scopeTitleKey) byScopeTitleIdx.set(scopeTitleKey, existingIdx)
     } else {
       const idx = merged.length
-      merged.push({ ...cand, isWorker })
-      if (cand.sessionId) bySessionIdx.set(cand.sessionId, idx)
-      if (cand.terminalId) byTerminalIdx.set(cand.terminalId, idx)
+      merged.push({
+        ...cand,
+        canonicalIds: new Set(candIds),
+        isWorker,
+        isMonitoring,
+        isChildWorker
+      })
+      for (const cid of candIds) {
+        byCanonicalIdIdx.set(cid, idx)
+      }
       if (scopeTitleKey) byScopeTitleIdx.set(scopeTitleKey, idx)
     }
   }
 
-  // 4) Filter out dispatched workers and keep actively running (`state === 'working'`) chats
+  // 4) Filter out dispatched workers, child workers, and `monitoring` coordinators; keep actively running chats
   const runningItems: ActiveChatSummary[] = []
   for (const item of merged) {
     if (item.isWorker) continue
+    if (item.isChildWorker) continue
+    if (item.isMonitoring || isMonitoringMode(item.workingMode)) continue
+    if (hasAnyCanonicalId(item.canonicalIds, cliMonitoringIds)) continue
+    if (hasAnyCanonicalId(item.canonicalIds, cliSubagentIds)) continue
     if (item.state !== 'working') continue
     runningItems.push({
       botId: item.botId,
       workspaceId: item.workspaceId,
       sessionId: item.sessionId,
       terminalId: item.terminalId,
-      title: cleanChatTitle(item.title, item.botId, item.sessionId, input.chatTitlesByBot),
+      title: cleanChatTitle(item.title, item.botId, item.sessionId, input.chatTitlesByBot, item.canonicalIds),
       agent: item.agent,
       state: 'working',
       stateStartedAt: item.stateStartedAt
@@ -612,6 +882,7 @@ export async function queryBotChatTitles(opts: {
       const title = typeof c?.title === 'string' ? c.title.trim() : ''
       if (id && title) {
         titlesById.set(id, title)
+        titlesById.set(id.toLowerCase(), title)
       }
     }
     if (parsed && parsed.ok !== false) {
@@ -727,7 +998,7 @@ export async function collectActiveChats(opts: {
   // with a sessionId so we always display the exact Orca chat tab title (cached 15s, isolated per bot).
   const botsNeedingTitles = new Set<string>()
   for (const chat of initialStats.items) {
-    if (chat.sessionId && knownBotSet.has(chat.botId)) {
+    if ((chat.sessionId || chat.terminalId) && knownBotSet.has(chat.botId)) {
       botsNeedingTitles.add(chat.botId)
     }
   }

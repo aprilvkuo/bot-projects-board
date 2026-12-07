@@ -78,6 +78,7 @@ export interface CliAgentRow {
   orcaSessionId?: string | null
   parentPaneKey?: string | null
   state?: string | null
+  workingMode?: string | null
   agentType?: string | null
   prompt?: string | null
   taskTitle?: string | null
@@ -97,6 +98,7 @@ export interface CliAgentRow {
   activity?: {
     title?: string | null
     status?: string | null
+    childOf?: string | null
   } | null
 }
 
@@ -3052,7 +3054,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     }
   }
 
-  log('worker activated (v0.5.4)')
+  log('worker activated (v0.5.5)')
 
   const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
     if (disposed) return
@@ -3371,7 +3373,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       log(`dag.get defensive fallback triggered: ${msg}`)
       return toStrictJsonValue(
         buildDagSnapshot({
-          selectedBot: input?.botName || cachedSnapshot?.activeBotName || 'default',
+          selectedBot: input?.botName || 'all',
           activeBotName: cachedSnapshot?.activeBotName ?? null,
           bots: [],
           items: [],
@@ -3749,6 +3751,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   )
 
   orca.commands?.register(OPEN_PANEL_COMMAND_ID, async () => {
+    const notifyFocusAll = () => {
+      try {
+        orca.panels?.post?.('panel.focusScope', { botName: 'all', view: 'dag' })
+      } catch {
+        // Non-fatal if no panel is currently mounted
+      }
+    }
     try {
       const settings = await readSettings(orca)
       const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
@@ -3762,6 +3771,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
           )
           const parsed = parseJsonSafe(stdout)
           if (parsed && parsed.ok !== false) {
+            notifyFocusAll()
             log(`openPanel succeeded via CLI (${pluginKey})`)
             return '已打开机器人任务拓扑工坊面板'
           }
@@ -3771,6 +3781,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       }
       if (typeof orca.host?.call === 'function' && (!orca.host.has || orca.host.has('commands.run'))) {
         await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
+        notifyFocusAll()
         log('openPanel fell back to commands.run(sidebar.right.toggle)')
         return '已切换右侧看板边栏（Bot 项目看板）'
       }

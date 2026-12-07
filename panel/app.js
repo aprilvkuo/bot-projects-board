@@ -3,6 +3,7 @@
 
   const POLL_INTERVAL_MS = 15_000
   const REQUEST_TIMEOUT_MS = 12_000
+  const PANEL_VERSION = 'v0.5.5'
 
   const state = {
     view: 'dag', // 'dag' | 'board'
@@ -10,14 +11,14 @@
     dag: null,
     dagLoading: true,
     dagError: null,
-    selectedBot: '', // '' = auto
+    selectedBot: 'all', // default to 'all' (全部 Bot) to match bottom status bar
     statusFilter: 'all', // 'all' | 'working' | 'ready' | 'blocked' | 'needs_you' | 'done'
     showDone: false,
     layoutDir: 'LR', // 'LR' | 'TB'
     layoutDirManual: false,
     selectedNodeNum: null,
     hoveredNodeNum: null,
-    dagShowActiveChats: false,
+    dagShowActiveChats: null, // null = auto-expand when running > 0; true/false = manual toggle
     dagActionNotice: null,
     dagActionError: null,
     decisionPicks: {}, // { "<nodeNum>:<qIdx>": string[] }
@@ -26,12 +27,12 @@
     boardLoading: false,
     boardError: null,
     boardNotice: null,
-    boardTab: 'current', // 'current' | 'sessions' | 'all'
+    boardTab: 'all', // 'all' | 'current' | 'sessions' (default 'all' 全部 Bot)
     boardManualBot: '',
     boardSearch: '',
     boardShowIdle: false,
     boardShowNeedsYou: false,
-    boardShowActiveChats: false,
+    boardShowActiveChats: null, // null = auto-expand when running > 0; true/false = manual toggle
     boardExpandedBotNeeds: {}, // { "<botName>": boolean }
     boardExpandedBotChats: {}, // { "<botName>": boolean }
     boardExpandedNeedsItemKey: null,
@@ -565,6 +566,37 @@
     }
   }
 
+  function isDagActiveChatsOpen() {
+    if (state.dagShowActiveChats !== null) return Boolean(state.dagShowActiveChats)
+    const dag = state.dag
+    if (!dag) return false
+    const cs = dag.chatStats || {}
+    const scopedRunning = Number.isFinite(cs.running)
+      ? cs.running
+      : Array.isArray(cs.items)
+        ? cs.items.length
+        : Number(dag.stats && dag.stats.runningChats) || 0
+    const globalItems = Array.isArray(cs.globalItems) ? cs.globalItems : []
+    const otherCount =
+      dag.selectedBot === 'all'
+        ? 0
+        : globalItems.filter((c) => c.botId !== dag.selectedBot).length
+    return scopedRunning > 0 || otherCount > 0
+  }
+
+  function isBoardActiveChatsOpen() {
+    if (state.boardShowActiveChats !== null) return Boolean(state.boardShowActiveChats)
+    const cs = (state.board && state.board.chatStats) || getGlobalChatStats()
+    const running = Number.isFinite(cs.globalRunning)
+      ? cs.globalRunning
+      : Number.isFinite(cs.running)
+        ? cs.running
+        : Array.isArray(cs.items)
+          ? cs.items.length
+          : 0
+    return running > 0
+  }
+
   async function refreshDag(force) {
     if (dagInFlight) {
       if (force) pendingDagForce = true
@@ -723,6 +755,7 @@
           <div class="card-head-info">
             <div class="card-id-row">
               <span class="item-num">#${node.number}</span>
+              ${state.dag && state.dag.selectedBot === 'all' && node.botName ? `<span class="mini-chip">${esc(node.botName)}</span>` : ''}
               <span class="state-pill ${meta.pillClass}">${meta.emoji} ${meta.label}</span>
             </div>
             <div class="card-title" title="${esc(node.title)}">${esc(node.shortTitle || node.title)}</div>
@@ -835,11 +868,11 @@
       chatRunning: scopedChatRunning,
       globalChatRunning,
       showGlobalChatHint: dag.selectedBot !== 'all' && globalChatRunning > scopedChatRunning,
-      chatsOpen: Boolean(state.dagShowActiveChats),
+      chatsOpen: isDagActiveChatsOpen(),
       toggleChatsAction: 'dag-toggle-active-chats',
       chatItems: scopedChatItems,
       otherBotChatItems,
-      showBotTagInChats: dag.selectedBot === 'all',
+      showBotTagInChats: true,
       emptyChatsMessage:
         dag.selectedBot === 'all'
           ? '当前暂无运行中的 Bot 对话窗口'
@@ -1444,7 +1477,7 @@
                   </span>
                   <span class="active-chat-meta">
                     ${chat.agent ? `<span class="mini-chip">${esc(chat.agent)}</span>` : ''}
-                    ${elapsed ? `<span>已运行 ${esc(elapsed)}</span>` : '<span>运行中</span>'}
+                    <span>${elapsed ? `运行中 · ${esc(elapsed)}` : '运行中'}</span>
                   </span>
                 </span>
                 <span class="active-chat-jump" aria-hidden="true">跳转 →</span>
@@ -1460,18 +1493,19 @@
     const items = Array.isArray(opts.items) ? opts.items : []
     const otherItems = Array.isArray(opts.otherItems) ? opts.otherItems : []
     const closeAction = opts.closeAction || ''
-    const title = opts.title || `💬 运行中对话窗口 (${items.length})`
+    const title = opts.title || `💬 运行中对话 (${items.length})`
     const emptyMsg = opts.emptyMessage || '当前暂无运行中的对话窗口'
+    const headHtml = closeAction
+      ? `<button type="button" class="active-chats-panel-head is-collapsible" data-action="${esc(closeAction)}" aria-expanded="true" title="点击折叠/展开运行中对话列表">
+           <span class="active-chats-panel-title">${esc(title)}</span>
+           <span class="active-chats-collapse-hint">收起 ▴</span>
+         </button>`
+      : `<div class="active-chats-panel-head">
+           <span class="active-chats-panel-title">${esc(title)}</span>
+         </div>`
     return `
       <div class="active-chats-panel" role="region" aria-label="运行中对话窗口列表">
-        <div class="active-chats-panel-head">
-          <span class="active-chats-panel-title">${esc(title)}</span>
-          ${
-            closeAction
-              ? `<button type="button" class="action-btn" data-action="${esc(closeAction)}">收起</button>`
-              : ''
-          }
-        </div>
+        ${headHtml}
         ${
           items.length > 0
             ? renderActiveChatsRows(items, { showBotTag: opts.showBotTag !== false })
@@ -1702,7 +1736,7 @@
       chatRunning: globalChatRunning,
       globalChatRunning,
       showGlobalChatHint: false,
-      chatsOpen: Boolean(state.boardShowActiveChats),
+      chatsOpen: isBoardActiveChatsOpen(),
       toggleChatsAction: 'board-toggle-active-chats',
       chatItems: globalChatItems,
       showBotTagInChats: true,
@@ -1710,9 +1744,9 @@
     })
     const subtabsHtml = `
       <div class="board-subtabs">
+        <button type="button" class="subtab-btn ${state.boardTab === 'all' ? 'active' : ''}" data-action="board-tab" data-tab="all">🗂 全部 Bot (${data.bots.length})</button>
         <button type="button" class="subtab-btn ${state.boardTab === 'current' ? 'active' : ''}" data-action="board-tab" data-tab="current">🤖 当前 Bot</button>
         <button type="button" class="subtab-btn ${state.boardTab === 'sessions' ? 'active' : ''}" data-action="board-tab" data-tab="sessions">⚡ 会话分析 (${data.sessionStats ? data.sessionStats.total : 0})</button>
-        <button type="button" class="subtab-btn ${state.boardTab === 'all' ? 'active' : ''}" data-action="board-tab" data-tab="all">🗂 全部 Bot (${data.bots.length})</button>
         <button
           type="button"
           aria-pressed="${state.boardShowNeedsYou}"
@@ -2175,16 +2209,22 @@
 
     const dag = state.dag
     const bots = (dag && Array.isArray(dag.bots) && dag.bots) || []
-    const selectedBot = state.selectedBot || (dag && dag.selectedBot) || ''
+    const selectedBot = state.selectedBot || (dag && dag.selectedBot) || 'all'
+    const totalOpenAll = bots.reduce((s, b) => s + (b.openCount || 0), 0)
+    const totalNeedsAll = bots.reduce((s, b) => s + (b.needsYouCount || 0), 0)
+    const totalActWAll = bots.reduce((s, b) => s + (b.activeWorkerCount || 0), 0)
+    const totalWAll = bots.reduce((s, b) => s + (b.totalWorkerCount || 0), 0)
+    const totalChatsAll = bots.reduce((s, b) => s + (b.runningChatCount || 0), 0)
 
     const botSelectOptions = bots.length
-      ? bots
+      ? `<option value="all" ${selectedBot === 'all' ? 'selected' : ''}>全部 Bot (${totalOpenAll}项${totalNeedsAll ? ` · 🟡${totalNeedsAll}待拍板` : ''} · ${totalActWAll}/${totalWAll}W${totalChatsAll ? ` · 💬${totalChatsAll}对话` : ''})</option>` +
+        bots
           .map(
             (b) =>
               `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)} (${b.openCount}项${b.needsYouCount ? ` · 🟡${b.needsYouCount}待拍板` : ''} · ${b.activeWorkerCount || 0}/${b.totalWorkerCount || 0}W${b.runningChatCount ? ` · 💬${b.runningChatCount}对话` : ''})</option>`
           )
-          .join('') + `<option value="all" ${selectedBot === 'all' ? 'selected' : ''}>全部 Bot</option>`
-      : `<option value="">自动跟随</option>`
+          .join('')
+      : `<option value="all" selected>全部 Bot</option>`
 
     const isRefreshing = dagInFlight || boardInFlight
     const updatedAt = state.view === 'dag' ? dag && dag.updatedAt : state.board && state.board.updatedAt
@@ -2244,7 +2284,7 @@
         ${state.view === 'dag' ? renderDagView() : renderBoardView()}
       </main>
       <footer class="cmd-footer">
-        <span>Bot DAG Command Deck · v0.5.4</span>
+        <span>Bot DAG Command Deck · ${PANEL_VERSION}</span>
         <span class="cmd-footer-sync">${updatedAt ? `更新于 ${formatAgo(updatedAt)}前 · 15s 自动同步` : '实时连接 Orca Worker'}</span>
       </footer>
     `
@@ -2385,13 +2425,13 @@
     }
 
     if (action === 'dag-toggle-active-chats') {
-      state.dagShowActiveChats = !state.dagShowActiveChats
+      state.dagShowActiveChats = !isDagActiveChatsOpen()
       render()
       return
     }
 
     if (action === 'board-toggle-active-chats') {
-      state.boardShowActiveChats = !state.boardShowActiveChats
+      state.boardShowActiveChats = !isBoardActiveChatsOpen()
       render()
       return
     }
@@ -2731,6 +2771,33 @@
             render()
           } else if (state.view === 'dag') {
             updateFooterTimestampOnly(snap && snap.updatedAt)
+          }
+        })
+      )
+      disposables.push(
+        window.orca.plugin.on('panel.focusScope', (payload) => {
+          const nextBot =
+            payload && typeof payload.botName === 'string' && payload.botName.trim()
+              ? payload.botName.trim()
+              : 'all'
+          if (payload && (payload.view === 'dag' || payload.view === 'board')) {
+            state.view = payload.view
+          }
+          const changed = state.selectedBot !== nextBot
+          state.selectedBot = nextBot
+          state.selectedNodeNum = null
+          state.dagShowActiveChats = null
+          state.boardShowActiveChats = null
+          if (state.view === 'board') {
+            state.boardTab = 'all'
+            render()
+            void refreshBoard(true)
+          } else if (changed || !state.dag) {
+            render()
+            void refreshDag(true)
+          } else {
+            render()
+            void refreshDag(false)
           }
         })
       )
