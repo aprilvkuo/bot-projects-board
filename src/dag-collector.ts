@@ -361,7 +361,7 @@ export async function collectDagSnapshotWithWorkers(opts: {
 
   if (botNames.length === 0) {
     const empty = buildDagSnapshot({
-      selectedBot: opts.activeBotName || 'default',
+      selectedBot: opts.input?.botName || 'all',
       activeBotName: opts.activeBotName,
       bots: [],
       items: [],
@@ -411,30 +411,13 @@ export async function collectDagSnapshotWithWorkers(opts: {
     }
   })
 
-  // Determine selectedBot cleanly
+  // Determine selectedBot cleanly: default to 'all' (全部 Bot) so panel aligns 1:1 with bottom status bar
   const requested = typeof opts.input?.botName === 'string' ? opts.input.botName.trim() : ''
-  let selectedBot = ''
+  let selectedBot = 'all'
   if (requested === 'all') {
     selectedBot = 'all'
   } else if (requested && botNames.includes(requested)) {
     selectedBot = requested
-  } else if (opts.activeBotName && botNames.includes(opts.activeBotName)) {
-    const activeSummary = botSummaries.find((b) => b.name === opts.activeBotName)
-    const anyBotHasOpen = botSummaries.some((b) => b.openCount > 0)
-    if (activeSummary && (activeSummary.openCount > 0 || !anyBotHasOpen)) {
-      selectedBot = opts.activeBotName
-    }
-  }
-
-  if (!selectedBot) {
-    // Pick bot with most open items, tie-breaking by doneCount then self flag
-    const sorted = [...botSummaries].sort((a, b) => {
-      if (b.openCount !== a.openCount) return b.openCount - a.openCount
-      if (b.workingCount !== a.workingCount) return b.workingCount - a.workingCount
-      if (b.doneCount !== a.doneCount) return b.doneCount - a.doneCount
-      return a.name.localeCompare(b.name)
-    })
-    selectedBot = sorted[0]?.name || botNames[0]
   }
 
   const chosenGroups =

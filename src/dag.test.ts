@@ -306,12 +306,31 @@ test('collectDagSnapshot and worker dag.get handler parse live-shaped CLI output
     return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
   }
 
-  // Active bot is dashboard (0 open items) -> smart fallback selects rsi-kaggle (4 open items)
-  const snap1 = await collectDagSnapshot({
+  // Default bot selection is now 'all' (全部 Bot) so panel aligns 1:1 with bottom status bar
+  const snapAll = await collectDagSnapshot({
     orcaBin: 'orca',
     env: process.env,
     runner,
     activeBotName: 'dashboard'
+  })
+  assert.equal(snapAll.selectedBot, 'all')
+  assert.equal(snapAll.stats.working, 2)
+  assert.equal(snapAll.stats.blocked, 2)
+  assert.equal(snapAll.stats.done, 1)
+  assert.equal(snapAll.stats.activeWorkers, 3)
+  assert.equal(snapAll.stats.finishedWorkers, 4)
+  assert.equal(snapAll.stats.totalWorkers, 7)
+  assert.equal(snapAll.stats.globalActiveWorkers, 3)
+  assert.equal(snapAll.stats.globalFinishedWorkers, 4)
+  assert.equal(snapAll.stats.globalTotalWorkers, 7)
+
+  // Explicit single-bot selection scopes stats while preserving global totals
+  const snap1 = await collectDagSnapshot({
+    orcaBin: 'orca',
+    env: process.env,
+    runner,
+    activeBotName: 'dashboard',
+    input: { botName: 'rsi-kaggle' }
   })
   assert.equal(snap1.selectedBot, 'rsi-kaggle')
   assert.equal(snap1.stats.working, 2)
@@ -508,11 +527,22 @@ test('v0.5.3: extracts structured needs_you decisions, chatId, cross-bot needsYo
     return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
   }
 
-  const snap = await collectDagSnapshot({
+  const snapDefaultAll = await collectDagSnapshot({
     orcaBin: 'orca',
     env: process.env,
     runner,
     activeBotName: 'rsi-kaggle'
+  })
+  assert.equal(snapDefaultAll.selectedBot, 'all')
+  assert.equal(snapDefaultAll.stats.needsYou, 1)
+  assert.equal(snapDefaultAll.stats.globalNeedsYou, 1)
+
+  const snap = await collectDagSnapshot({
+    orcaBin: 'orca',
+    env: process.env,
+    runner,
+    activeBotName: 'rsi-kaggle',
+    input: { botName: 'rsi-kaggle' }
   })
   assert.equal(snap.selectedBot, 'rsi-kaggle')
   assert.equal(snap.stats.needsYou, 0)
@@ -903,7 +933,7 @@ test('v0.5.3 regression: clicking Needs You in both DAG view and Board List view
   // 1) Initial DAG view on rsi-kaggle (0 needs_you) shows cross-bot spotlight for egg #125
   assert.ok(html.includes('needs-spotlight-bar'))
   assert.ok(html.includes('egg · #125'))
-  assert.ok(html.includes('v0.5.4'))
+  assert.ok(html.includes('v0.5.5'))
 
   // Background poll with identical data must NOT wipe root.innerHTML (prevents click swallowing)
   const rendersBeforePoll = renderCount
@@ -950,7 +980,8 @@ test('v0.5.3 regression: clicking Needs You in both DAG view and Board List view
   assert.ok(html.includes('board-needs-detail'))
   assert.ok(html.includes('decision-panel'))
 
-  // Clicking current bot (rsi-kaggle, 0 needs_you) "🟡 需要你 0" button still responds with empty state + shortcut
+  // Switch to Current Bot subtab and click rsi-kaggle (0 needs_you) "🟡 需要你 0" button -> responds with empty state + shortcut
+  await click({ 'data-action': 'board-tab', 'data-tab': 'current' })
   await click({ 'data-action': 'board-toggle-bot-needs', 'data-bot': 'rsi-kaggle' })
   assert.ok(html.includes('Bot「rsi-kaggle」当前暂无需要你拍板的任务'))
   assert.ok(html.includes('查看其他 Bot 的 1 项待拍板任务'))

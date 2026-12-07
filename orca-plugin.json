@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-projects-board",
   "name": "Bot Projects Board",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊), bottom Status Bar (实时运行中 Worker、活跃对话窗口与卡点告警), & Bot Projects Board: visualizes live Orca Items, Active Chats & Workers as animated SVG cyber-robots with auto-parsed dependency DAGs, live status bar bottleneck alerts, and one-click toggle to full Bot Projects & Sessions Board.",
   "repository": "https://github.com/aprilvkuo/bot-projects-board",
   "license": "MIT",
