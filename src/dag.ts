@@ -5,6 +5,8 @@ import type {
   DagLinkedWorker,
   DagNode,
   DagNodeStatus,
+  DagQuestionDecision,
+  DagQuestionReply,
   DagRawItemStatus,
   DagSnapshot,
   DagStats,
@@ -263,18 +265,81 @@ export function extractWaitNote(wait: CliBotItemRow['wait']): string | null {
 
 export function extractQuestionText(question: unknown): string | null {
   if (!question) return null
-  if (typeof question === 'string') return cleanText(question, 400)
+  if (typeof question === 'string') return cleanText(question, 1000)
   if (typeof question === 'object') {
     const q = question as Record<string, unknown>
-    if (typeof q.text === 'string') return cleanText(q.text, 400)
-    if (typeof q.ask === 'string') return cleanText(q.ask, 400)
+    if (typeof q.text === 'string') return cleanText(q.text, 1000)
+    if (typeof q.ask === 'string') return cleanText(q.ask, 1000)
+    if (typeof q.gist === 'string') return cleanText(q.gist, 1000)
     if (Array.isArray(q.questions) && q.questions.length > 0) {
       const first = q.questions[0] as Record<string, unknown>
-      if (typeof first?.ask === 'string') return cleanText(first.ask, 400)
-      if (typeof first?.text === 'string') return cleanText(first.text, 400)
+      if (typeof first?.ask === 'string') return cleanText(first.ask, 1000)
+      if (typeof first?.text === 'string') return cleanText(first.text, 1000)
     }
   }
   return null
+}
+
+export function extractQuestionGist(question: unknown): string | null {
+  if (!question || typeof question !== 'object') return null
+  const q = question as Record<string, unknown>
+  if (typeof q.gist === 'string') return cleanText(q.gist, 500)
+  return null
+}
+
+export function extractQuestionDecisions(question: unknown): DagQuestionDecision[] {
+  if (!question || typeof question !== 'object') return []
+  const q = question as Record<string, unknown>
+  const rawList = Array.isArray(q.decisions)
+    ? q.decisions
+    : Array.isArray(q.questions)
+      ? q.questions
+      : []
+  const decisions: DagQuestionDecision[] = []
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') continue
+    const item = raw as Record<string, unknown>
+    const qText =
+      cleanText(typeof item.question === 'string' ? item.question : null, 300) ||
+      cleanText(typeof item.ask === 'string' ? item.ask : null, 300) ||
+      cleanText(typeof item.text === 'string' ? item.text : null, 300)
+    if (!qText) continue
+    const rawReplies = Array.isArray(item.replies)
+      ? item.replies
+      : Array.isArray(item.options)
+        ? item.options
+        : []
+    const replies: DagQuestionReply[] = []
+    for (const r of rawReplies) {
+      if (typeof r === 'string') {
+        const label = cleanText(r, 160)
+        if (label) replies.push({ label, detail: null, recommended: false })
+        continue
+      }
+      if (!r || typeof r !== 'object') continue
+      const rep = r as Record<string, unknown>
+      const label = cleanText(
+        typeof rep.label === 'string'
+          ? rep.label
+          : typeof rep.text === 'string'
+            ? rep.text
+            : null,
+        160
+      )
+      if (!label) continue
+      replies.push({
+        label,
+        detail: cleanText(typeof rep.detail === 'string' ? rep.detail : null, 200),
+        recommended: Boolean(rep.recommended)
+      })
+    }
+    decisions.push({
+      question: qText,
+      replies,
+      multi: Boolean(item.multi)
+    })
+  }
+  return decisions
 }
 
 export function parseItemDependencies(
@@ -658,10 +723,13 @@ export function buildDagSnapshot(input: {
       doneMeans: cleanText(item.doneMeans, MAX_STORED_TEXT_CHARS),
       rawStatus,
       dagStatus,
+      chatId: typeof item.chat?.id === 'string' && item.chat.id.trim() ? item.chat.id.trim() : null,
       chatTitle: item.chat?.title ?? null,
       chatKind: item.chat?.kind ?? null,
       waitNote: extractWaitNote(item.wait),
       questionText: extractQuestionText(item.question),
+      questionGist: extractQuestionGist(item.question),
+      questionDecisions: extractQuestionDecisions(item.question),
       closeNote: cleanText(item.closeNote, 400),
       dependsOn,
       activeBlockers,
@@ -716,6 +784,7 @@ export function buildDagSnapshot(input: {
     ready: 0,
     blocked: 0,
     needsYou: 0,
+    globalNeedsYou: 0,
     waiting: 0,
     done: 0,
     cancelled: 0,
@@ -780,17 +849,21 @@ export function buildDagSnapshot(input: {
   if (input.bots.length > 0) {
     let gActive = 0
     let gTotal = 0
+    let gNeeds = 0
     for (const b of input.bots) {
       gActive += Math.max(0, b.activeWorkerCount || 0)
       gTotal += Math.max(0, b.totalWorkerCount || 0)
+      gNeeds += Math.max(0, b.needsYouCount || 0)
     }
     stats.globalActiveWorkers = Math.max(gActive, stats.activeWorkers)
     stats.globalTotalWorkers = Math.max(gTotal, stats.totalWorkers, stats.globalActiveWorkers)
     stats.globalFinishedWorkers = Math.max(0, stats.globalTotalWorkers - stats.globalActiveWorkers)
+    stats.globalNeedsYou = Math.max(gNeeds, stats.needsYou)
   } else {
     stats.globalActiveWorkers = stats.activeWorkers
     stats.globalTotalWorkers = stats.totalWorkers
     stats.globalFinishedWorkers = stats.finishedWorkers
+    stats.globalNeedsYou = stats.needsYou
   }
 
   return {
@@ -799,6 +872,7 @@ export function buildDagSnapshot(input: {
     bots: input.bots,
     nodes,
     edges,
+    globalNeedsYouItems: nodes.filter((n) => n.dagStatus === 'needs_you'),
     stats,
     note: input.note ?? null,
     updatedAt

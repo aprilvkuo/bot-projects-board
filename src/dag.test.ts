@@ -1,10 +1,13 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import vm from 'node:vm'
 import { assert, test } from 'orca/testing'
 import {
   buildDagSnapshot,
   computeDagLayout,
   computeTopologicalLayers,
+  extractQuestionDecisions,
+  extractQuestionGist,
   parseDependenciesFromText,
   parseItemDependencies,
   partitionAcyclicEdges,
@@ -401,4 +404,560 @@ test('HTML panel assets contain dual-view toggle, all 5 animated SVG robot state
   assert.ok(css.includes('html.light'))
   assert.ok(css.includes('@keyframes edge-stream'))
   assert.ok(css.includes('@keyframes robot-blink'))
+  assert.ok(js.includes('board-toggle-needs'))
+  assert.ok(js.includes('board-toggle-bot-needs'))
+  assert.ok(js.includes('open-item-chat'))
+  assert.ok(js.includes('pick-decision'))
+  assert.ok(css.includes('.needs-spotlight-bar'))
+  assert.ok(css.includes('.decision-opt-btn'))
+  assert.ok(css.includes('.board-needs-panel'))
+})
+
+test('v0.5.3: extracts structured needs_you decisions, chatId, cross-bot needsYou counts, and supports dag.openItem + board needsYouItems', async () => {
+  clearWorkerCaches()
+  clearDagCaches()
+
+  const questionPayload = {
+    eventId: 'e1169',
+    text: '剩下两个决定需要你拍板。\n\n1. batch_pipeline.py 怎么处理？\n   - 提交并推送\n   - 先保留本地 (recommended)',
+    gist: '剩下两个决定需要你拍板。',
+    decisions: [
+      {
+        question: 'batch_pipeline.py 怎么处理？',
+        replies: [
+          { label: '提交并推送', recommended: false },
+          { label: '先保留本地', recommended: true }
+        ]
+      },
+      {
+        question: 'meta.json 要不要重置？',
+        replies: [
+          { label: '重置为远端版本', recommended: true },
+          { label: '保持现状', recommended: false }
+        ]
+      }
+    ]
+  }
+
+  assert.equal(extractQuestionGist(questionPayload), '剩下两个决定需要你拍板。')
+  const parsedDecisions = extractQuestionDecisions(questionPayload)
+  assert.equal(parsedDecisions.length, 2)
+  assert.equal(parsedDecisions[0].replies[1].label, '先保留本地')
+  assert.equal(parsedDecisions[0].replies[1].recommended, true)
+
+  const openedChatCalls: string[][] = []
+  const openedWorkspaces: string[] = []
+  const runner: DagCliRunner = async (_bin, args) => {
+    const joined = args.join(' ')
+    if (joined.startsWith('bot list')) {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { bots: [{ name: 'rsi-kaggle', self: true }, { name: 'egg' }] }
+        }),
+        stderr: ''
+      }
+    }
+    if (joined.startsWith('bot item list --bot rsi-kaggle')) {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            items: [
+              { number: 120, title: '主干文档更新', status: 'in_progress', lastEventId: 'e120' }
+            ]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (joined.startsWith('bot item list --bot egg')) {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            items: [
+              {
+                number: 125,
+                owner: { name: 'egg' },
+                title: '维护播客仓库 ai-podcast',
+                status: 'needs_you',
+                chat: { id: 'chat-egg-125', kind: 'chat', title: 'ai 播客' },
+                question: questionPayload,
+                lastEventId: 'e125'
+              }
+            ]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (joined.startsWith('bot work list')) {
+      return { stdout: JSON.stringify({ ok: true, result: { items: [] } }), stderr: '' }
+    }
+    if (joined.startsWith('bot item show')) {
+      return { stdout: JSON.stringify({ ok: true, result: { events: [] } }), stderr: '' }
+    }
+    if (joined.startsWith('bot chats open')) {
+      openedChatCalls.push(args)
+      return { stdout: JSON.stringify({ ok: true, result: { opened: true } }), stderr: '' }
+    }
+    if (joined.startsWith('worktree ps')) {
+      return { stdout: JSON.stringify({ ok: false, error: { message: 'mock skip' } }), stderr: '' }
+    }
+    return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+  }
+
+  const snap = await collectDagSnapshot({
+    orcaBin: 'orca',
+    env: process.env,
+    runner,
+    activeBotName: 'rsi-kaggle'
+  })
+  assert.equal(snap.selectedBot, 'rsi-kaggle')
+  assert.equal(snap.stats.needsYou, 0)
+  assert.equal(snap.stats.globalNeedsYou, 1)
+  assert.equal(snap.globalNeedsYouItems?.length, 1)
+  assert.equal(snap.globalNeedsYouItems?.[0].number, 125)
+  assert.equal(snap.globalNeedsYouItems?.[0].chatId, 'chat-egg-125')
+  assert.equal(snap.globalNeedsYouItems?.[0].questionDecisions?.length, 2)
+  const eggSummary = snap.bots.find((b) => b.name === 'egg')!
+  assert.equal(eggSummary.needsYouCount, 1)
+
+  // Verify worker handlers `dag.openItem` & `board.get` enrichment
+  const handlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const mockOrca: any = {
+    log: () => {},
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        handlers.set(name, fn)
+        return { dispose: () => {} }
+      },
+      post: () => {}
+    },
+    events: { on: () => ({ dispose: () => {} }) },
+    settings: {
+      get: async (key: string) => (key === 'discoverExternalSessions' ? false : undefined),
+      getAll: async () => ({ discoverExternalSessions: false }),
+      onDidChange: () => ({ dispose: () => {} })
+    },
+    host: {
+      has: () => true,
+      call: async (method: string, params?: any) => {
+        if (method === 'workspace.list') {
+          return {
+            workspaces: [
+              {
+                id: 'ws-egg',
+                name: 'egg',
+                project: 'Bots',
+                path: '/Users/egg/.orca/bots/egg',
+                kind: 'folder',
+                branch: null,
+                hostId: 'local',
+                status: 'active'
+              },
+              {
+                id: 'ws-rsi',
+                name: 'rsi-kaggle',
+                project: 'Bots',
+                path: '/Users/egg/.orca/bots/rsi-kaggle',
+                kind: 'folder',
+                branch: null,
+                hostId: 'local',
+                status: 'active'
+              }
+            ]
+          }
+        }
+        if (method === 'workspace.open') {
+          openedWorkspaces.push(String(params?.workspaceId || ''))
+          return { ok: true }
+        }
+        return null
+      }
+    }
+  }
+
+  activate(mockOrca, { cliRunner: runner, disableStatusBarPolling: true })
+  const dagGet = handlers.get('dag.get')!
+  const dagOpenItem = handlers.get('dag.openItem')!
+  const boardGet = handlers.get('board.get')!
+
+  await dagGet({ botName: 'rsi-kaggle' })
+  const openRes: any = await dagOpenItem({
+    botName: 'egg',
+    chatId: 'chat-egg-125',
+    itemNumber: 125
+  })
+  assert.equal(openRes.ok, true)
+  assert.equal(openRes.openedWorkspace, true)
+  assert.equal(openRes.openedChat, true)
+  assert.deepEqual(openedWorkspaces, ['ws-egg'])
+  assert.equal(openedChatCalls.length, 1)
+  assert.deepEqual(openedChatCalls[0], ['bot', 'chats', 'open', 'chat-egg-125', '--bot', 'egg', '--focus', '--json'])
+
+  const boardSnap: any = await boardGet(undefined)
+  assert.equal(boardSnap.needsYouItems?.length, 1)
+  assert.equal(boardSnap.needsYouItems?.[0].number, 125)
+  const boardEgg = boardSnap.bots.find((b: any) => b.name === 'egg')
+  assert.equal(boardEgg?.needsYouCount, 1)
+})
+
+test('v0.5.3 regression: clicking Needs You in both DAG view and Board List view responds, filters/expands, selects options, and invokes dag.openItem without background poll click-swallow', async () => {
+  const rootDir = join(import.meta.dirname, '..')
+  const appJs = await readFile(join(rootDir, 'panel/app.js'), 'utf8')
+
+  const needsNode = {
+    number: 125,
+    uid: 'u-125',
+    botName: 'egg',
+    title: '维护播客仓库 ai-podcast',
+    shortTitle: '维护播客仓库 ai-podcast',
+    description: '核查播客仓库健康状态',
+    doneMeans: '完成修复并确认',
+    rawStatus: 'needs_you',
+    dagStatus: 'needs_you',
+    chatId: 'chat-egg-125',
+    chatTitle: 'ai 播客',
+    chatKind: 'chat',
+    waitNote: null,
+    questionText: '请拍板',
+    questionGist: '剩下两个决定需要你拍板。',
+    questionDecisions: [
+      {
+        question: 'batch_pipeline.py 怎么处理？',
+        replies: [
+          { label: '提交并推送', detail: null, recommended: false },
+          { label: '先保留本地', detail: null, recommended: true }
+        ],
+        multi: false
+      }
+    ],
+    closeNote: null,
+    dependsOn: [],
+    activeBlockers: [],
+    dependents: [],
+    cycleDependsOn: [],
+    layer: 0,
+    laneIndex: 0,
+    componentId: 0,
+    isInChain: false,
+    workers: [],
+    activeWorkers: [],
+    comments: [],
+    createdAt: 1700000000000,
+    updatedAt: 1700000100000,
+    closedAt: null
+  }
+
+  const dagByBot: Record<string, any> = {
+    'rsi-kaggle': {
+      selectedBot: 'rsi-kaggle',
+      activeBotName: 'rsi-kaggle',
+      bots: [
+        { name: 'rsi-kaggle', openCount: 1, doneCount: 0, workingCount: 1, needsYouCount: 0, activeWorkerCount: 1, finishedWorkerCount: 0, totalWorkerCount: 1 },
+        { name: 'egg', openCount: 1, doneCount: 0, workingCount: 0, needsYouCount: 1, activeWorkerCount: 0, finishedWorkerCount: 0, totalWorkerCount: 0 }
+      ],
+      nodes: [
+        {
+          ...needsNode,
+          number: 120,
+          uid: 'u-120',
+          botName: 'rsi-kaggle',
+          title: '架构文档',
+          shortTitle: '架构文档',
+          rawStatus: 'in_progress',
+          dagStatus: 'working',
+          questionText: null,
+          questionGist: null,
+          questionDecisions: []
+        }
+      ],
+      edges: [],
+      globalNeedsYouItems: [needsNode],
+      stats: {
+        totalOpen: 1,
+        totalAll: 1,
+        working: 1,
+        ready: 0,
+        blocked: 0,
+        needsYou: 0,
+        globalNeedsYou: 1,
+        waiting: 0,
+        done: 0,
+        cancelled: 0,
+        activeWorkers: 1,
+        finishedWorkers: 0,
+        totalWorkers: 1,
+        globalActiveWorkers: 1,
+        globalFinishedWorkers: 0,
+        globalTotalWorkers: 1,
+        edgeCount: 0,
+        cycleEdgeCount: 0
+      },
+      note: null,
+      updatedAt: 1700000100000
+    },
+    egg: {
+      selectedBot: 'egg',
+      activeBotName: 'rsi-kaggle',
+      bots: [
+        { name: 'rsi-kaggle', openCount: 1, doneCount: 0, workingCount: 1, needsYouCount: 0, activeWorkerCount: 1, finishedWorkerCount: 0, totalWorkerCount: 1 },
+        { name: 'egg', openCount: 1, doneCount: 0, workingCount: 0, needsYouCount: 1, activeWorkerCount: 0, finishedWorkerCount: 0, totalWorkerCount: 0 }
+      ],
+      nodes: [needsNode],
+      edges: [],
+      globalNeedsYouItems: [needsNode],
+      stats: {
+        totalOpen: 1,
+        totalAll: 1,
+        working: 0,
+        ready: 0,
+        blocked: 0,
+        needsYou: 1,
+        globalNeedsYou: 1,
+        waiting: 0,
+        done: 0,
+        cancelled: 0,
+        activeWorkers: 0,
+        finishedWorkers: 0,
+        totalWorkers: 0,
+        globalActiveWorkers: 1,
+        globalFinishedWorkers: 0,
+        globalTotalWorkers: 1,
+        edgeCount: 0,
+        cycleEdgeCount: 0
+      },
+      note: null,
+      updatedAt: 1700000200000
+    }
+  }
+
+  const mockBoard = {
+    bots: [
+      {
+        name: 'rsi-kaggle',
+        workspaceId: 'ws-rsi',
+        path: '/Users/egg/.orca/bots/rsi-kaggle',
+        hostId: 'local',
+        status: 'working',
+        lastActivityAt: 1700000000000,
+        projects: [],
+        homeSessions: [],
+        sessionStats: { total: 0, working: 0, subagents: 0, orca: 0, external: 0, byBucket: { agy: 0, claude: 0, codex: 0, other: 0 }, byCategory: {} },
+        workerStats: { active: 1, finished: 0, total: 1 },
+        needsYouCount: 0,
+        config: null
+      },
+      {
+        name: 'egg',
+        workspaceId: 'ws-egg',
+        path: '/Users/egg/.orca/bots/egg',
+        hostId: 'local',
+        status: 'active',
+        lastActivityAt: 1700000000000,
+        projects: [],
+        homeSessions: [],
+        sessionStats: { total: 0, working: 0, subagents: 0, orca: 0, external: 0, byBucket: { agy: 0, claude: 0, codex: 0, other: 0 }, byCategory: {} },
+        workerStats: { active: 0, finished: 0, total: 0 },
+        needsYouCount: 1,
+        config: null
+      }
+    ],
+    unassigned: [],
+    sessions: [],
+    sessionStats: { total: 0, working: 0, subagents: 0, orca: 0, external: 0, byBucket: { agy: 0, claude: 0, codex: 0, other: 0 }, byCategory: {} },
+    workerStats: { active: 1, finished: 0, total: 1 },
+    needsYouItems: [needsNode],
+    categories: [],
+    externalDiscoveryEnabled: false,
+    externalSessionCount: 0,
+    activeBotName: 'rsi-kaggle',
+    focusedWorkspaceId: 'ws-rsi',
+    showUnassigned: false,
+    source: 'cli+host',
+    note: null,
+    updatedAt: 1700000200000
+  }
+
+  let html = ''
+  let renderCount = 0
+  const listeners: Record<string, Array<(ev: any) => any>> = {}
+  const requests: Array<{ name: string; input: any }> = []
+  const copiedTexts: string[] = []
+  const footerSyncEl = { textContent: '' }
+  const refreshBtnEl = {
+    classList: { toggle: () => {} },
+    setAttribute: () => {},
+    removeAttribute: () => {}
+  }
+
+  const rootEl = {
+    get innerHTML() {
+      return html
+    },
+    set innerHTML(val: string) {
+      html = val
+      renderCount++
+    },
+    addEventListener(type: string, fn: (ev: any) => any) {
+      if (!listeners[type]) listeners[type] = []
+      listeners[type].push(fn)
+    }
+  }
+
+  const makeTarget = (attrs: Record<string, string>) => {
+    const el: any = {
+      getAttribute: (k: string) => (k in attrs ? attrs[k] : null),
+      closest: (sel: string) => (sel === '[data-action]' && 'data-action' in attrs ? el : null)
+    }
+    return el
+  }
+
+  const click = async (attrs: Record<string, string>) => {
+    const target = makeTarget(attrs)
+    for (const fn of listeners.click || []) {
+      await fn({ target })
+    }
+    await new Promise((r) => setTimeout(r, 5))
+  }
+
+  let pollCb: (() => void) | null = null
+  const sandbox: any = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Map,
+    Set,
+    RegExp,
+    Promise,
+    setTimeout,
+    clearTimeout,
+    setInterval: (fn: () => void) => {
+      pollCb = fn
+      return 1
+    },
+    clearInterval: () => {},
+    requestAnimationFrame: (fn: () => void) => {
+      fn()
+      return 1
+    },
+    cancelAnimationFrame: () => {},
+    navigator: {
+      clipboard: {
+        writeText: async (txt: string) => {
+          copiedTexts.push(txt)
+        }
+      }
+    },
+    document: {
+      hidden: false,
+      getElementById: (id: string) => (id === 'app' ? rootEl : null),
+      querySelector: (sel: string) => {
+        if (sel === '.cmd-footer-sync') return footerSyncEl
+        if (sel === '[data-action="refresh-all"]') return refreshBtnEl
+        return null
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    },
+    window: {
+      innerWidth: 800,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      orca: {
+        plugin: {
+          request: async (name: string, input: any) => {
+            requests.push({ name, input })
+            if (name === 'dag.get') {
+              const bot = input?.botName && dagByBot[input.botName] ? input.botName : 'rsi-kaggle'
+              return { ...dagByBot[bot], updatedAt: Date.now() }
+            }
+            if (name === 'board.get') {
+              return { ...mockBoard, updatedAt: Date.now() }
+            }
+            if (name === 'dag.openItem') {
+              return { ok: true, openedChat: true, openedWorkspace: true, message: `已跳转至 Bot「${input.botName}」对应对话窗口` }
+            }
+            return { ok: true }
+          },
+          on: () => ({ dispose: () => {} })
+        },
+        on: () => ({ dispose: () => {} })
+      }
+    }
+  }
+  sandbox.window.window = sandbox.window
+  sandbox.window.document = sandbox.document
+  sandbox.window.navigator = sandbox.navigator
+
+  vm.runInNewContext(appJs, sandbox)
+  await new Promise((r) => setTimeout(r, 15))
+
+  // 1) Initial DAG view on rsi-kaggle (0 needs_you) shows cross-bot spotlight for egg #125
+  assert.ok(html.includes('needs-spotlight-bar'))
+  assert.ok(html.includes('egg · #125'))
+  assert.ok(html.includes('v0.5.3'))
+
+  // Background poll with identical data must NOT wipe root.innerHTML (prevents click swallowing)
+  const rendersBeforePoll = renderCount
+  assert.ok(pollCb, 'polling timer should be registered')
+  pollCb!()
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(renderCount, rendersBeforePoll, 'unchanged background poll must not destroy DOM')
+
+  // 2) Clicking "待你拍板" on rsi-kaggle (count 0) shows clear empty-state + cross-bot jump button
+  await click({ 'data-action': 'filter-status', 'data-status': 'needs_you' })
+  assert.ok(html.includes('当前暂无「待你拍板 / 需要你」任务'))
+  assert.ok(html.includes('data-action="jump-to-dag-node"'))
+
+  // 3) Clicking cross-bot jump switches to egg and opens #125 interactive Detail Drawer
+  await click({ 'data-action': 'jump-to-dag-node', 'data-bot': 'egg', 'data-node': '125' })
+  assert.ok(html.includes('detail-drawer'))
+  assert.ok(html.includes('decision-opt-btn'))
+  assert.ok(html.includes('先保留本地'))
+  assert.ok(html.includes('提交并推送'))
+
+  // 4) Clicking a decision option updates selection, and copy-and-open-item copies + calls dag.openItem
+  await click({ 'data-action': 'pick-decision', 'data-node': '125', 'data-qidx': '0', 'data-opt': '提交并推送', 'data-multi': '0' })
+  await click({ 'data-action': 'copy-and-open-item', 'data-bot': 'egg', 'data-chat': 'chat-egg-125', 'data-node': '125' })
+  assert.equal(copiedTexts.length, 1)
+  assert.ok(copiedTexts[0].includes('提交并推送'))
+  const openCall = requests.find((r) => r.name === 'dag.openItem')
+  assert.ok(openCall, 'dag.openItem must be invoked')
+  assert.equal(openCall!.input.botName, 'egg')
+  assert.equal(openCall!.input.chatId, 'chat-egg-125')
+  assert.equal(openCall!.input.itemNumber, 125)
+
+  // 5) Switch to Board List view (📋 看板列表) and test ALL "需要你" clicks
+  await click({ 'data-action': 'switch-view', 'data-view': 'board' })
+  assert.ok(html.includes('data-action="board-toggle-needs"'))
+  assert.ok(html.includes('data-action="board-toggle-bot-needs"'))
+
+  // Top global "🟡 需要你 (1)" button expands panel
+  await click({ 'data-action': 'board-toggle-needs' })
+  assert.ok(html.includes('board-needs-panel'))
+  assert.ok(html.includes('维护播客仓库 ai-podcast'))
+
+  // Clicking item row expands inline decision options inside Board List view
+  await click({ 'data-action': 'board-toggle-needs-detail', 'data-nkey': 'egg:125' })
+  assert.ok(html.includes('board-needs-detail'))
+  assert.ok(html.includes('decision-panel'))
+
+  // Clicking current bot (rsi-kaggle, 0 needs_you) "🟡 需要你 0" button still responds with empty state + shortcut
+  await click({ 'data-action': 'board-toggle-bot-needs', 'data-bot': 'rsi-kaggle' })
+  assert.ok(html.includes('Bot「rsi-kaggle」当前暂无需要你拍板的任务'))
+  assert.ok(html.includes('查看其他 Bot 的 1 项待拍板任务'))
+
+  // Switch to All Bots subtab and click egg's "🟡 需要你 1" button
+  await click({ 'data-action': 'board-tab', 'data-tab': 'all' })
+  await click({ 'data-action': 'board-toggle-bot-needs', 'data-bot': 'egg' })
+  assert.ok(html.includes('board-needs-inline'))
+  assert.ok(html.includes('💬 去拍板'))
 })

@@ -17,6 +17,9 @@
     layoutDirManual: false,
     selectedNodeNum: null,
     hoveredNodeNum: null,
+    dagActionNotice: null,
+    dagActionError: null,
+    decisionPicks: {}, // { "<nodeNum>:<qIdx>": string[] }
     // Board list state (100% legacy compatibility)
     board: null,
     boardLoading: false,
@@ -26,6 +29,9 @@
     boardManualBot: '',
     boardSearch: '',
     boardShowIdle: false,
+    boardShowNeedsYou: false,
+    boardExpandedBotNeeds: {}, // { "<botName>": boolean }
+    boardExpandedNeedsItemKey: null,
     // Sessions sub-view filters
     sessionScope: 'all', // 'all' | 'current'
     sessionSource: 'all', // 'all' | 'orca' | 'external'
@@ -39,8 +45,11 @@
 
   let pollTimer = null
   let dagInFlight = false
+  let pendingDagForce = false
   let boardInFlight = false
   let disposables = []
+  let lastDagPayloadKey = ''
+  let lastBoardPayloadKey = ''
 
   // ---------------------------------------------------------------------------
   // Utilities
@@ -402,15 +411,149 @@
     return window.orca.plugin.request(name, input, { timeoutMs: REQUEST_TIMEOUT_MS })
   }
 
-  async function refreshDag(force) {
-    if (dagInFlight) return
-    dagInFlight = true
-    if (!state.dag) state.dagLoading = true
+  function snapshotDataSignature(snap) {
+    if (!snap || typeof snap !== 'object') return ''
+    try {
+      return JSON.stringify(snap, (k, v) => (k === 'updatedAt' ? 0 : v))
+    } catch {
+      return String(Date.now())
+    }
+  }
+
+  function updateFooterTimestampOnly(ts) {
+    const el = document.querySelector('.cmd-footer-sync')
+    if (el && ts) {
+      el.textContent = `更新于 ${formatAgo(ts)}前 · 15s 自动同步`
+    }
+  }
+
+  function setRefreshButtonSpinning(spinning) {
+    const btn = document.querySelector('[data-action="refresh-all"]')
+    if (!btn) return
+    btn.classList.toggle('spinning', Boolean(spinning))
+    if (spinning) btn.setAttribute('disabled', '')
+    else btn.removeAttribute('disabled')
+  }
+
+  function getGlobalNeedsYouItems() {
+    const dagList =
+      state.dag && Array.isArray(state.dag.globalNeedsYouItems)
+        ? state.dag.globalNeedsYouItems
+        : state.dag && Array.isArray(state.dag.nodes)
+          ? state.dag.nodes.filter((n) => n.dagStatus === 'needs_you')
+          : []
+    const boardList =
+      state.board && Array.isArray(state.board.needsYouItems) ? state.board.needsYouItems : []
+    const dagTs = (state.dag && state.dag.updatedAt) || 0
+    const boardTs = (state.board && state.board.updatedAt) || 0
+    const primary = dagTs >= boardTs ? dagList : boardList
+    const secondary = dagTs >= boardTs ? boardList : dagList
+    if (primary.length > 0) return primary
+    if (secondary.length > 0) return secondary
+    return []
+  }
+
+  function getDecisionPicksForQuestion(node, qIdx, dec) {
+    const key = `${node.number}:${qIdx}`
+    if (Array.isArray(state.decisionPicks[key])) {
+      return state.decisionPicks[key]
+    }
+    const rec = (dec.replies || []).find((r) => r && r.recommended)
+    return rec ? [rec.label] : []
+  }
+
+  function buildDecisionReplyText(node) {
+    const decisions = Array.isArray(node.questionDecisions) ? node.questionDecisions : []
+    if (!decisions.length) return ''
+    const lines = []
+    decisions.forEach((dec, idx) => {
+      const picked = getDecisionPicksForQuestion(node, idx, dec)
+      if (picked.length > 0) {
+        lines.push(`${idx + 1}. ${dec.question}\n   → ${picked.join(' / ')}`)
+      }
+    })
+    if (!lines.length) return ''
+    return `关于 Item #${node.number}（${node.shortTitle || node.title}）的拍板选择：\n${lines.join('\n')}`
+  }
+
+  async function copyTextSafe(text) {
+    if (!text) return false
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text)
+        return true
+      }
+    } catch {
+      // fall through to execCommand fallback
+    }
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      return Boolean(ok)
+    } catch {
+      return false
+    }
+  }
+
+  async function openItemInOrca(botName, chatId, itemNumber, copiedText) {
+    if (!botName) return
+    state.dagActionError = null
+    state.boardError = null
+    let copied = false
+    if (copiedText) {
+      copied = await copyTextSafe(copiedText)
+    }
+    try {
+      const res = await requestWorker('dag.openItem', {
+        botName,
+        chatId: chatId || null,
+        itemNumber: Number.isInteger(itemNumber) ? itemNumber : null
+      })
+      const prefix = copied ? '已复制所选答复 · ' : ''
+      if (res && res.ok) {
+        const msg = `${prefix}${res.message || `已跳转至 Bot「${botName}」`}`
+        state.dagActionNotice = msg
+        state.boardNotice = msg
+      } else {
+        const errMsg = `${prefix}${(res && res.message) || `未能自动打开 Bot「${botName}」`}`
+        state.dagActionError = errMsg
+        state.boardError = errMsg
+      }
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err)
+      state.dagActionError = `跳转失败：${msg}`
+      state.boardError = `跳转失败：${msg}`
+    }
     render()
+  }
+
+  async function refreshDag(force) {
+    if (dagInFlight) {
+      if (force) pendingDagForce = true
+      return
+    }
+    dagInFlight = true
+    const hadData = Boolean(state.dag)
+    if (!hadData) {
+      state.dagLoading = true
+      render()
+    } else if (force) {
+      setRefreshButtonSpinning(true)
+    }
+    let shouldRender = !hadData || Boolean(force)
     try {
       const input = { force: Boolean(force) }
       if (state.selectedBot) input.botName = state.selectedBot
       const snap = await requestWorker('dag.get', input)
+      const nextKey = snapshotDataSignature(snap)
+      const prevBot = state.selectedBot
       state.dag = snap
       state.dagError = null
       if (!state.selectedBot && snap && snap.selectedBot) {
@@ -420,32 +563,64 @@
       if (state.selectedNodeNum != null && snap && Array.isArray(snap.nodes)) {
         if (!snap.nodes.some((n) => n.number === state.selectedNodeNum)) {
           state.selectedNodeNum = null
+          shouldRender = true
         }
+      }
+      if (nextKey !== lastDagPayloadKey || state.selectedBot !== prevBot) {
+        lastDagPayloadKey = nextKey
+        shouldRender = true
       }
     } catch (err) {
       state.dagError = err && err.message ? err.message : String(err)
+      shouldRender = true
     } finally {
       dagInFlight = false
       state.dagLoading = false
-      render()
+      if (shouldRender) {
+        render()
+      } else {
+        setRefreshButtonSpinning(false)
+        updateFooterTimestampOnly(state.dag && state.dag.updatedAt)
+      }
+      if (pendingDagForce) {
+        pendingDagForce = false
+        void refreshDag(true)
+      }
     }
   }
 
-  async function refreshBoard() {
+  async function refreshBoard(force) {
     if (boardInFlight) return
     boardInFlight = true
-    if (!state.board) state.boardLoading = true
-    render()
+    const hadData = Boolean(state.board)
+    if (!hadData) {
+      state.boardLoading = true
+      render()
+    } else if (force) {
+      setRefreshButtonSpinning(true)
+    }
+    let shouldRender = !hadData || Boolean(force)
     try {
       const snap = await requestWorker('board.get', undefined)
+      const nextKey = snapshotDataSignature(snap)
       state.board = snap
       state.boardError = null
+      if (nextKey !== lastBoardPayloadKey) {
+        lastBoardPayloadKey = nextKey
+        shouldRender = true
+      }
     } catch (err) {
       state.boardError = err && err.message ? err.message : String(err)
+      shouldRender = true
     } finally {
       boardInFlight = false
       state.boardLoading = false
-      render()
+      if (shouldRender) {
+        render()
+      } else {
+        setRefreshButtonSpinning(false)
+        updateFooterTimestampOnly(state.board && state.board.updatedAt)
+      }
     }
   }
 
@@ -478,7 +653,7 @@
     } else if (node.dagStatus === 'ready') {
       footLeft = `<span class="mini-chip worker-live">🚀 无阻塞 · 可派发</span>`
     } else if (node.dagStatus === 'needs_you') {
-      footLeft = `<span class="mini-chip blocker-chip">⚑ 需主人审批</span>`
+      footLeft = `<span class="mini-chip blocker-chip">⚑ 待你拍板 · 点击查看</span>`
     } else if (node.dagStatus === 'done') {
       footLeft = `<span class="mini-chip">✓ ${node.closedAt ? formatAgo(node.closedAt) + '前结项' : '已完成'}</span>`
     } else if (node.chatTitle) {
@@ -606,26 +781,64 @@
     })
 
     const blockedTotal = (stats.blocked || 0) + (stats.waiting || 0)
+    const globalNeedsYou = getGlobalNeedsYouItems()
+    const otherBotNeedsYou =
+      dag.selectedBot === 'all'
+        ? []
+        : globalNeedsYou.filter((n) => n.botName !== dag.selectedBot)
+
+    const crossBotNeedsBarHtml =
+      otherBotNeedsYou.length > 0
+        ? `
+          <div class="needs-spotlight-bar" role="region" aria-label="其他 Bot 待你拍板提醒">
+            <span class="needs-spotlight-label">🟡 其他 Bot 有 <strong>${otherBotNeedsYou.length}</strong> 项需要你拍板：</span>
+            <div class="needs-spotlight-chips">
+              ${otherBotNeedsYou
+                .slice(0, 4)
+                .map(
+                  (item) => `
+                <button
+                  type="button"
+                  class="needs-spotlight-chip"
+                  data-action="jump-to-dag-node"
+                  data-bot="${esc(item.botName)}"
+                  data-node="${item.number}"
+                  title="点击切换到 ${esc(item.botName)} 并打开 #${item.number} 拍板详情"
+                >
+                  <span>${esc(item.botName)} · #${item.number} ${esc((item.shortTitle || item.title).slice(0, 22))}</span>
+                  <span aria-hidden="true">→</span>
+                </button>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+        : ''
 
     // Stat Capsules Strip
     const capsulesHtml = `
       <div class="stat-capsules" role="toolbar" aria-label="任务状态筛选">
-        <button type="button" class="capsule ${state.statusFilter === 'all' ? 'active' : ''}" data-action="filter-status" data-status="all">
+        <button type="button" aria-pressed="${state.statusFilter === 'all'}" class="capsule ${state.statusFilter === 'all' ? 'active' : ''}" data-action="filter-status" data-status="all">
           <span>全部活跃</span><span class="cap-count">${stats.totalOpen}</span>
         </button>
-        <button type="button" class="capsule cap-working ${state.statusFilter === 'working' ? 'active' : ''}" data-action="filter-status" data-status="working">
+        <button type="button" aria-pressed="${state.statusFilter === 'working'}" class="capsule cap-working ${state.statusFilter === 'working' ? 'active' : ''}" data-action="filter-status" data-status="working">
           <span>🟢 运行中</span><span class="cap-count">${stats.working}</span>
         </button>
-        <button type="button" class="capsule cap-ready ${state.statusFilter === 'ready' ? 'active' : ''}" data-action="filter-status" data-status="ready">
+        <button type="button" aria-pressed="${state.statusFilter === 'ready'}" class="capsule cap-ready ${state.statusFilter === 'ready' ? 'active' : ''}" data-action="filter-status" data-status="ready">
           <span>⚡ 可立刻并发</span><span class="cap-count">${stats.ready}</span>
         </button>
-        <button type="button" class="capsule cap-blocked ${state.statusFilter === 'blocked' ? 'active' : ''}" data-action="filter-status" data-status="blocked">
+        <button type="button" aria-pressed="${state.statusFilter === 'blocked'}" class="capsule cap-blocked ${state.statusFilter === 'blocked' ? 'active' : ''}" data-action="filter-status" data-status="blocked">
           <span>⏳ 等待上游</span><span class="cap-count">${blockedTotal}</span>
         </button>
-        <button type="button" class="capsule cap-needs ${state.statusFilter === 'needs_you' ? 'active' : ''}" data-action="filter-status" data-status="needs_you">
-          <span>🟡 待你拍板</span><span class="cap-count">${stats.needsYou}</span>
+        <button type="button" aria-pressed="${state.statusFilter === 'needs_you'}" class="capsule cap-needs ${state.statusFilter === 'needs_you' ? 'active' : ''}" data-action="filter-status" data-status="needs_you" title="筛选需要你拍板的任务">
+          <span>🟡 待你拍板</span><span class="cap-count">${stats.needsYou}</span>${
+            stats.needsYou === 0 && otherBotNeedsYou.length > 0
+              ? `<span class="cap-sub-hint">+${otherBotNeedsYou.length}其他</span>`
+              : ''
+          }
         </button>
-        <button type="button" class="capsule cap-done ${state.showDone ? 'active' : ''}" data-action="toggle-done">
+        <button type="button" aria-pressed="${state.showDone}" class="capsule cap-done ${state.showDone ? 'active' : ''}" data-action="toggle-done">
           <span>✅ 已结项 ${state.showDone ? '▴' : '▾'}</span><span class="cap-count">${stats.done}</span>
         </button>
       </div>
@@ -661,9 +874,69 @@
       return false
     }
 
-    // 1) Render DAG Dependency Chains Canvas
+    const matchingChainNodes =
+      state.statusFilter === 'all'
+        ? chainNodes
+        : chainNodes.filter((n) => matchesStatusFilter(n, state.statusFilter))
+    const filteredStandalone =
+      state.statusFilter === 'all'
+        ? standaloneOpenNodes
+        : standaloneOpenNodes.filter((n) => matchesStatusFilter(n, state.statusFilter))
+    const totalFilterMatches = matchingChainNodes.length + filteredStandalone.length
+
+    const filterLabelMap = {
+      all: '全部活跃',
+      working: '运行中',
+      ready: '可立刻并发',
+      blocked: '等待上游',
+      needs_you: '待你拍板 / 需要你',
+      done: '已结项'
+    }
+    const activeFilterLabel = filterLabelMap[state.statusFilter] || state.statusFilter
+
+    let filterEmptyHtml = ''
+    if (state.statusFilter !== 'all' && totalFilterMatches === 0 && openNodes.length > 0) {
+      const otherBotHintsHtml =
+        state.statusFilter === 'needs_you' && otherBotNeedsYou.length > 0
+          ? `
+            <div class="filter-empty-links">
+              <div class="section-meta">其他 Bot 当前有 ${otherBotNeedsYou.length} 项待你拍板，点击直达：</div>
+              <div class="needs-spotlight-chips" style="justify-content:center;">
+                ${otherBotNeedsYou
+                  .map(
+                    (item) => `
+                  <button
+                    type="button"
+                    class="needs-spotlight-chip"
+                    data-action="jump-to-dag-node"
+                    data-bot="${esc(item.botName)}"
+                    data-node="${item.number}"
+                  >
+                    <span>🟡 ${esc(item.botName)} · #${item.number} ${esc((item.shortTitle || item.title).slice(0, 26))}</span>
+                    <span aria-hidden="true">→</span>
+                  </button>
+                `
+                  )
+                  .join('')}
+                <button type="button" class="action-btn" data-action="switch-dag-bot" data-bot="all">查看全部 Bot</button>
+              </div>
+            </div>
+          `
+          : ''
+      filterEmptyHtml = `
+        <div class="empty-box filter-empty-box">
+          <div style="font-weight:600;color:var(--text-primary);">Bot「${esc(dag.selectedBot)}」当前暂无「${esc(activeFilterLabel)}」任务</div>
+          ${otherBotHintsHtml}
+          <div style="margin-top:8px;">
+            <button type="button" class="action-btn" data-action="filter-status" data-status="all">显示全部活跃任务 (${openNodes.length})</button>
+          </div>
+        </div>
+      `
+    }
+
+    // 1) Render DAG Dependency Chains Canvas (hide irrelevant dimmed canvas when active filter matches zero chain nodes)
     let dagCanvasSection = ''
-    if (chainNodes.length > 0) {
+    if (chainNodes.length > 0 && (state.statusFilter === 'all' || matchingChainNodes.length > 0)) {
       const effectiveDir = state.layoutDirManual
         ? state.layoutDir
         : window.innerWidth && window.innerWidth < 540
@@ -760,7 +1033,7 @@
           </div>
         </section>
       `
-    } else if (openNodes.length > 0) {
+    } else if (openNodes.length > 0 && state.statusFilter === 'all') {
       dagCanvasSection = `
         <div class="notice-bar warning">
           <span>当前活跃任务间暂无显式依赖边（在任务描述或备注写 <code>depends_on: #98</code> / <code>依赖 Item 98</code> / <code>排在 Item 98</code> 即可自动连线）</span>
@@ -769,18 +1042,13 @@
     }
 
     // 2) Parallel Standalone Active Lanes
-    const filteredStandalone =
-      state.statusFilter === 'all'
-        ? standaloneOpenNodes
-        : standaloneOpenNodes.filter((n) => matchesStatusFilter(n, state.statusFilter))
-
     const parallelSection =
-      standaloneOpenNodes.length > 0
+      standaloneOpenNodes.length > 0 && (state.statusFilter === 'all' || filteredStandalone.length > 0)
         ? `
           <section class="deck-section">
             <div class="section-bar">
               <div class="section-title">
-                <span>🚀 并行独立工位</span>
+                <span>${state.statusFilter === 'needs_you' ? '🟡 待你拍板任务' : '🚀 并行独立工位'}</span>
                 <span class="section-meta">${filteredStandalone.length} / ${standaloneOpenNodes.length} 个无上游阻塞任务</span>
               </div>
             </div>
@@ -835,14 +1103,104 @@
 
     return `
       ${state.dagError ? `<div class="notice-bar error"><span>读取拓扑异常：${esc(state.dagError)}</span></div>` : ''}
+      ${state.dagActionError ? `<div class="notice-bar error"><span>${esc(state.dagActionError)}</span><button type="button" class="drawer-close" data-action="dismiss-dag-notice" title="关闭">×</button></div>` : ''}
+      ${state.dagActionNotice && !state.dagActionError ? `<div class="notice-bar success"><span>${esc(state.dagActionNotice)}</span><button type="button" class="drawer-close" data-action="dismiss-dag-notice" title="关闭">×</button></div>` : ''}
       ${dag.note ? `<div class="notice-bar warning"><span>${esc(dag.note)}</span></div>` : ''}
       ${workerOverviewHtml}
+      ${crossBotNeedsBarHtml}
       ${capsulesHtml}
+      ${filterEmptyHtml}
       ${dagCanvasSection}
       ${parallelSection}
       ${noOpenHtml}
       ${doneSection}
       ${drawerHtml}
+    `
+  }
+
+  function renderDecisionPanel(node) {
+    const decisions = Array.isArray(node.questionDecisions) ? node.questionDecisions : []
+    const isNeeds = node.dagStatus === 'needs_you'
+    if (!decisions.length && !node.questionText) return ''
+
+    if (decisions.length > 0) {
+      const blocksHtml = decisions
+        .map((dec, qIdx) => {
+          const picked = getDecisionPicksForQuestion(node, qIdx, dec)
+          const optsHtml = (dec.replies || [])
+            .map((rep) => {
+              const isSelected = picked.includes(rep.label)
+              return `
+                <button
+                  type="button"
+                  class="decision-opt-btn ${isSelected ? 'selected' : ''} ${rep.recommended ? 'is-recommended' : ''}"
+                  data-action="pick-decision"
+                  data-node="${node.number}"
+                  data-qidx="${qIdx}"
+                  data-opt="${esc(rep.label)}"
+                  data-multi="${dec.multi ? '1' : '0'}"
+                  aria-pressed="${isSelected}"
+                >
+                  <span class="decision-opt-check" aria-hidden="true">${isSelected ? '●' : '○'}</span>
+                  <span class="decision-opt-label">${esc(rep.label)}</span>
+                  ${rep.recommended ? `<span class="decision-rec-tag">推荐</span>` : ''}
+                  ${rep.detail ? `<span class="decision-opt-detail">${esc(rep.detail)}</span>` : ''}
+                </button>
+              `
+            })
+            .join('')
+          return `
+            <div class="decision-question-block">
+              <div class="decision-question-title">${qIdx + 1}. ${esc(dec.question)}${dec.multi ? ' <span class="section-meta">(可多选)</span>' : ''}</div>
+              <div class="decision-options">${optsHtml}</div>
+            </div>
+          `
+        })
+        .join('')
+
+      return `
+        <div class="drawer-block decision-panel">
+          <div class="drawer-block-label" style="color:var(--neon-needs);">🟡 需要你拍板（点击预选方案，一键复制并跳转对话拍板）</div>
+          ${node.questionGist ? `<div class="drawer-text">${esc(node.questionGist)}</div>` : ''}
+          <div class="decision-list">${blocksHtml}</div>
+          <div class="drawer-actions">
+            <button
+              type="button"
+              class="action-btn needs-cta"
+              data-action="copy-and-open-item"
+              data-bot="${esc(node.botName)}"
+              data-chat="${esc(node.chatId || '')}"
+              data-node="${node.number}"
+            >📋 复制所选并前往对话拍板</button>
+            <button
+              type="button"
+              class="action-btn"
+              data-action="open-item-chat"
+              data-bot="${esc(node.botName)}"
+              data-chat="${esc(node.chatId || '')}"
+              data-node="${node.number}"
+            >💬 直接打开对话窗口</button>
+          </div>
+          <div class="section-meta">注：Orca 仅允许你在原生对话/Item 卡片中提交拍板；点击上方按钮将直接切到对应 Bot 对话。</div>
+        </div>
+      `
+    }
+
+    return `
+      <div class="drawer-block ${isNeeds ? 'decision-panel' : ''}">
+        <div class="drawer-block-label" style="color:var(--neon-needs);">🟡 待你确认 / 拍板说明</div>
+        <div class="drawer-text" style="color:var(--neon-needs);">${esc(node.questionText)}</div>
+        <div class="drawer-actions">
+          <button
+            type="button"
+            class="action-btn needs-cta"
+            data-action="open-item-chat"
+            data-bot="${esc(node.botName)}"
+            data-chat="${esc(node.chatId || '')}"
+            data-node="${node.number}"
+          >💬 前往 Bot 对话拍板</button>
+        </div>
+      </div>
     `
   }
 
@@ -920,14 +1278,31 @@
                 <span class="item-num">Item #${node.number}</span>
                 <span class="state-pill ${meta.pillClass}">${meta.emoji} ${meta.label}</span>
                 <span class="mini-chip">L${node.layer}</span>
-                ${node.chatTitle ? `<span class="mini-chip">窗口: ${esc(node.chatTitle)}</span>` : ''}
-                <span class="mini-chip">Bot: ${esc(node.botName)}</span>
+                ${
+                  node.chatTitle
+                    ? `<button type="button" class="mini-chip clickable-chip" data-action="open-item-chat" data-bot="${esc(node.botName)}" data-chat="${esc(node.chatId || '')}" data-node="${node.number}" title="点击打开该任务所属对话窗口">💬 ${esc(node.chatTitle)}</button>`
+                    : ''
+                }
+                <button type="button" class="mini-chip clickable-chip" data-action="open-item-chat" data-bot="${esc(node.botName)}" data-chat="${esc(node.chatId || '')}" data-node="${node.number}" title="点击打开 Bot「${esc(node.botName)}」">🤖 ${esc(node.botName)}</button>
               </div>
               <div class="drawer-title">${esc(node.title)}</div>
             </div>
           </div>
-          <button type="button" class="drawer-close" data-action="close-drawer" title="关闭详情">×</button>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button
+              type="button"
+              class="action-btn ${node.dagStatus === 'needs_you' ? 'needs-cta' : ''}"
+              data-action="open-item-chat"
+              data-bot="${esc(node.botName)}"
+              data-chat="${esc(node.chatId || '')}"
+              data-node="${node.number}"
+              title="打开所属 Bot 工作区并聚焦该任务对话窗口"
+            >${node.dagStatus === 'needs_you' ? '💬 前往拍板' : '💬 打开对话'}</button>
+            <button type="button" class="drawer-close" data-action="close-drawer" title="关闭详情">×</button>
+          </div>
         </div>
+
+        ${renderDecisionPanel(node)}
 
         <div class="drawer-grid">
           <div class="drawer-block">
@@ -955,10 +1330,9 @@
         }
 
         ${
-          node.description || node.waitNote || node.questionText
+          node.description || node.waitNote
             ? `<div class="drawer-block">
                 <div class="drawer-block-label">背景 / 等待说明</div>
-                ${node.questionText ? `<div class="drawer-text" style="color:var(--neon-needs);">待确认：${esc(node.questionText)}</div>` : ''}
                 ${node.waitNote ? `<div class="drawer-text" style="color:var(--neon-waiting);">等待条件：${esc(node.waitNote)}</div>` : ''}
                 ${node.description ? `<div class="drawer-text">${esc(node.description)}</div>` : ''}
               </div>`
@@ -1027,6 +1401,79 @@
     return data.bots[0]
   }
 
+  function renderBoardNeedsYouList(items, opts) {
+    const emptyMsg = (opts && opts.emptyMessage) || '当前暂无「需要你 / 待你拍板」任务'
+    const showBotTag = !opts || opts.showBotTag !== false
+    if (!items || items.length === 0) {
+      return `<div class="empty-box" style="padding:12px;">✅ ${esc(emptyMsg)}</div>`
+    }
+    return `
+      <div class="board-list">
+        ${items
+          .map((item) => {
+            const nkey = `${item.botName}:${item.number}`
+            const isExpanded = state.boardExpandedNeedsItemKey === nkey
+            const summary = item.questionGist || item.questionText || item.description || ''
+            return `
+              <div class="board-needs-item ${isExpanded ? 'is-expanded' : ''}">
+                <div class="board-item">
+                  <div
+                    class="board-item-main clickable"
+                    role="button"
+                    tabindex="0"
+                    data-action="board-toggle-needs-detail"
+                    data-nkey="${esc(nkey)}"
+                    title="点击展开/收起拍板详情"
+                  >
+                    <div class="board-item-title">
+                      <span class="item-num">#${item.number}</span>
+                      ${showBotTag ? `<span class="mini-chip">🤖 ${esc(item.botName)}</span>` : ''}
+                      ${item.chatTitle ? `<span class="mini-chip">💬 ${esc(item.chatTitle)}</span>` : ''}
+                      <span>${esc(item.shortTitle || item.title)}</span>
+                    </div>
+                    ${summary ? `<div class="board-item-desc" style="color:var(--neon-needs);">${esc(summary.slice(0, 110))}</div>` : ''}
+                  </div>
+                  <div style="display:flex;gap:5px;flex-shrink:0;align-items:center;">
+                    <button
+                      type="button"
+                      class="action-btn needs-cta"
+                      data-action="open-item-chat"
+                      data-bot="${esc(item.botName)}"
+                      data-chat="${esc(item.chatId || '')}"
+                      data-node="${item.number}"
+                    >💬 去拍板</button>
+                    <button
+                      type="button"
+                      class="action-btn"
+                      data-action="jump-to-dag-node"
+                      data-bot="${esc(item.botName)}"
+                      data-node="${item.number}"
+                    >拓扑详情</button>
+                  </div>
+                </div>
+                ${
+                  isExpanded
+                    ? `<div class="board-needs-detail">
+                        ${renderDecisionPanel(item)}
+                        ${
+                          item.doneMeans
+                            ? `<div class="drawer-block">
+                                <div class="drawer-block-label">Done Means（验收标准）</div>
+                                <div class="drawer-text">${esc(item.doneMeans)}</div>
+                              </div>`
+                            : ''
+                        }
+                      </div>`
+                    : ''
+                }
+              </div>
+            `
+          })
+          .join('')}
+      </div>
+    `
+  }
+
   function renderBoardView() {
     if (state.boardLoading && !state.board) {
       return `
@@ -1050,6 +1497,7 @@
 
     const currentBot = resolveSelectedBoardBot(data)
     const globalWs = data.workerStats || { active: 0, finished: 0, total: 0 }
+    const allNeedsYou = getGlobalNeedsYouItems()
     const boardWorkerOverviewHtml = renderWorkerOverviewBar({
       scopeLabel: '全局 Worker',
       active: globalWs.active,
@@ -1062,16 +1510,40 @@
         <button type="button" class="subtab-btn ${state.boardTab === 'current' ? 'active' : ''}" data-action="board-tab" data-tab="current">🤖 当前 Bot</button>
         <button type="button" class="subtab-btn ${state.boardTab === 'sessions' ? 'active' : ''}" data-action="board-tab" data-tab="sessions">⚡ 会话分析 (${data.sessionStats ? data.sessionStats.total : 0})</button>
         <button type="button" class="subtab-btn ${state.boardTab === 'all' ? 'active' : ''}" data-action="board-tab" data-tab="all">🗂 全部 Bot (${data.bots.length})</button>
+        <button
+          type="button"
+          aria-pressed="${state.boardShowNeedsYou}"
+          class="capsule cap-needs board-needs-btn ${state.boardShowNeedsYou ? 'active' : ''}"
+          data-action="board-toggle-needs"
+          title="展开或收起所有需要你拍板的任务"
+        >
+          <span>🟡 需要你</span><span class="cap-count">${allNeedsYou.length}</span>
+        </button>
       </div>
     `
 
+    const globalNeedsPanelHtml = state.boardShowNeedsYou
+      ? `
+        <div class="board-card board-needs-panel">
+          <div class="board-row">
+            <div class="section-title">🟡 需要你 / 待你拍板 (${allNeedsYou.length})</div>
+            <button type="button" class="action-btn" data-action="board-toggle-needs">收起</button>
+          </div>
+          ${renderBoardNeedsYouList(allNeedsYou, {
+            showBotTag: true,
+            emptyMessage: '全部 Bot 当前暂无「需要你 / 待你拍板」任务'
+          })}
+        </div>
+      `
+      : ''
+
     let bodyHtml = ''
     if (state.boardTab === 'current') {
-      bodyHtml = renderBoardCurrentBot(data, currentBot)
+      bodyHtml = renderBoardCurrentBot(data, currentBot, allNeedsYou)
     } else if (state.boardTab === 'sessions') {
       bodyHtml = renderBoardSessions(data, currentBot)
     } else {
-      bodyHtml = renderBoardAllBots(data, currentBot)
+      bodyHtml = renderBoardAllBots(data, currentBot, allNeedsYou)
     }
 
     return `
@@ -1080,11 +1552,12 @@
       ${data.note ? `<div class="notice-bar warning"><span>${esc(data.note)}</span></div>` : ''}
       ${boardWorkerOverviewHtml}
       ${subtabsHtml}
+      ${globalNeedsPanelHtml}
       ${bodyHtml}
     `
   }
 
-  function renderBoardCurrentBot(data, bot) {
+  function renderBoardCurrentBot(data, bot, allNeedsYou) {
     if (!bot) {
       return `<div class="empty-box">未发现 Bot，创建 Bot 后即可在此自动切换对应看板。</div>`
     }
@@ -1092,6 +1565,9 @@
     const idle = (bot.projects || []).filter((w) => !isWorktreeActive(w))
     const uniqueRepos = new Set((bot.projects || []).map((w) => w.repo)).size
     const cfg = bot.config
+    const botNeeds = (allNeedsYou || []).filter((n) => n.botName === bot.name)
+    const otherBotNeedsCount = Math.max(0, (allNeedsYou || []).length - botNeeds.length)
+    const isBotNeedsOpen = Boolean(state.boardExpandedBotNeeds[bot.name])
     const botOptions = data.bots
       .map((b) => `<option value="${esc(b.name)}" ${b.name === bot.name ? 'selected' : ''}>${esc(b.name)}</option>`)
       .join('')
@@ -1127,6 +1603,16 @@
           </div>
         </div>
         <div class="stat-capsules">
+          <button
+            type="button"
+            aria-pressed="${isBotNeedsOpen}"
+            class="capsule cap-needs board-needs-btn ${isBotNeedsOpen ? 'active' : ''}"
+            data-action="board-toggle-bot-needs"
+            data-bot="${esc(bot.name)}"
+            title="点击展开/收起「${esc(bot.name)}」需要你拍板的任务"
+          >
+            <span>🟡 需要你</span><span class="cap-count">${botNeeds.length}</span>
+          </button>
           <span class="mini-chip ${bot.workerStats && bot.workerStats.active > 0 ? 'worker-live' : ''}" title="运行中 ${bot.workerStats ? bot.workerStats.active : 0} / 总 Worker ${bot.workerStats ? bot.workerStats.total : 0}（已结束 ${bot.workerStats ? bot.workerStats.finished : 0}）">⚙ Worker ${bot.workerStats ? bot.workerStats.active : 0}/${bot.workerStats ? bot.workerStats.total : 0}</span>
           <span class="mini-chip worker-live">${active.length} 活跃工作区</span>
           <span class="mini-chip">${uniqueRepos} 项目</span>
@@ -1138,6 +1624,25 @@
               : ''
           }
         </div>
+        ${
+          isBotNeedsOpen
+            ? `
+              <div class="board-needs-inline">
+                ${renderBoardNeedsYouList(botNeeds, {
+                  showBotTag: false,
+                  emptyMessage: `Bot「${bot.name}」当前暂无需要你拍板的任务`
+                })}
+                ${
+                  botNeeds.length === 0 && otherBotNeedsCount > 0
+                    ? `<div style="margin-top:6px;display:flex;justify-content:center;">
+                        <button type="button" class="action-btn needs-cta" data-action="board-open-all-needs">查看其他 Bot 的 ${otherBotNeedsCount} 项待拍板任务</button>
+                      </div>`
+                    : ''
+                }
+              </div>
+            `
+            : ''
+        }
       </div>
 
       <div class="board-card">
@@ -1190,7 +1695,7 @@
     `
   }
 
-  function renderBoardAllBots(data, currentBot) {
+  function renderBoardAllBots(data, currentBot, allNeedsYou) {
     const q = state.boardSearch.trim().toLowerCase()
     const matchWt = (w) =>
       !q ||
@@ -1203,12 +1708,36 @@
         const projects = (bot.projects || []).filter(matchWt)
         const canTakeover = currentBot && currentBot.name !== bot.name
         const bw = bot.workerStats || { active: 0, finished: 0, total: 0 }
+        const botNeeds = (allNeedsYou || []).filter((n) => n.botName === bot.name)
+        const isBotNeedsOpen = Boolean(state.boardExpandedBotNeeds[bot.name])
         return `
           <div class="board-card">
             <div class="board-row">
               <div class="section-title">🤖 ${esc(bot.name)} <span class="section-meta">(${projects.length} 工作区 · ⚙ ${bw.active}/${bw.total} Worker · ${bot.sessionStats ? bot.sessionStats.total : 0} 会话)</span></div>
-              ${bot.workspaceId ? `<button type="button" class="action-btn" data-action="open-workspace" data-workspace="${esc(bot.workspaceId)}">打开</button>` : ''}
+              <div style="display:flex;gap:6px;align-items:center;">
+                <button
+                  type="button"
+                  aria-pressed="${isBotNeedsOpen}"
+                  class="capsule cap-needs board-needs-btn ${isBotNeedsOpen ? 'active' : ''}"
+                  data-action="board-toggle-bot-needs"
+                  data-bot="${esc(bot.name)}"
+                  title="点击展开/收起「${esc(bot.name)}」需要你拍板的任务"
+                >
+                  <span>🟡 需要你</span><span class="cap-count">${botNeeds.length}</span>
+                </button>
+                ${bot.workspaceId ? `<button type="button" class="action-btn" data-action="open-workspace" data-workspace="${esc(bot.workspaceId)}">打开</button>` : ''}
+              </div>
             </div>
+            ${
+              isBotNeedsOpen
+                ? `<div class="board-needs-inline">
+                    ${renderBoardNeedsYouList(botNeeds, {
+                      showBotTag: false,
+                      emptyMessage: `Bot「${bot.name}」当前暂无需要你拍板的任务`
+                    })}
+                  </div>`
+                : ''
+            }
             <div class="board-list">
               ${
                 projects.length
@@ -1385,7 +1914,7 @@
       ? bots
           .map(
             (b) =>
-              `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)} (${b.openCount}项 · ${b.activeWorkerCount || 0}/${b.totalWorkerCount || 0}W)</option>`
+              `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)} (${b.openCount}项${b.needsYouCount ? ` · 🟡${b.needsYouCount}待拍板` : ''} · ${b.activeWorkerCount || 0}/${b.totalWorkerCount || 0}W)</option>`
           )
           .join('') + `<option value="all" ${selectedBot === 'all' ? 'selected' : ''}>全部 Bot</option>`
       : `<option value="">自动跟随</option>`
@@ -1438,8 +1967,8 @@
         ${state.view === 'dag' ? renderDagView() : renderBoardView()}
       </main>
       <footer class="cmd-footer">
-        <span>Bot DAG Command Deck · v0.5.1</span>
-        <span>${updatedAt ? `更新于 ${formatAgo(updatedAt)}前 · 15s 自动同步` : '实时连接 Orca Worker'}</span>
+        <span>Bot DAG Command Deck · v0.5.3</span>
+        <span class="cmd-footer-sync">${updatedAt ? `更新于 ${formatAgo(updatedAt)}前 · 15s 自动同步` : '实时连接 Orca Worker'}</span>
       </footer>
     `
   }
@@ -1465,19 +1994,146 @@
 
     if (action === 'refresh-all') {
       if (state.view === 'dag') void refreshDag(true)
-      else void refreshBoard()
+      else void refreshBoard(true)
       return
     }
 
     if (action === 'refresh-board') {
-      void refreshBoard()
+      void refreshBoard(true)
       return
     }
 
     if (action === 'filter-status') {
       const st = target.getAttribute('data-status') || 'all'
       state.statusFilter = state.statusFilter === st && st !== 'all' ? 'all' : st
+      state.dagActionNotice = null
+      state.dagActionError = null
       render()
+      return
+    }
+
+    if (action === 'switch-dag-bot') {
+      const nextBot = target.getAttribute('data-bot') || ''
+      if (nextBot) {
+        state.selectedBot = nextBot
+        state.selectedNodeNum = null
+        state.dagActionNotice = null
+        state.dagActionError = null
+        void refreshDag(true)
+      }
+      return
+    }
+
+    if (action === 'jump-to-dag-node') {
+      const targetBot = target.getAttribute('data-bot') || ''
+      const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
+      state.view = 'dag'
+      state.dagActionNotice = null
+      state.dagActionError = null
+      if (Number.isInteger(num)) {
+        state.selectedNodeNum = num
+      }
+      if (state.statusFilter !== 'all' && state.statusFilter !== 'needs_you') {
+        state.statusFilter = 'needs_you'
+      }
+      if (targetBot && targetBot !== state.selectedBot) {
+        state.selectedBot = targetBot
+        state.statusFilter = 'needs_you'
+        render()
+        void refreshDag(true)
+      } else {
+        render()
+        if (!state.dag) void refreshDag(false)
+      }
+      return
+    }
+
+    if (action === 'open-item-chat') {
+      const botName = target.getAttribute('data-bot') || ''
+      const chatId = target.getAttribute('data-chat') || ''
+      const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
+      await openItemInOrca(botName, chatId, num, null)
+      return
+    }
+
+    if (action === 'pick-decision') {
+      const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
+      const qIdx = Number.parseInt(target.getAttribute('data-qidx') || '', 10)
+      const opt = target.getAttribute('data-opt') || ''
+      const isMulti = target.getAttribute('data-multi') === '1'
+      if (!Number.isInteger(num) || !Number.isInteger(qIdx) || !opt) return
+      const key = `${num}:${qIdx}`
+      const allPool = [
+        ...((state.dag && state.dag.nodes) || []),
+        ...getGlobalNeedsYouItems()
+      ]
+      const node = allPool.find((n) => n.number === num)
+      const dec = node && Array.isArray(node.questionDecisions) ? node.questionDecisions[qIdx] : null
+      const current = Array.isArray(state.decisionPicks[key])
+        ? [...state.decisionPicks[key]]
+        : dec
+          ? getDecisionPicksForQuestion(node, qIdx, dec)
+          : []
+      if (isMulti) {
+        const exists = current.indexOf(opt)
+        if (exists >= 0) current.splice(exists, 1)
+        else current.push(opt)
+        state.decisionPicks[key] = current
+      } else {
+        state.decisionPicks[key] = [opt]
+      }
+      render()
+      return
+    }
+
+    if (action === 'copy-and-open-item') {
+      const botName = target.getAttribute('data-bot') || ''
+      const chatId = target.getAttribute('data-chat') || ''
+      const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
+      const allPool = [
+        ...((state.dag && state.dag.nodes) || []),
+        ...getGlobalNeedsYouItems()
+      ]
+      const node = allPool.find((n) => n.number === num)
+      const replyText = node ? buildDecisionReplyText(node) : ''
+      await openItemInOrca(botName, chatId, num, replyText)
+      return
+    }
+
+    if (action === 'dismiss-dag-notice') {
+      state.dagActionNotice = null
+      state.dagActionError = null
+      render()
+      return
+    }
+
+    if (action === 'board-toggle-needs') {
+      state.boardShowNeedsYou = !state.boardShowNeedsYou
+      render()
+      return
+    }
+
+    if (action === 'board-open-all-needs') {
+      state.boardShowNeedsYou = true
+      render()
+      return
+    }
+
+    if (action === 'board-toggle-bot-needs') {
+      const botName = target.getAttribute('data-bot') || ''
+      if (botName) {
+        state.boardExpandedBotNeeds[botName] = !state.boardExpandedBotNeeds[botName]
+        render()
+      }
+      return
+    }
+
+    if (action === 'board-toggle-needs-detail') {
+      const nkey = target.getAttribute('data-nkey') || ''
+      if (nkey) {
+        state.boardExpandedNeedsItemKey = state.boardExpandedNeedsItemKey === nkey ? null : nkey
+        render()
+      }
       return
     }
 
@@ -1729,10 +2385,19 @@
     }
   }
 
+  function handleKeyDown(ev) {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return
+    const target = ev.target && ev.target.closest ? ev.target.closest('[role="button"][data-action]') : null
+    if (!target) return
+    ev.preventDefault()
+    void handleClick({ target })
+  }
+
   function init() {
     const root = document.getElementById('app')
     if (root) {
       root.addEventListener('click', handleClick)
+      root.addEventListener('keydown', handleKeyDown)
       root.addEventListener('change', handleChangeOrInput)
       root.addEventListener('input', handleChangeOrInput)
     }
@@ -1740,14 +2405,26 @@
     if (window.orca && window.orca.plugin && typeof window.orca.plugin.on === 'function') {
       disposables.push(
         window.orca.plugin.on('board.updated', (snap) => {
+          const nextKey = snapshotDataSignature(snap)
           state.board = snap
-          if (state.view === 'board') render()
+          if (state.view === 'board' && nextKey !== lastBoardPayloadKey) {
+            lastBoardPayloadKey = nextKey
+            render()
+          } else if (state.view === 'board') {
+            updateFooterTimestampOnly(snap && snap.updatedAt)
+          }
         })
       )
       disposables.push(
         window.orca.plugin.on('dag.updated', (snap) => {
+          const nextKey = snapshotDataSignature(snap)
           state.dag = snap
-          if (state.view === 'dag') render()
+          if (state.view === 'dag' && nextKey !== lastDagPayloadKey) {
+            lastDagPayloadKey = nextKey
+            render()
+          } else if (state.view === 'dag') {
+            updateFooterTimestampOnly(snap && snap.updatedAt)
+          }
         })
       )
     }
