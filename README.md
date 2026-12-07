@@ -2,7 +2,12 @@
 
 Orca 右边侧栏常驻插件：**机器人任务拓扑工坊（Bot DAG Command Deck）** + **Bot 项目与会话看板**双视图一键切换。默认打开「🤖 拓扑工坊」，将实时 Orca Items 与活跃 Workers 渲染为动态 SVG 赛博小机器人与带电流脉冲连线的自动分层 DAG 拓扑图；一键切回「📋 看板列表」可无损使用原有 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 agy / claude / codex）** 接管、分类与 JSON 导出功能。
 
-## 功能（v0.5.0）
+## 功能（v0.5.1）
+
+### v0.5.1 更新要点
+
+- **修复 `board.get answered with a non-JSON value` 报错**：消除 `sanitizeBotConfig` 对可选字段写入 `undefined` 键的问题，新增递归严格 JSON 归一化 `toStrictJsonValue` 覆盖所有面板 RPC 响应与广播，并增强 `orca` CLI 输出的 ANSI/告警噪声容错与 `board.get`/`dag.get` 顶层防御性降级。
+- **补齐「运行中 / 总 Worker」全局与按 Bot 统计展示**：复用 `orca bot work list`（带 10s 轻量缓存与单 Bot 故障隔离），在「🤖 拓扑工坊」与「📋 看板列表」顶部总览条、副标题与 Bot 卡片中清晰区分展示运行中 Worker、已结束 Worker 与总 Worker 数（避免与 Item 数量混淆）。
 
 ### 0. 机器人任务拓扑工坊（Bot DAG Command Deck，默认主视图）
 

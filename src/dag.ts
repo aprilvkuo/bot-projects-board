@@ -7,7 +7,8 @@ import type {
   DagNodeStatus,
   DagRawItemStatus,
   DagSnapshot,
-  DagStats
+  DagStats,
+  WorkerStats
 } from './protocol'
 
 export interface CliBotItemLink {
@@ -132,6 +133,38 @@ export function isTerminalItemStatus(status: DagRawItemStatus): boolean {
 export function isActiveWorkerState(state: string | null | undefined): boolean {
   const s = (state || '').trim().toLowerCase()
   return s === 'working' || s === 'running' || s === 'active' || s === 'starting' || s === 'waiting'
+}
+
+export function emptyWorkerStats(): WorkerStats {
+  return { active: 0, finished: 0, total: 0 }
+}
+
+/**
+ * Summarizes raw CLI worker rows into deduplicated active / finished / total counts.
+ */
+export function summarizeWorkers(workers: readonly CliBotWorkRow[]): WorkerStats {
+  const byKey = new Map<string, boolean>()
+  for (let i = 0; i < workers.length; i += 1) {
+    const w = workers[i]
+    if (!w || typeof w !== 'object') continue
+    const key =
+      (typeof w.dispatchId === 'string' && w.dispatchId.trim()) ||
+      (typeof w.id === 'string' && w.id.trim()) ||
+      `row:${i}`
+    const isActive = isActiveWorkerState(w.state)
+    const prev = byKey.get(key)
+    if (prev === undefined) {
+      byKey.set(key, isActive)
+    } else if (isActive) {
+      byKey.set(key, true)
+    }
+  }
+  let active = 0
+  for (const isAct of byKey.values()) {
+    if (isAct) active += 1
+  }
+  const total = byKey.size
+  return { active, finished: Math.max(0, total - active), total }
 }
 
 function cleanText(raw: string | null | undefined, maxLen = MAX_STORED_TEXT_CHARS): string | null {
@@ -687,11 +720,33 @@ export function buildDagSnapshot(input: {
     done: 0,
     cancelled: 0,
     activeWorkers: 0,
+    finishedWorkers: 0,
+    totalWorkers: 0,
+    globalActiveWorkers: 0,
+    globalFinishedWorkers: 0,
+    globalTotalWorkers: 0,
     edgeCount: edges.length,
     cycleEdgeCount: cycleEdges.length
   }
 
-  const seenWorkingDispatches = new Set<string>()
+  // Track unique workers in the selected scope from canonical CLI `bot work list` rows.
+  // Only fall back to historical item-linked dispatches when CLI work list is empty,
+  // while still folding in any active item-linked worker so live activity is never missed.
+  const hasCliWorkers = input.workers.length > 0
+  const scopedWorkers = new Map<string, boolean>()
+  for (let i = 0; i < input.workers.length; i += 1) {
+    const w = input.workers[i]
+    if (!w || typeof w !== 'object') continue
+    const key =
+      (typeof w.dispatchId === 'string' && w.dispatchId.trim()) ||
+      (typeof w.id === 'string' && w.id.trim()) ||
+      `cli:${i}`
+    const isAct = isActiveWorkerState(w.state)
+    if (!scopedWorkers.has(key) || isAct) {
+      scopedWorkers.set(key, isAct)
+    }
+  }
+
   for (const n of nodes) {
     if (n.dagStatus === 'done') stats.done++
     else if (n.dagStatus === 'cancelled') stats.cancelled++
@@ -703,11 +758,40 @@ export function buildDagSnapshot(input: {
       else if (n.dagStatus === 'needs_you') stats.needsYou++
       else if (n.dagStatus === 'waiting') stats.waiting++
     }
-    for (const w of n.activeWorkers) {
-      seenWorkingDispatches.add(w.dispatchId)
+    for (const w of n.workers) {
+      if (!w.dispatchId) continue
+      const isAct = isActiveWorkerState(w.state)
+      if (!hasCliWorkers || isAct) {
+        if (!scopedWorkers.has(w.dispatchId) || isAct) {
+          scopedWorkers.set(w.dispatchId, isAct)
+        }
+      }
     }
   }
-  stats.activeWorkers = seenWorkingDispatches.size
+
+  let activeCount = 0
+  for (const isAct of scopedWorkers.values()) {
+    if (isAct) activeCount++
+  }
+  stats.activeWorkers = activeCount
+  stats.totalWorkers = scopedWorkers.size
+  stats.finishedWorkers = Math.max(0, stats.totalWorkers - stats.activeWorkers)
+
+  if (input.bots.length > 0) {
+    let gActive = 0
+    let gTotal = 0
+    for (const b of input.bots) {
+      gActive += Math.max(0, b.activeWorkerCount || 0)
+      gTotal += Math.max(0, b.totalWorkerCount || 0)
+    }
+    stats.globalActiveWorkers = Math.max(gActive, stats.activeWorkers)
+    stats.globalTotalWorkers = Math.max(gTotal, stats.totalWorkers, stats.globalActiveWorkers)
+    stats.globalFinishedWorkers = Math.max(0, stats.globalTotalWorkers - stats.globalActiveWorkers)
+  } else {
+    stats.globalActiveWorkers = stats.activeWorkers
+    stats.globalTotalWorkers = stats.totalWorkers
+    stats.globalFinishedWorkers = stats.finishedWorkers
+  }
 
   return {
     selectedBot: input.selectedBot,

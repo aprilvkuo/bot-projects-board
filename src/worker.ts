@@ -35,9 +35,16 @@ import type {
   TakeoverSessionOutput,
   TakeoverWorktreeInput,
   TakeoverWorktreeOutput,
+  WorkerStats,
   WorkspaceState
 } from './protocol'
-import { clearDagCaches, collectDagSnapshot } from './dag-collector'
+import { buildDagSnapshot, emptyWorkerStats } from './dag'
+import {
+  clearDagCaches,
+  collectAllBotsWorkerStats,
+  collectDagSnapshot,
+  parseJsonSafe
+} from './dag-collector'
 
 const execFileAsync = promisify(execFile)
 
@@ -195,6 +202,51 @@ const DEFAULT_BOOTSTRAP_WAIT_MS = 1500
 const MAX_SESSION_TEXT_CHARS = 400
 const MAX_POST_PAYLOAD_BYTES = 220 * 1024
 const MAX_RESPONSE_PAYLOAD_BYTES = 850 * 1024
+const WORKER_STATS_TIMEOUT_MS = 3500
+
+/**
+ * Deeply normalizes any JS value into a strict JSON-compatible value that satisfies
+ * Orca's PluginPanelBridge `z.json()` validation:
+ * - omits object keys whose value is `undefined`, `function`, or `symbol`
+ * - converts non-finite numbers (`NaN`, `Infinity`, `-Infinity`) to `null`
+ * - converts `undefined` / `function` / `symbol` array slots to `null`
+ * - converts `bigint` to string and `Date` to ISO string
+ * - safely breaks circular references by substituting `null`
+ */
+export function toStrictJsonValue<T>(value: T): T {
+  const seen = new WeakSet<object>()
+  const sanitize = (node: unknown): unknown => {
+    if (node === null) return null
+    const t = typeof node
+    if (t === 'string' || t === 'boolean') return node
+    if (t === 'number') return Number.isFinite(node) ? node : null
+    if (t === 'bigint') return String(node)
+    if (t === 'undefined' || t === 'function' || t === 'symbol') return null
+    if (node instanceof Date) {
+      return Number.isFinite(node.getTime()) ? node.toISOString() : null
+    }
+    if (typeof node === 'object') {
+      if (seen.has(node)) return null
+      seen.add(node)
+      try {
+        if (Array.isArray(node)) {
+          return node.map((item) => sanitize(item))
+        }
+        const out: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          const vt = typeof v
+          if (v === undefined || vt === 'function' || vt === 'symbol') continue
+          out[k] = sanitize(v)
+        }
+        return out
+      } finally {
+        seen.delete(node)
+      }
+    }
+    return null
+  }
+  return sanitize(value) as T
+}
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -527,13 +579,14 @@ export async function loadSessionMetaStore(filePath?: string): Promise<SessionMe
         const tags = Array.isArray(row.tags)
           ? [...new Set(row.tags.map((t) => String(t).trim()).filter(Boolean))]
           : undefined
-        sessions[key] = {
+        const entry: SessionUserMeta = {
           category: cleanOptionalText(row.category),
-          tags,
           note: cleanOptionalText(row.note),
           assignedBot: cleanOptionalText(row.assignedBot),
           updatedAt: cleanTimestamp(row.updatedAt) ?? Date.now()
         }
+        if (tags && tags.length > 0) entry.tags = tags
+        sessions[key] = entry
       }
     }
     const customCategories: SessionCategoryDef[] = []
@@ -596,13 +649,14 @@ export async function updateSessionMeta(
   if (!nextCategory && (!nextTags || nextTags.length === 0) && !nextNote && !nextAssignedBot) {
     delete store.sessions[key]
   } else {
-    store.sessions[key] = {
+    const entry: SessionUserMeta = {
       category: nextCategory,
-      tags: nextTags && nextTags.length > 0 ? nextTags : undefined,
       note: nextNote,
       assignedBot: nextAssignedBot,
       updatedAt: Date.now()
     }
+    if (nextTags && nextTags.length > 0) entry.tags = nextTags
+    store.sessions[key] = entry
   }
 
   if (nextCategory && input.customCategoryLabel?.trim()) {
@@ -850,11 +904,13 @@ export function snapshotStructuralFingerprint(snapshot: BoardSnapshot): string {
     externalDiscoveryEnabled: snapshot.externalDiscoveryEnabled,
     externalSessionCount: snapshot.externalSessionCount,
     categories: snapshot.categories.map((c) => `${c.id}:${c.label}:${c.tone}`),
+    workerStats: snapshot.workerStats ?? null,
     bots: snapshot.bots.map((b) => ({
       name: b.name,
       workspaceId: b.workspaceId,
       hostId: b.hostId,
       status: b.status,
+      workerStats: b.workerStats ?? null,
       projects: b.projects.map(summarizeWorktree),
       homeSessions: b.homeSessions.map((s) => `${s.id}:${s.state}:${s.category}`),
       configTitle: b.config?.title ?? null
@@ -892,11 +948,11 @@ export function sanitizeBotConfig(raw: unknown): BotBoardConfig | null {
       if (!m || typeof m !== 'object') continue
       const row = m as Record<string, unknown>
       if (typeof row.label !== 'string' || typeof row.value !== 'string') continue
-      const tone =
-        typeof row.tone === 'string' && VALID_TONES.has(row.tone as BoardTone)
-          ? (row.tone as BoardTone)
-          : undefined
-      metrics.push({ label: row.label, value: row.value, tone })
+      const metric: BotBoardMetric = { label: row.label, value: row.value }
+      if (typeof row.tone === 'string' && VALID_TONES.has(row.tone as BoardTone)) {
+        metric.tone = row.tone as BoardTone
+      }
+      metrics.push(metric)
     }
     if (metrics.length > 0) cfg.metrics = metrics
   }
@@ -912,26 +968,29 @@ export function sanitizeBotConfig(raw: unknown): BotBoardConfig | null {
         if (!it || typeof it !== 'object') continue
         const item = it as Record<string, unknown>
         if (typeof item.title !== 'string' || !item.title.trim()) continue
-        items.push({
-          title: item.title.trim(),
-          description: typeof item.description === 'string' ? item.description : undefined,
-          url: typeof item.url === 'string' && item.url.trim() ? item.url.trim() : undefined,
-          workspaceId:
-            typeof item.workspaceId === 'string' && item.workspaceId.trim()
-              ? item.workspaceId.trim()
-              : undefined,
-          icon:
-            typeof item.icon === 'string' &&
-            VALID_ICONS.has(item.icon as NonNullable<BotBoardItem['icon']>)
-              ? (item.icon as NonNullable<BotBoardItem['icon']>)
-              : undefined
-        })
+        const boardItem: BotBoardItem = { title: item.title.trim() }
+        if (typeof item.description === 'string') {
+          boardItem.description = item.description
+        }
+        if (typeof item.url === 'string' && item.url.trim()) {
+          boardItem.url = item.url.trim()
+        }
+        if (typeof item.workspaceId === 'string' && item.workspaceId.trim()) {
+          boardItem.workspaceId = item.workspaceId.trim()
+        }
+        if (
+          typeof item.icon === 'string' &&
+          VALID_ICONS.has(item.icon as NonNullable<BotBoardItem['icon']>)
+        ) {
+          boardItem.icon = item.icon as NonNullable<BotBoardItem['icon']>
+        }
+        items.push(boardItem)
       }
-      sections.push({
-        title: sec.title,
-        description: typeof sec.description === 'string' ? sec.description : undefined,
-        items
-      })
+      const section: BotBoardSection = { title: sec.title, items }
+      if (typeof sec.description === 'string') {
+        section.description = sec.description
+      }
+      sections.push(section)
     }
     if (sections.length > 0) cfg.sections = sections
   }
@@ -1005,6 +1064,7 @@ export function buildSnapshotFromCliRows(
         projects: [],
         homeSessions,
         sessionStats: emptySessionStats(),
+        workerStats: emptyWorkerStats(),
         config: configsByBot[botName] ?? null
       })
     } else if (homeSessions.length > 0) {
@@ -1070,6 +1130,7 @@ export function buildSnapshotFromCliRows(
           projects: [],
           homeSessions: [],
           sessionStats: emptySessionStats(),
+          workerStats: emptyWorkerStats(),
           config: configsByBot[ownerBot] ?? null
         }
         botsByName.set(ownerBot, group)
@@ -1105,6 +1166,7 @@ export function buildSnapshotFromCliRows(
     unassigned: sortedUnassigned,
     sessions: allSessions,
     sessionStats: computeSessionStats(allSessions),
+    workerStats: emptyWorkerStats(),
     categories: BUILTIN_SESSION_CATEGORIES.map((c) => ({ ...c })),
     externalDiscoveryEnabled: true,
     externalSessionCount: 0,
@@ -1145,6 +1207,7 @@ export function buildSnapshotFromHostOnly(
           projects: [],
           homeSessions: [],
           sessionStats: emptySessionStats(),
+          workerStats: emptyWorkerStats(),
           config: configsByBot[row.name] ?? null
         })
       }
@@ -1171,6 +1234,7 @@ export function buildSnapshotFromHostOnly(
     unassigned: sortWorktrees(unassigned),
     sessions: [],
     sessionStats: emptySessionStats(),
+    workerStats: emptyWorkerStats(),
     categories: BUILTIN_SESSION_CATEGORIES.map((c) => ({ ...c })),
     externalDiscoveryEnabled: true,
     externalSessionCount: 0,
@@ -2390,11 +2454,11 @@ async function listSavedEnvironments(
       env,
       killSignal: 'SIGKILL'
     })
-    const parsed = JSON.parse(stdout) as {
+    const parsed = parseJsonSafe(stdout) as {
       ok?: boolean
       result?: { environments?: SavedEnvironmentRow[] }
-    }
-    const list = Array.isArray(parsed.result?.environments) ? parsed.result.environments : []
+    } | null
+    const list = Array.isArray(parsed?.result?.environments) ? parsed.result.environments : []
     const out: { id: string; label: string }[] = []
     const seen = new Set<string>()
     for (const item of list) {
@@ -2431,10 +2495,13 @@ async function querySingleEnvWorktrees(
       env,
       killSignal: 'SIGKILL'
     })
-    const parsed = JSON.parse(stdout) as {
+    const parsed = parseJsonSafe(stdout) as {
       ok?: boolean
       result?: { worktrees?: CliWorktreeRow[] }
       error?: { message?: string }
+    } | null
+    if (!parsed) {
+      return { error: 'orca worktree ps returned non-JSON output' }
     }
     if (parsed.ok === false) {
       return { error: parsed.error?.message || 'orca worktree ps returned an error' }
@@ -2558,13 +2625,9 @@ async function runOrcaCliJson(
       env,
       killSignal: 'SIGKILL'
     })
-    try {
-      const parsed = JSON.parse(stdout) as { ok?: boolean; error?: { message?: string } }
-      if (parsed && parsed.ok === false) {
-        return { ok: false, error: parsed.error?.message || `orca ${args[0]} failed` }
-      }
-    } catch {
-      // non-JSON stdout still ok if exit code 0
+    const parsed = parseJsonSafe(stdout) as { ok?: boolean; error?: { message?: string } } | null
+    if (parsed && parsed.ok === false) {
+      return { ok: false, error: parsed.error?.message || `orca ${args[0]} failed` }
     }
     return { ok: true, stdout }
   } catch (err) {
@@ -2633,18 +2696,32 @@ export async function collectBoardSnapshot(
     ...deps.externalDirs
   }
 
-  const [hostRows, focused, cliResult, metaStore, discoveredExternal] = await Promise.all([
-    loadHostWorkspaces(orca),
-    loadFocusedContext(orca),
-    queryCliWorktrees(settings.orcaCliPath, settings.environment, runner),
-    loadSessionMetaStore(deps.sessionMetaPath),
-    discoverExternalSessions({
-      enabled: settings.discoverExternalSessions,
-      maxPerProvider: settings.maxExternalSessions,
-      dirs: externalDirs,
-      useCache: !deps.skipExternalCache && !deps.externalDirs
-    })
-  ])
+  const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
+  const cliEnv = buildCliEnv()
+
+  const [hostRows, focused, cliResult, metaStore, discoveredExternal, workerStatsAgg] =
+    await Promise.all([
+      loadHostWorkspaces(orca),
+      loadFocusedContext(orca),
+      queryCliWorktrees(settings.orcaCliPath, settings.environment, runner),
+      loadSessionMetaStore(deps.sessionMetaPath),
+      discoverExternalSessions({
+        enabled: settings.discoverExternalSessions,
+        maxPerProvider: settings.maxExternalSessions,
+        dirs: externalDirs,
+        useCache: !deps.skipExternalCache && !deps.externalDirs
+      }),
+      withTimeout(
+        collectAllBotsWorkerStats({
+          orcaBin,
+          env: cliEnv,
+          runner,
+          timeoutMs: WORKER_STATS_TIMEOUT_MS
+        }).catch(() => ({ total: emptyWorkerStats(), byBot: {} as Record<string, WorkerStats> })),
+        WORKER_STATS_TIMEOUT_MS,
+        { total: emptyWorkerStats(), byBot: {} as Record<string, WorkerStats> }
+      )
+    ])
 
   const hostById = new Map<string, HostWorkspaceRow>(hostRows.map((w) => [w.id, w]))
   const warnings = [botCfgWarning, catWarning, dirsWarning].filter(Boolean) as string[]
@@ -2672,6 +2749,11 @@ export async function collectBoardSnapshot(
       warnings.join('；')
     )
   }
+
+  for (const bot of snapshot.bots) {
+    bot.workerStats = workerStatsAgg.byBot[bot.name] ?? emptyWorkerStats()
+  }
+  snapshot.workerStats = workerStatsAgg.total
 
   await enrichLocalBotConfigs(snapshot.bots)
   return enrichSnapshotWithExternalAndClassification(
@@ -2705,13 +2787,14 @@ export function fitSnapshotForTransport(
   snapshot: BoardSnapshot,
   maxBytes = MAX_POST_PAYLOAD_BYTES
 ): BoardSnapshot {
+  const sanitized = toStrictJsonValue(snapshot)
   const byteSize = (snap: BoardSnapshot): number => Buffer.byteLength(JSON.stringify(snap), 'utf8')
-  if (byteSize(snapshot) <= maxBytes) return snapshot
+  if (byteSize(sanitized) <= maxBytes) return sanitized
 
   // Pass 1: tighten prompt/lastAssistantMessage previews (keep titles & metadata intact)
   let trimmed: BoardSnapshot = {
-    ...snapshot,
-    bots: snapshot.bots.map((b) => ({
+    ...sanitized,
+    bots: sanitized.bots.map((b) => ({
       ...b,
       homeSessions: b.homeSessions.map((s) => trimSessionVerboseFields(s, 96)),
       projects: b.projects.map((p) => ({
@@ -2719,13 +2802,13 @@ export function fitSnapshotForTransport(
         sessions: p.sessions.map((s) => trimSessionVerboseFields(s, 96))
       }))
     })),
-    unassigned: snapshot.unassigned.map((w) => ({
+    unassigned: sanitized.unassigned.map((w) => ({
       ...w,
       sessions: w.sessions.map((s) => trimSessionVerboseFields(s, 96))
     })),
-    sessions: snapshot.sessions.map((s) => trimSessionVerboseFields(s, 96))
+    sessions: sanitized.sessions.map((s) => trimSessionVerboseFields(s, 96))
   }
-  if (byteSize(trimmed) <= maxBytes) return trimmed
+  if (byteSize(trimmed) <= maxBytes) return toStrictJsonValue(trimmed)
 
   // Pass 2: drop prompt/lastAssistantMessage bodies from embedded copies & keep concise top-level sessions
   trimmed = {
@@ -2744,7 +2827,7 @@ export function fitSnapshotForTransport(
     })),
     sessions: trimmed.sessions.map((s) => trimSessionVerboseFields(s, 0))
   }
-  if (byteSize(trimmed) <= maxBytes) return trimmed
+  if (byteSize(trimmed) <= maxBytes) return toStrictJsonValue(trimmed)
 
   // Pass 3: progressively trim oldest external sessions while preserving all live Orca sessions
   const orcaSessions = trimmed.sessions.filter((s) => s.source !== 'external')
@@ -2759,7 +2842,7 @@ export function fitSnapshotForTransport(
       sessionStats: computeSessionStats(nextSessions),
       externalSessionCount: keepExt
     }
-    if (byteSize(candidate) <= maxBytes) return candidate
+    if (byteSize(candidate) <= maxBytes) return toStrictJsonValue(candidate)
   }
 
   const orcaOnly: BoardSnapshot = {
@@ -2768,7 +2851,7 @@ export function fitSnapshotForTransport(
     sessionStats: computeSessionStats(orcaSessions),
     externalSessionCount: 0
   }
-  return orcaOnly
+  return toStrictJsonValue(orcaOnly)
 }
 
 export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = {}): void {
@@ -2795,7 +2878,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   let cachedAt = 0
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
 
-  log('worker activated (v0.5.0)')
+  log('worker activated (v0.5.1)')
 
   const runFullRefresh = (forceBroadcast: boolean): Promise<BoardSnapshot> => {
     if (inFlightRefresh) return inFlightRefresh
@@ -2854,73 +2937,100 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
 
   orca.panels.handle('board.get', async () => {
     const startedAt = Date.now()
-    // Warm path: return cached snapshot immediately and refresh in background if >1.5s old
-    if (cachedSnapshot) {
-      if (Date.now() - cachedAt > 1500) {
-        triggerBackgroundRefresh(false)
-      }
-      return cachedSnapshot
-    }
-
-    // Cold path: start full collect in background, wait at most bootstrapWaitMs,
-    // and fall back to instant host-only bootstrap snapshot if remote CLI / disk is slow.
-    const fullPromise = runFullRefresh(true)
-    // Prevent unhandled rejection if fullPromise fails after bootstrapWaitMs wins the race
-    fullPromise.catch((err) => {
-      log(`cold full refresh failed: ${err instanceof Error ? err.message : String(err)}`)
-    })
-    const FAST_SENTINEL = Symbol('fast-timeout')
-    let timer: ReturnType<typeof setTimeout> | null = null
     try {
-      const raced = await Promise.race([
-        fullPromise,
-        new Promise<typeof FAST_SENTINEL>((res) => {
-          timer = setTimeout(() => res(FAST_SENTINEL), bootstrapWaitMs)
-        })
-      ])
-      if (raced !== FAST_SENTINEL) {
-        return raced
+      // Warm path: return cached snapshot immediately and refresh in background if >1.5s old
+      if (cachedSnapshot) {
+        if (Date.now() - cachedAt > 1500) {
+          triggerBackgroundRefresh(false)
+        }
+        return toStrictJsonValue(cachedSnapshot)
       }
+
+      // Cold path: start full collect in background, wait at most bootstrapWaitMs,
+      // and fall back to instant host-only bootstrap snapshot if remote CLI / disk is slow.
+      const fullPromise = runFullRefresh(true)
+      // Prevent unhandled rejection if fullPromise fails after bootstrapWaitMs wins the race
+      fullPromise.catch((err) => {
+        log(`cold full refresh failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+      const FAST_SENTINEL = Symbol('fast-timeout')
+      let timer: ReturnType<typeof setTimeout> | null = null
+      try {
+        const raced = await Promise.race([
+          fullPromise,
+          new Promise<typeof FAST_SENTINEL>((res) => {
+            timer = setTimeout(() => res(FAST_SENTINEL), bootstrapWaitMs)
+          })
+        ])
+        if (raced !== FAST_SENTINEL) {
+          return toStrictJsonValue(raced)
+        }
+      } catch (err) {
+        log(
+          `cold board.get fell back to bootstrap after error: ${err instanceof Error ? err.message : String(err)}`
+        )
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+      const fast = fitSnapshotForTransport(
+        await collectFastBootstrapSnapshot(orca, deps),
+        MAX_RESPONSE_PAYLOAD_BYTES
+      )
+      log(
+        `board.get returned fast bootstrap in ${Date.now() - startedAt}ms (bots=${fast.bots.length})`
+      )
+      return fast
     } catch (err) {
-      log(`cold board.get fell back to bootstrap after error: ${err instanceof Error ? err.message : String(err)}`)
-    } finally {
-      if (timer) clearTimeout(timer)
+      const msg = err instanceof Error ? err.message : String(err)
+      log(`board.get defensive fallback triggered: ${msg}`)
+      return toStrictJsonValue(
+        buildSnapshotFromHostOnly([], true, null, {}, `看板加载遇到异常并已安全降级：${msg}`)
+      )
     }
-    const fast = fitSnapshotForTransport(
-      await collectFastBootstrapSnapshot(orca, deps),
-      MAX_RESPONSE_PAYLOAD_BYTES
-    )
-    log(`board.get returned fast bootstrap in ${Date.now() - startedAt}ms (bots=${fast.bots.length})`)
-    return fast
   })
 
   orca.panels.handle('dag.get', async (input?: DagGetInput): Promise<DagSnapshot> => {
     const startedAt = Date.now()
-    const settings = await readSettings(orca)
-    const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
-    const [hostWorkspaces, focusedContext] = await Promise.all([
-      loadHostWorkspaces(orca),
-      loadFocusedContext(orca)
-    ])
-    const hostSnap = buildSnapshotFromHostOnly(
-      hostWorkspaces,
-      settings.showUnassigned,
-      focusedContext,
-      {},
-      ''
-    )
-    const activeBotName = cachedSnapshot?.activeBotName ?? hostSnap.activeBotName ?? null
-    const dag = await collectDagSnapshot({
-      orcaBin,
-      env: buildCliEnv(),
-      runner,
-      activeBotName,
-      input
-    })
-    log(
-      `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, edges=${dag.stats.edgeCount})`
-    )
-    return dag
+    try {
+      const settings = await readSettings(orca)
+      const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
+      const [hostWorkspaces, focusedContext] = await Promise.all([
+        loadHostWorkspaces(orca),
+        loadFocusedContext(orca)
+      ])
+      const hostSnap = buildSnapshotFromHostOnly(
+        hostWorkspaces,
+        settings.showUnassigned,
+        focusedContext,
+        {},
+        ''
+      )
+      const activeBotName = cachedSnapshot?.activeBotName ?? hostSnap.activeBotName ?? null
+      const dag = await collectDagSnapshot({
+        orcaBin,
+        env: buildCliEnv(),
+        runner,
+        activeBotName,
+        input
+      })
+      log(
+        `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, workers=${dag.stats.activeWorkers}/${dag.stats.totalWorkers}, edges=${dag.stats.edgeCount})`
+      )
+      return toStrictJsonValue(dag)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      log(`dag.get defensive fallback triggered: ${msg}`)
+      return toStrictJsonValue(
+        buildDagSnapshot({
+          selectedBot: input?.botName || cachedSnapshot?.activeBotName || 'default',
+          activeBotName: cachedSnapshot?.activeBotName ?? null,
+          bots: [],
+          items: [],
+          workers: [],
+          note: `拓扑加载遇到异常并已安全降级：${msg}`
+        })
+      )
+    }
   })
 
   orca.panels.handle('board.open', async ({ workspaceId }) => {
@@ -2973,14 +3083,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         }
       }
       const nextSnap = await refreshAndBroadcast()
-      return {
+      return toStrictJsonValue({
         ok: true,
         command: cmdPreview,
         worktreeId: input.worktreeId,
         targetBotName: input.targetBotName,
         message: `已将工作区接管挂载到 Bot「${input.targetBotName}」`,
         snapshot: nextSnap
-      }
+      })
     }
   )
 
@@ -3058,14 +3168,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       notes.push(focusedTerminal ? '已聚焦会话终端' : '已打开对应工作区')
 
       const nextSnap = await refreshAndBroadcast()
-      return {
+      return toStrictJsonValue({
         ok: true,
         focusedTerminal,
         adoptedWorktree,
         sentHandoff,
         message: notes.join('；'),
         snapshot: nextSnap
-      }
+      })
     }
   )
 
@@ -3140,14 +3250,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       }
 
       const nextSnap = await refreshAndBroadcast()
-      return {
+      return toStrictJsonValue({
         ok: true,
         command: built.command,
         targetWorktreeId: picked.worktreeId,
         adoptedWorktree,
         message: `已在 Orca 中拉起 ${input.agentBucket} 接管终端（${built.title}）${adoptedWorktree && picked.botName ? `，并挂载到 ${picked.botName}` : ''}`,
         snapshot: nextSnap
-      }
+      })
     }
   )
 
@@ -3158,7 +3268,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         await updateSessionMeta(input, deps.sessionMetaPath)
         const nextSnap = await refreshAndBroadcast()
         const savedCategory = input.category ?? null
-        return {
+        return toStrictJsonValue({
           ok: true,
           sessionKey: input.sessionKey,
           category: savedCategory,
@@ -3167,7 +3277,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
               ? '已恢复自动分类'
               : `已更新会话分类为「${input.customCategoryLabel || savedCategory}」`,
           snapshot: nextSnap
-        }
+        })
       } catch (err) {
         return {
           ok: false,
