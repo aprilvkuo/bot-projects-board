@@ -21,6 +21,7 @@ import type {
   BotBoardMetric,
   BotBoardSection,
   BotGroup,
+  ChatStats,
   DagGetInput,
   DagNode,
   DagOpenItemInput,
@@ -41,6 +42,13 @@ import type {
   WorkerStats,
   WorkspaceState
 } from './protocol'
+import {
+  collectActiveChats,
+  emptyBotChatStats,
+  emptyChatStats,
+  scopeChatStatsForBot,
+  type HostApiForActiveChats
+} from './active-chats'
 import { buildDagSnapshot, emptyWorkerStats } from './dag'
 import {
   clearDagCaches,
@@ -85,6 +93,10 @@ export interface CliAgentRow {
     state?: string | null
     outcome?: string | null
     stateStartedAt?: number | null
+  } | null
+  activity?: {
+    title?: string | null
+    status?: string | null
   } | null
 }
 
@@ -925,6 +937,14 @@ export function snapshotStructuralFingerprint(snapshot: BoardSnapshot): string {
     externalSessionCount: snapshot.externalSessionCount,
     categories: snapshot.categories.map((c) => `${c.id}:${c.label}:${c.tone}`),
     workerStats: snapshot.workerStats ?? null,
+    chatStats: snapshot.chatStats
+      ? {
+          running: snapshot.chatStats.running,
+          items: snapshot.chatStats.items.map(
+            (c) => `${c.botId}:${c.sessionId || c.terminalId || c.title}:${c.state}`
+          )
+        }
+      : null,
     needsYouIds: (snapshot.needsYouItems || []).map((n) => `${n.botName}:${n.number}:${n.updatedAt ?? 0}`),
     bots: snapshot.bots.map((b) => ({
       name: b.name,
@@ -932,6 +952,7 @@ export function snapshotStructuralFingerprint(snapshot: BoardSnapshot): string {
       hostId: b.hostId,
       status: b.status,
       workerStats: b.workerStats ?? null,
+      runningChats: b.chatStats?.running ?? 0,
       needsYouCount: b.needsYouCount ?? 0,
       projects: b.projects.map(summarizeWorktree),
       homeSessions: b.homeSessions.map((s) => `${s.id}:${s.state}:${s.category}`),
@@ -1189,6 +1210,7 @@ export function buildSnapshotFromCliRows(
     sessions: allSessions,
     sessionStats: computeSessionStats(allSessions),
     workerStats: emptyWorkerStats(),
+    chatStats: emptyChatStats(),
     categories: BUILTIN_SESSION_CATEGORIES.map((c) => ({ ...c })),
     externalDiscoveryEnabled: true,
     externalSessionCount: 0,
@@ -1230,6 +1252,7 @@ export function buildSnapshotFromHostOnly(
           homeSessions: [],
           sessionStats: emptySessionStats(),
           workerStats: emptyWorkerStats(),
+          chatStats: emptyBotChatStats(),
           config: configsByBot[row.name] ?? null
         })
       }
@@ -1257,6 +1280,7 @@ export function buildSnapshotFromHostOnly(
     sessions: [],
     sessionStats: emptySessionStats(),
     workerStats: emptyWorkerStats(),
+    chatStats: emptyChatStats(),
     categories: BUILTIN_SESSION_CATEGORIES.map((c) => ({ ...c })),
     externalDiscoveryEnabled: true,
     externalSessionCount: 0,
@@ -2755,9 +2779,17 @@ export async function collectBoardSnapshot(
           env: cliEnv,
           runner,
           timeoutMs: WORKER_STATS_TIMEOUT_MS
-        }).catch(() => ({ total: emptyWorkerStats(), byBot: {} as Record<string, WorkerStats> })),
+        }).catch(() => ({
+          total: emptyWorkerStats(),
+          byBot: {} as Record<string, WorkerStats>,
+          allWorkers: [] as BotWorkerRecord[]
+        })),
         WORKER_STATS_TIMEOUT_MS,
-        { total: emptyWorkerStats(), byBot: {} as Record<string, WorkerStats> }
+        {
+          total: emptyWorkerStats(),
+          byBot: {} as Record<string, WorkerStats>,
+          allWorkers: [] as BotWorkerRecord[]
+        }
       )
     ])
 
@@ -2788,10 +2820,32 @@ export async function collectBoardSnapshot(
     )
   }
 
+  const workspaceBotMap = new Map<string, string>()
+  for (const bot of snapshot.bots) {
+    if (bot.workspaceId) workspaceBotMap.set(bot.workspaceId, bot.name)
+    for (const p of bot.projects) {
+      workspaceBotMap.set(p.id, bot.name)
+    }
+  }
+
+  const chatStats = await collectActiveChats({
+    host: orca.host as unknown as HostApiForActiveChats,
+    hostWorkspaces: hostRows,
+    cliWorktrees: 'rows' in cliResult ? cliResult.rows : undefined,
+    allWorkers: workerStatsAgg.allWorkers,
+    knownBotNames: snapshot.bots.map((b) => b.name),
+    workspaceBotMap,
+    orcaBin,
+    env: cliEnv,
+    runner
+  }).catch(() => emptyChatStats())
+
   for (const bot of snapshot.bots) {
     bot.workerStats = workerStatsAgg.byBot[bot.name] ?? emptyWorkerStats()
+    bot.chatStats = chatStats.byBot?.[bot.name] ?? emptyBotChatStats()
   }
   snapshot.workerStats = workerStatsAgg.total
+  snapshot.chatStats = chatStats
 
   await enrichLocalBotConfigs(snapshot.bots)
   return enrichSnapshotWithExternalAndClassification(
@@ -2934,6 +2988,43 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   let cachedAt = 0
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
   let latestGlobalDag: DagSnapshot | null = null
+  let latestGlobalChatStats: ChatStats | null = null
+  let cachedCliWorktrees: { rows: CliWorktreeRow[]; expiresAt: number } | null = null
+  const CLI_WORKTREES_CHAT_CACHE_TTL_MS = 8000
+
+  const loadCliWorktreesCached = async (
+    settings: WorkerSettings,
+    force = false
+  ): Promise<CliWorktreeRow[]> => {
+    if (!force && cachedCliWorktrees && cachedCliWorktrees.expiresAt > Date.now()) {
+      return cachedCliWorktrees.rows
+    }
+    try {
+      const res = await queryCliWorktrees(settings.orcaCliPath, settings.environment, runner)
+      if ('rows' in res) {
+        cachedCliWorktrees = {
+          rows: res.rows,
+          expiresAt: Date.now() + CLI_WORKTREES_CHAT_CACHE_TTL_MS
+        }
+        return res.rows
+      }
+    } catch {
+      // non-fatal fallback
+    }
+    return cachedCliWorktrees?.rows ?? []
+  }
+
+  const applyChatStatsToDag = (dag: DagSnapshot, globalChatStats: ChatStats): DagSnapshot => {
+    const scoped = scopeChatStatsForBot(globalChatStats, dag.selectedBot)
+    const globalRunning = scoped.globalRunning ?? globalChatStats.running
+    dag.chatStats = scoped
+    dag.stats.runningChats = scoped.running
+    dag.stats.globalRunningChats = globalRunning
+    for (const bot of dag.bots) {
+      bot.runningChatCount = globalChatStats.byBot?.[bot.name]?.running ?? 0
+    }
+    return dag
+  }
 
   const attachNeedsYouToBoard = (snapshot: BoardSnapshot): BoardSnapshot => {
     const needsItems: DagNode[] = (
@@ -2948,17 +3039,20 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     for (const item of needsItems) {
       byBot.set(item.botName, (byBot.get(item.botName) ?? 0) + 1)
     }
+    const effectiveChatStats = latestGlobalChatStats ?? snapshot.chatStats ?? emptyChatStats()
     return {
       ...snapshot,
       needsYouItems: needsItems,
+      chatStats: effectiveChatStats,
       bots: snapshot.bots.map((b) => ({
         ...b,
-        needsYouCount: byBot.get(b.name) ?? 0
+        needsYouCount: byBot.get(b.name) ?? 0,
+        chatStats: effectiveChatStats.byBot?.[b.name] ?? b.chatStats ?? emptyBotChatStats()
       }))
     }
   }
 
-  log('worker activated (v0.5.3)')
+  log('worker activated (v0.5.4)')
 
   const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
     if (disposed) return
@@ -2987,10 +3081,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   }
 
   const syncStatusBarFromCollected = async (
-    collected: { dag: DagSnapshot; allWorkers: BotWorkerRecord[] },
+    collected: { dag: DagSnapshot; allWorkers: BotWorkerRecord[]; chatStats?: ChatStats | null },
     enabled: boolean
   ): Promise<void> => {
     latestGlobalDag = collected.dag
+    if (collected.chatStats) {
+      latestGlobalChatStats = collected.chatStats
+    }
     if (cachedSnapshot) {
       const enriched = attachNeedsYouToBoard(cachedSnapshot)
       const fp = snapshotStructuralFingerprint(enriched)
@@ -3003,6 +3100,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     const payload = buildStatusBarPayload({
       dag: collected.dag,
       allWorkers: collected.allWorkers,
+      chatStats: collected.chatStats ?? collected.dag.chatStats ?? latestGlobalChatStats,
       visible: enabled,
       now: nowFn()
     })
@@ -3049,14 +3147,37 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         }
 
         const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
-        const collected = await collectStatusBarData({
+        const cliEnv = buildCliEnv()
+        const [collected, hostWorkspaces, cliRows] = await Promise.all([
+          collectStatusBarData({
+            orcaBin,
+            env: cliEnv,
+            runner,
+            activeBotName: cachedSnapshot?.activeBotName ?? null,
+            force
+          }),
+          loadHostWorkspaces(orca).catch(() => [] as HostWorkspaceRow[]),
+          loadCliWorktreesCached(settings, force)
+        ])
+        const workspaceBotMap = new Map<string, string>()
+        for (const bot of cachedSnapshot?.bots ?? []) {
+          if (bot.workspaceId) workspaceBotMap.set(bot.workspaceId, bot.name)
+          for (const p of bot.projects) workspaceBotMap.set(p.id, bot.name)
+        }
+        const chatStats = await collectActiveChats({
+          host: orca.host as unknown as HostApiForActiveChats,
+          hostWorkspaces,
+          cliWorktrees: cliRows,
+          allWorkers: collected.allWorkers,
+          knownBotNames: collected.dag.bots.map((b) => b.name),
+          workspaceBotMap,
           orcaBin,
-          env: buildCliEnv(),
+          env: cliEnv,
           runner,
-          activeBotName: cachedSnapshot?.activeBotName ?? null,
           force
-        })
-        await syncStatusBarFromCollected(collected, true)
+        }).catch(() => emptyChatStats())
+        applyChatStatsToDag(collected.dag, chatStats)
+        await syncStatusBarFromCollected({ ...collected, chatStats }, true)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         log(`statusBar refresh failed: ${msg}`)
@@ -3076,6 +3197,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     const startedAt = Date.now()
     const p = collectBoardSnapshot(orca, deps)
       .then((snapshot) => {
+        if (snapshot.chatStats) {
+          latestGlobalChatStats = snapshot.chatStats
+        }
         const fitted = fitSnapshotForTransport(
           attachNeedsYouToBoard(snapshot),
           MAX_RESPONSE_PAYLOAD_BYTES
@@ -3191,9 +3315,11 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     try {
       const settings = await readSettings(orca)
       const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
-      const [hostWorkspaces, focusedContext] = await Promise.all([
+      const cliEnv = buildCliEnv()
+      const [hostWorkspaces, focusedContext, cliRows] = await Promise.all([
         loadHostWorkspaces(orca),
-        loadFocusedContext(orca)
+        loadFocusedContext(orca),
+        loadCliWorktreesCached(settings, Boolean(input?.force))
       ])
       const hostSnap = buildSnapshotFromHostOnly(
         hostWorkspaces,
@@ -3205,18 +3331,39 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       const activeBotName = cachedSnapshot?.activeBotName ?? hostSnap.activeBotName ?? null
       const collected = await collectDagSnapshotWithWorkers({
         orcaBin,
-        env: buildCliEnv(),
+        env: cliEnv,
         runner,
         activeBotName,
         input
       })
+      const workspaceBotMap = new Map<string, string>()
+      for (const bot of cachedSnapshot?.bots ?? []) {
+        if (bot.workspaceId) workspaceBotMap.set(bot.workspaceId, bot.name)
+        for (const p of bot.projects) workspaceBotMap.set(p.id, bot.name)
+      }
+      const chatStats = await collectActiveChats({
+        host: orca.host as unknown as HostApiForActiveChats,
+        hostWorkspaces,
+        cliWorktrees: cliRows,
+        allWorkers: collected.allWorkers,
+        knownBotNames: collected.globalDag.bots.map((b) => b.name),
+        workspaceBotMap,
+        orcaBin,
+        env: cliEnv,
+        runner,
+        force: Boolean(input?.force)
+      }).catch(() => emptyChatStats())
+      applyChatStatsToDag(collected.dag, chatStats)
+      if (collected.globalDag !== collected.dag) {
+        applyChatStatsToDag(collected.globalDag, chatStats)
+      }
       const dag = collected.dag
       void syncStatusBarFromCollected(
-        { dag: collected.globalDag, allWorkers: collected.allWorkers },
+        { dag: collected.globalDag, allWorkers: collected.allWorkers, chatStats },
         settings.statusBar
       )
       log(
-        `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, workers=${dag.stats.activeWorkers}/${dag.stats.totalWorkers}, edges=${dag.stats.edgeCount})`
+        `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, workers=${dag.stats.activeWorkers}/${dag.stats.totalWorkers}, chats=${dag.stats.runningChats ?? 0}/${dag.stats.globalRunningChats ?? 0}, edges=${dag.stats.edgeCount})`
       )
       return toStrictJsonValue(dag)
     } catch (err) {
@@ -3245,6 +3392,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     async (input: DagOpenItemInput): Promise<DagOpenItemOutput> => {
       const botName = typeof input?.botName === 'string' ? input.botName.trim() : ''
       const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
+      const workspaceIdHint =
+        typeof input?.workspaceId === 'string' ? input.workspaceId.trim() : ''
+      const terminalId = typeof input?.terminalId === 'string' ? input.terminalId.trim() : ''
       const itemNumber = typeof input?.itemNumber === 'number' ? input.itemNumber : null
       let openedWorkspace = false
       let openedChat = false
@@ -3255,7 +3405,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
 
         // 1) Resolve and open the owning Bot home workspace first so its chats/items come into view
         let botWorkspaceId: string | null =
-          cachedSnapshot?.bots.find((b) => b.name === botName)?.workspaceId ?? null
+          workspaceIdHint ||
+          cachedSnapshot?.bots.find((b) => b.name === botName)?.workspaceId ||
+          null
         if (!botWorkspaceId && botName) {
           const [hostWorkspaces, focusedContext] = await Promise.all([
             loadHostWorkspaces(orca),
@@ -3280,7 +3432,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
           }
         }
 
-        // 2) Focus the specific item chat tab inside the bot when chatId is known
+        // 2) Focus the specific item / active chat tab inside the bot when chatId is known
         if (chatId && botName) {
           try {
             const { stdout } = await runner(
@@ -3294,6 +3446,18 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
             }
           } catch (err) {
             log(`dag.openItem bot chats open failed for ${botName}/${chatId}: ${err instanceof Error ? err.message : String(err)}`)
+          }
+        }
+
+        // 3) Fallback to terminal.focus when a terminalId / paneKey is provided and bot chat tab open didn't succeed
+        if (!openedChat && terminalId && typeof orca.host?.call === 'function' && (!orca.host.has || orca.host.has('terminal.focus'))) {
+          try {
+            const res = (await orca.host.call('terminal.focus', { terminalId })) as { focused?: boolean } | null
+            if (res?.focused) {
+              openedChat = true
+            }
+          } catch (err) {
+            log(`dag.openItem terminal.focus failed for ${terminalId}: ${err instanceof Error ? err.message : String(err)}`)
           }
         }
 

@@ -17,6 +17,7 @@
     layoutDirManual: false,
     selectedNodeNum: null,
     hoveredNodeNum: null,
+    dagShowActiveChats: false,
     dagActionNotice: null,
     dagActionError: null,
     decisionPicks: {}, // { "<nodeNum>:<qIdx>": string[] }
@@ -30,7 +31,9 @@
     boardSearch: '',
     boardShowIdle: false,
     boardShowNeedsYou: false,
+    boardShowActiveChats: false,
     boardExpandedBotNeeds: {}, // { "<botName>": boolean }
+    boardExpandedBotChats: {}, // { "<botName>": boolean }
     boardExpandedNeedsItemKey: null,
     // Sessions sub-view filters
     sessionScope: 'all', // 'all' | 'current'
@@ -502,8 +505,8 @@
     }
   }
 
-  async function openItemInOrca(botName, chatId, itemNumber, copiedText) {
-    if (!botName) return
+  async function openItemInOrca(botName, chatId, itemNumber, copiedText, extra) {
+    if (!botName && !(extra && extra.workspaceId)) return
     state.dagActionError = null
     state.boardError = null
     let copied = false
@@ -512,9 +515,11 @@
     }
     try {
       const res = await requestWorker('dag.openItem', {
-        botName,
+        botName: botName || '',
         chatId: chatId || null,
-        itemNumber: Number.isInteger(itemNumber) ? itemNumber : null
+        itemNumber: Number.isInteger(itemNumber) ? itemNumber : null,
+        workspaceId: (extra && extra.workspaceId) || null,
+        terminalId: (extra && extra.terminalId) || null
       })
       const prefix = copied ? '已复制所选答复 · ' : ''
       if (res && res.ok) {
@@ -532,6 +537,32 @@
       state.boardError = `跳转失败：${msg}`
     }
     render()
+  }
+
+  function getGlobalChatStats() {
+    const dagCs = state.dag && state.dag.chatStats ? state.dag.chatStats : null
+    const boardCs = state.board && state.board.chatStats ? state.board.chatStats : null
+    const dagTs = (state.dag && state.dag.updatedAt) || 0
+    const boardTs = (state.board && state.board.updatedAt) || 0
+    const primary = dagTs >= boardTs ? dagCs || boardCs : boardCs || dagCs
+    if (!primary) {
+      return { running: 0, items: [], globalRunning: 0, globalItems: [], byBot: {} }
+    }
+    const globalItems = Array.isArray(primary.globalItems)
+      ? primary.globalItems
+      : Array.isArray(primary.items)
+        ? primary.items
+        : []
+    const globalRunning = Number.isFinite(primary.globalRunning)
+      ? primary.globalRunning
+      : globalItems.length
+    return {
+      running: globalRunning,
+      items: globalItems,
+      globalRunning,
+      globalItems,
+      byBot: primary.byBot || {}
+    }
   }
 
   async function refreshDag(force) {
@@ -770,6 +801,28 @@
       Number.isFinite(stats.globalTotalWorkers) ? stats.globalTotalWorkers : totalWorkers
     )
 
+    const dagChatStats = dag.chatStats || {
+      running: Number(stats.runningChats) || 0,
+      items: [],
+      globalRunning: Number(stats.globalRunningChats) || 0,
+      globalItems: [],
+      byBot: {}
+    }
+    const scopedChatItems = Array.isArray(dagChatStats.items) ? dagChatStats.items : []
+    const globalChatItems = Array.isArray(dagChatStats.globalItems)
+      ? dagChatStats.globalItems
+      : scopedChatItems
+    const scopedChatRunning = Number.isFinite(dagChatStats.running)
+      ? dagChatStats.running
+      : scopedChatItems.length
+    const globalChatRunning = Number.isFinite(dagChatStats.globalRunning)
+      ? dagChatStats.globalRunning
+      : globalChatItems.length
+    const otherBotChatItems =
+      dag.selectedBot === 'all'
+        ? []
+        : globalChatItems.filter((c) => c.botId !== dag.selectedBot)
+
     const workerOverviewHtml = renderWorkerOverviewBar({
       scopeLabel: dag.selectedBot === 'all' ? '全部 Bot Worker' : `${dag.selectedBot} Worker`,
       active: activeWorkers,
@@ -777,7 +830,20 @@
       finished: finishedWorkers,
       globalActive: globalActiveWorkers,
       globalTotal: globalTotalWorkers,
-      showGlobal: dag.selectedBot !== 'all' && Array.isArray(dag.bots) && dag.bots.length > 1
+      showGlobal: dag.selectedBot !== 'all' && Array.isArray(dag.bots) && dag.bots.length > 1,
+      chatLabel: '运行中对话',
+      chatRunning: scopedChatRunning,
+      globalChatRunning,
+      showGlobalChatHint: dag.selectedBot !== 'all' && globalChatRunning > scopedChatRunning,
+      chatsOpen: Boolean(state.dagShowActiveChats),
+      toggleChatsAction: 'dag-toggle-active-chats',
+      chatItems: scopedChatItems,
+      otherBotChatItems,
+      showBotTagInChats: dag.selectedBot === 'all',
+      emptyChatsMessage:
+        dag.selectedBot === 'all'
+          ? '当前暂无运行中的 Bot 对话窗口'
+          : `Bot「${dag.selectedBot}」当前暂无运行中的对话窗口`
     })
 
     const blockedTotal = (stats.blocked || 0) + (stats.waiting || 0)
@@ -1351,6 +1417,80 @@
     `
   }
 
+  function renderActiveChatsRows(items, opts) {
+    const showBotTag = !opts || opts.showBotTag !== false
+    if (!items || items.length === 0) return ''
+    return `
+      <div class="active-chats-list">
+        ${items
+          .map((chat) => {
+            const elapsed = chat.stateStartedAt ? formatAgo(chat.stateStartedAt) : ''
+            return `
+              <button
+                type="button"
+                class="active-chat-row"
+                data-action="open-active-chat"
+                data-bot="${esc(chat.botId || '')}"
+                data-workspace="${esc(chat.workspaceId || '')}"
+                data-session="${esc(chat.sessionId || '')}"
+                data-terminal="${esc(chat.terminalId || '')}"
+                title="点击跳转到 ${esc(chat.botId)} 工作区并聚焦「${esc(chat.title)}」对话"
+              >
+                <span class="chat-row-dot" aria-hidden="true"></span>
+                <span class="active-chat-main">
+                  <span class="active-chat-title">
+                    ${showBotTag ? `<span class="mini-chip chat-bot-chip">${esc(chat.botId)}</span>` : ''}
+                    <span class="active-chat-name">${esc(chat.title || '未命名对话')}</span>
+                  </span>
+                  <span class="active-chat-meta">
+                    ${chat.agent ? `<span class="mini-chip">${esc(chat.agent)}</span>` : ''}
+                    ${elapsed ? `<span>已运行 ${esc(elapsed)}</span>` : '<span>运行中</span>'}
+                  </span>
+                </span>
+                <span class="active-chat-jump" aria-hidden="true">跳转 →</span>
+              </button>
+            `
+          })
+          .join('')}
+      </div>
+    `
+  }
+
+  function renderActiveChatsPanel(opts) {
+    const items = Array.isArray(opts.items) ? opts.items : []
+    const otherItems = Array.isArray(opts.otherItems) ? opts.otherItems : []
+    const closeAction = opts.closeAction || ''
+    const title = opts.title || `💬 运行中对话窗口 (${items.length})`
+    const emptyMsg = opts.emptyMessage || '当前暂无运行中的对话窗口'
+    return `
+      <div class="active-chats-panel" role="region" aria-label="运行中对话窗口列表">
+        <div class="active-chats-panel-head">
+          <span class="active-chats-panel-title">${esc(title)}</span>
+          ${
+            closeAction
+              ? `<button type="button" class="action-btn" data-action="${esc(closeAction)}">收起</button>`
+              : ''
+          }
+        </div>
+        ${
+          items.length > 0
+            ? renderActiveChatsRows(items, { showBotTag: opts.showBotTag !== false })
+            : `<div class="section-meta" style="padding:4px 2px;">✅ ${esc(emptyMsg)}</div>`
+        }
+        ${
+          otherItems.length > 0
+            ? `
+              <div class="active-chats-other-block">
+                <div class="active-chats-subhead">其他 Bot 运行中对话 (${otherItems.length})</div>
+                ${renderActiveChatsRows(otherItems, { showBotTag: true })}
+              </div>
+            `
+            : ''
+        }
+      </div>
+    `
+  }
+
   function renderWorkerOverviewBar(opts) {
     const active = Number(opts.active) || 0
     const total = Math.max(active, Number(opts.total) || 0)
@@ -1360,21 +1500,64 @@
     const showGlobal = Boolean(opts.showGlobal)
     const gActive = Number(opts.globalActive) || 0
     const gTotal = Math.max(gActive, Number(opts.globalTotal) || 0)
+
+    const chatRunning = Number(opts.chatRunning) || 0
+    const globalChatRunning = Number.isFinite(opts.globalChatRunning)
+      ? Number(opts.globalChatRunning)
+      : chatRunning
+    const chatLabel = opts.chatLabel || '运行中对话'
+    const chatsOpen = Boolean(opts.chatsOpen)
+    const toggleChatsAction = opts.toggleChatsAction || ''
+    const showGlobalChatHint = Boolean(opts.showGlobalChatHint) && globalChatRunning > chatRunning
+    const chatPillLive = chatRunning > 0 || (showGlobalChatHint && globalChatRunning > 0)
+    const chatTooltip =
+      chatRunning > 0
+        ? `当前有 ${chatRunning} 个对话窗口正在运行（与后台 Worker 已严格去重），点击展开并一键跳转`
+        : showGlobalChatHint
+          ? `当前 Bot 暂无运行中对话（全局共 ${globalChatRunning} 个运行中对话），点击查看`
+          : '当前无运行中对话窗口，点击展开详情'
+
+    const chatsPanelHtml = chatsOpen
+      ? renderActiveChatsPanel({
+          title: `💬 ${chatLabel} (${chatRunning})`,
+          items: opts.chatItems || [],
+          otherItems: opts.otherBotChatItems || [],
+          showBotTag: opts.showBotTagInChats !== false,
+          closeAction: toggleChatsAction,
+          emptyMessage: opts.emptyChatsMessage
+        })
+      : ''
+
     return `
-      <div class="worker-overview-strip" role="region" aria-label="Worker 统计总览">
-        <div class="worker-overview-main">
-          <span class="worker-overview-title">⚙ ${esc(opts.scopeLabel || 'Worker 统计')}</span>
-          <span class="worker-metric-pill ${active > 0 ? 'is-live' : ''}">
-            <span class="worker-metric-dot"></span>
-            <span>运行中 <strong>${active}</strong> / 总 Worker <strong>${total}</strong></span>
-          </span>
-          <span class="worker-metric-sub">已结束 ${finished}</span>
+      <div class="worker-overview-wrap">
+        <div class="worker-overview-strip" role="region" aria-label="Worker 与运行中对话统计总览">
+          <div class="worker-overview-main">
+            <span class="worker-overview-title">⚙ ${esc(opts.scopeLabel || 'Worker 统计')}</span>
+            <span class="worker-metric-pill ${active > 0 ? 'is-live' : ''}">
+              <span class="worker-metric-dot"></span>
+              <span>运行中 <strong>${active}</strong> / 总 Worker <strong>${total}</strong></span>
+            </span>
+            <button
+              type="button"
+              aria-pressed="${chatsOpen}"
+              class="chat-metric-pill ${chatPillLive ? 'is-live' : ''} ${chatsOpen ? 'is-open' : ''}"
+              data-action="${esc(toggleChatsAction)}"
+              title="${esc(chatTooltip)}"
+            >
+              <span class="chat-metric-dot"></span>
+              <span>💬 ${esc(chatLabel)} <strong>${chatRunning}</strong></span>
+              ${showGlobalChatHint ? `<span class="chat-global-hint">全局 ${globalChatRunning}</span>` : ''}
+              <span class="chat-caret" aria-hidden="true">${chatsOpen ? '▴' : '▾'}</span>
+            </button>
+            <span class="worker-metric-sub">已结束 ${finished}</span>
+          </div>
+          ${
+            showGlobal
+              ? `<div class="worker-overview-global" title="全部 Bot 汇总运行中 / 总 Worker 数与活跃对话数">全部 Bot <strong>${gActive}</strong>/${gTotal}W · 💬<strong>${globalChatRunning}</strong></div>`
+              : ''
+          }
         </div>
-        ${
-          showGlobal
-            ? `<div class="worker-overview-global" title="全部 Bot 汇总运行中 / 总 Worker 数">全部 Bot <strong>${gActive}</strong> / <strong>${gTotal}</strong></div>`
-            : ''
-        }
+        ${chatsPanelHtml}
       </div>
     `
   }
@@ -1497,13 +1680,33 @@
 
     const currentBot = resolveSelectedBoardBot(data)
     const globalWs = data.workerStats || { active: 0, finished: 0, total: 0 }
+    const globalCs = data.chatStats || getGlobalChatStats()
+    const globalChatItems = Array.isArray(globalCs.globalItems)
+      ? globalCs.globalItems
+      : Array.isArray(globalCs.items)
+        ? globalCs.items
+        : []
+    const globalChatRunning = Number.isFinite(globalCs.globalRunning)
+      ? globalCs.globalRunning
+      : Number.isFinite(globalCs.running)
+        ? globalCs.running
+        : globalChatItems.length
     const allNeedsYou = getGlobalNeedsYouItems()
     const boardWorkerOverviewHtml = renderWorkerOverviewBar({
       scopeLabel: '全局 Worker',
       active: globalWs.active,
       total: globalWs.total,
       finished: globalWs.finished,
-      showGlobal: false
+      showGlobal: false,
+      chatLabel: '对话运行中',
+      chatRunning: globalChatRunning,
+      globalChatRunning,
+      showGlobalChatHint: false,
+      chatsOpen: Boolean(state.boardShowActiveChats),
+      toggleChatsAction: 'board-toggle-active-chats',
+      chatItems: globalChatItems,
+      showBotTagInChats: true,
+      emptyChatsMessage: '全部 Bot 当前暂无运行中的对话窗口'
     })
     const subtabsHtml = `
       <div class="board-subtabs">
@@ -1568,6 +1771,17 @@
     const botNeeds = (allNeedsYou || []).filter((n) => n.botName === bot.name)
     const otherBotNeedsCount = Math.max(0, (allNeedsYou || []).length - botNeeds.length)
     const isBotNeedsOpen = Boolean(state.boardExpandedBotNeeds[bot.name])
+    const botChatStats =
+      bot.chatStats ||
+      (data.chatStats && data.chatStats.byBot && data.chatStats.byBot[bot.name]) || {
+        running: 0,
+        items: []
+      }
+    const botChatItems = Array.isArray(botChatStats.items) ? botChatStats.items : []
+    const botChatRunning = Number.isFinite(botChatStats.running)
+      ? botChatStats.running
+      : botChatItems.length
+    const isBotChatsOpen = Boolean(state.boardExpandedBotChats[bot.name])
     const botOptions = data.bots
       .map((b) => `<option value="${esc(b.name)}" ${b.name === bot.name ? 'selected' : ''}>${esc(b.name)}</option>`)
       .join('')
@@ -1614,6 +1828,16 @@
             <span>🟡 需要你</span><span class="cap-count">${botNeeds.length}</span>
           </button>
           <span class="mini-chip ${bot.workerStats && bot.workerStats.active > 0 ? 'worker-live' : ''}" title="运行中 ${bot.workerStats ? bot.workerStats.active : 0} / 总 Worker ${bot.workerStats ? bot.workerStats.total : 0}（已结束 ${bot.workerStats ? bot.workerStats.finished : 0}）">⚙ Worker ${bot.workerStats ? bot.workerStats.active : 0}/${bot.workerStats ? bot.workerStats.total : 0}</span>
+          <button
+            type="button"
+            aria-pressed="${isBotChatsOpen}"
+            class="capsule cap-chats board-chats-btn ${botChatRunning > 0 ? 'is-live' : ''} ${isBotChatsOpen ? 'active' : ''}"
+            data-action="board-toggle-bot-chats"
+            data-bot="${esc(bot.name)}"
+            title="点击展开/收起「${esc(bot.name)}」运行中对话窗口（与 Worker 去重）"
+          >
+            <span>💬 对话运行中</span><span class="cap-count">${botChatRunning}</span>
+          </button>
           <span class="mini-chip worker-live">${active.length} 活跃工作区</span>
           <span class="mini-chip">${uniqueRepos} 项目</span>
           <span class="mini-chip">${idle.length} 空闲</span>
@@ -1624,6 +1848,19 @@
               : ''
           }
         </div>
+        ${
+          isBotChatsOpen
+            ? `
+              <div class="board-chats-inline">
+                ${
+                  botChatItems.length > 0
+                    ? renderActiveChatsRows(botChatItems, { showBotTag: false })
+                    : `<div class="section-meta" style="padding:4px 2px;">✅ Bot「${esc(bot.name)}」当前暂无运行中的对话窗口</div>`
+                }
+              </div>
+            `
+            : ''
+        }
         ${
           isBotNeedsOpen
             ? `
@@ -1708,13 +1945,32 @@
         const projects = (bot.projects || []).filter(matchWt)
         const canTakeover = currentBot && currentBot.name !== bot.name
         const bw = bot.workerStats || { active: 0, finished: 0, total: 0 }
+        const bc =
+          bot.chatStats ||
+          (data.chatStats && data.chatStats.byBot && data.chatStats.byBot[bot.name]) || {
+            running: 0,
+            items: []
+          }
+        const bcItems = Array.isArray(bc.items) ? bc.items : []
+        const bcRunning = Number.isFinite(bc.running) ? bc.running : bcItems.length
+        const isBotChatsOpen = Boolean(state.boardExpandedBotChats[bot.name])
         const botNeeds = (allNeedsYou || []).filter((n) => n.botName === bot.name)
         const isBotNeedsOpen = Boolean(state.boardExpandedBotNeeds[bot.name])
         return `
           <div class="board-card">
             <div class="board-row">
-              <div class="section-title">🤖 ${esc(bot.name)} <span class="section-meta">(${projects.length} 工作区 · ⚙ ${bw.active}/${bw.total} Worker · ${bot.sessionStats ? bot.sessionStats.total : 0} 会话)</span></div>
-              <div style="display:flex;gap:6px;align-items:center;">
+              <div class="section-title">🤖 ${esc(bot.name)} <span class="section-meta">(${projects.length} 工作区 · ⚙ ${bw.active}/${bw.total} Worker · 💬 ${bcRunning} 对话 · ${bot.sessionStats ? bot.sessionStats.total : 0} 会话)</span></div>
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <button
+                  type="button"
+                  aria-pressed="${isBotChatsOpen}"
+                  class="capsule cap-chats board-chats-btn ${bcRunning > 0 ? 'is-live' : ''} ${isBotChatsOpen ? 'active' : ''}"
+                  data-action="board-toggle-bot-chats"
+                  data-bot="${esc(bot.name)}"
+                  title="点击展开/收起「${esc(bot.name)}」运行中对话窗口"
+                >
+                  <span>💬 对话运行中</span><span class="cap-count">${bcRunning}</span>
+                </button>
                 <button
                   type="button"
                   aria-pressed="${isBotNeedsOpen}"
@@ -1728,6 +1984,17 @@
                 ${bot.workspaceId ? `<button type="button" class="action-btn" data-action="open-workspace" data-workspace="${esc(bot.workspaceId)}">打开</button>` : ''}
               </div>
             </div>
+            ${
+              isBotChatsOpen
+                ? `<div class="board-chats-inline">
+                    ${
+                      bcItems.length > 0
+                        ? renderActiveChatsRows(bcItems, { showBotTag: false })
+                        : `<div class="section-meta" style="padding:4px 2px;">✅ Bot「${esc(bot.name)}」当前暂无运行中的对话窗口</div>`
+                    }
+                  </div>`
+                : ''
+            }
             ${
               isBotNeedsOpen
                 ? `<div class="board-needs-inline">
@@ -1914,7 +2181,7 @@
       ? bots
           .map(
             (b) =>
-              `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)} (${b.openCount}项${b.needsYouCount ? ` · 🟡${b.needsYouCount}待拍板` : ''} · ${b.activeWorkerCount || 0}/${b.totalWorkerCount || 0}W)</option>`
+              `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)} (${b.openCount}项${b.needsYouCount ? ` · 🟡${b.needsYouCount}待拍板` : ''} · ${b.activeWorkerCount || 0}/${b.totalWorkerCount || 0}W${b.runningChatCount ? ` · 💬${b.runningChatCount}对话` : ''})</option>`
           )
           .join('') + `<option value="all" ${selectedBot === 'all' ? 'selected' : ''}>全部 Bot</option>`
       : `<option value="">自动跟随</option>`
@@ -1932,11 +2199,21 @@
     }
 
     const boardWs = state.board && state.board.workerStats
+    const dagChatCount =
+      dag && dag.chatStats && Number.isFinite(dag.chatStats.running)
+        ? dag.chatStats.running
+        : dag && dag.stats && Number.isFinite(dag.stats.runningChats)
+          ? dag.stats.runningChats
+          : 0
+    const boardChatCount =
+      state.board && state.board.chatStats && Number.isFinite(state.board.chatStats.running)
+        ? state.board.chatStats.running
+        : 0
     const subStatus =
       state.view === 'dag' && dag && dag.stats
-        ? `<span class="live-dot"></span><span>运行中 ${dag.stats.activeWorkers} / 总 Worker ${dag.stats.totalWorkers ?? dag.stats.activeWorkers} · ${visibleEdgeCount} ${state.showDone ? '总' : '活跃'}依赖边</span>`
+        ? `<span class="live-dot"></span><span>运行中 ${dag.stats.activeWorkers} / 总 Worker ${dag.stats.totalWorkers ?? dag.stats.activeWorkers} · 💬 ${dagChatCount} 对话 · ${visibleEdgeCount} ${state.showDone ? '总' : '活跃'}依赖边</span>`
         : state.view === 'board' && state.board
-          ? `<span class="live-dot"></span><span>运行中 ${boardWs ? boardWs.active : 0} / 总 Worker ${boardWs ? boardWs.total : 0} · ${state.board.bots.length} Bot</span>`
+          ? `<span class="live-dot"></span><span>运行中 ${boardWs ? boardWs.active : 0} / 总 Worker ${boardWs ? boardWs.total : 0} · 💬 ${boardChatCount} 对话 · ${state.board.bots.length} Bot</span>`
           : `<span class="live-dot"></span><span>Bot 工作区与会话看板</span>`
 
     root.innerHTML = `
@@ -1967,7 +2244,7 @@
         ${state.view === 'dag' ? renderDagView() : renderBoardView()}
       </main>
       <footer class="cmd-footer">
-        <span>Bot DAG Command Deck · v0.5.3</span>
+        <span>Bot DAG Command Deck · v0.5.4</span>
         <span class="cmd-footer-sync">${updatedAt ? `更新于 ${formatAgo(updatedAt)}前 · 15s 自动同步` : '实时连接 Orca Worker'}</span>
       </footer>
     `
@@ -2104,6 +2381,36 @@
       state.dagActionNotice = null
       state.dagActionError = null
       render()
+      return
+    }
+
+    if (action === 'dag-toggle-active-chats') {
+      state.dagShowActiveChats = !state.dagShowActiveChats
+      render()
+      return
+    }
+
+    if (action === 'board-toggle-active-chats') {
+      state.boardShowActiveChats = !state.boardShowActiveChats
+      render()
+      return
+    }
+
+    if (action === 'board-toggle-bot-chats') {
+      const botName = target.getAttribute('data-bot') || ''
+      if (botName) {
+        state.boardExpandedBotChats[botName] = !state.boardExpandedBotChats[botName]
+        render()
+      }
+      return
+    }
+
+    if (action === 'open-active-chat') {
+      const botName = target.getAttribute('data-bot') || ''
+      const workspaceId = target.getAttribute('data-workspace') || ''
+      const sessionId = target.getAttribute('data-session') || ''
+      const terminalId = target.getAttribute('data-terminal') || ''
+      await openItemInOrca(botName, sessionId, null, null, { workspaceId, terminalId })
       return
     }
 

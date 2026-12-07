@@ -2,7 +2,21 @@
 
 Orca 右边侧栏常驻插件：**机器人任务拓扑工坊（Bot DAG Command Deck）** + **Bot 项目与会话看板**双视图一键切换。默认打开「🤖 拓扑工坊」，将实时 Orca Items 与活跃 Workers 渲染为动态 SVG 赛博小机器人与带电流脉冲连线的自动分层 DAG 拓扑图；一键切回「📋 看板列表」可无损使用原有 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 agy / claude / codex）** 接管、分类与 JSON 导出功能。
 
-## 功能（v0.5.3）
+## 功能（v0.5.4）
+
+### v0.5.4 更新要点
+
+- **新增「运行中对话窗口（Active Chats）」独立统计与展示（与后台 Worker 严格去重，零双算）**：
+  - **精准采集与防双算**：联合 Orca Host API（`workspace.list({ includeStatus: true })`、`agents.list({ workspaceId })`）与 `orca worktree ps` / `orca bot chats` / `orca bot work list`，识别正在执行的 Bot 对话标签页（如 `main`、`rsi`、`rsi2`、`bot看板`、`Qwen4 部署`、定时自动化会话等），并通过 `task` / `taskTitle` / Worker 派发前导语及 `orca bot work list` 交叉比对严格排除后台 Worker（且绝不误排协调者对话 `source.title`）。
+  - **底部状态栏清晰分列展示**：
+    - 同时运行：`运行 2W + 1对话`（后接卡点如 `· 2阻塞 · 6等待`）；
+    - 仅 Worker 运行：`运行 2W`；
+    - 仅对话运行（0W）：`运行 1对话`（保持活跃高亮 `success` 或按卡点升级 `warning`/`danger`，不再误报「全部空闲」）；
+    - 悬停 Tooltip 在 256 字符上限内独立呈现 `💬 对话(N): bot/标题` 与 `▶ 运行(MW): ...`。
+  - **双视图看板同步上线与一键直达**：
+    - 「🤖 拓扑工坊」顶部总览条新增脉冲高亮的 **「💬 运行中对话 Z」** 胶囊（支持跨 Bot 全局数提示），点击展开实时对话列表，点击单条对话直接切换至对应 Bot 工作区并聚焦该对话标签页；
+    - 「📋 看板列表」顶部总览栏、当前 Bot 卡片及全部 Bot 卡片同步展示全局与各 Bot 的 **「💬 对话运行中 Z」** 徽章与可点击跳转列表；
+    - `dag.get` 与 `board.get` 协议扩展 `chatStats` 字段并全量保持严格 JSON 归一化。
 
 ### v0.5.3 更新要点
 
