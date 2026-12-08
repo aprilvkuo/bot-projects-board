@@ -1,10 +1,16 @@
 import type { ActiveChatState, ActiveChatSummary, BotChatStats, ChatStats } from './protocol'
 import { isActiveWorkerState, type CliBotWorkRow } from './dag'
-import { parseJsonSafe, type DagCliRunner } from './dag-collector'
+import {
+  normalizeEnvironmentSelector,
+  parseJsonSafe,
+  withEnvironmentArgs,
+  type DagCliRunner
+} from './dag-collector'
 import type { BotWorkerRecord } from './status-bar'
 
 const BOT_CHATS_CACHE_TTL_MS = 15_000
 const BOT_CHATS_TIMEOUT_MS = 3000
+const REMOTE_BOT_CHATS_TIMEOUT_MS = 7000
 const AGENTS_LIST_TIMEOUT_MS = 2500
 
 const WORKER_PROMPT_PATTERNS = [
@@ -924,11 +930,13 @@ async function withSoftTimeout<T>(promise: Promise<T>, ms: number, fallback: T):
 export async function queryBotChatTitles(opts: {
   orcaBin: string
   botName: string
+  environment?: string | null
   env: NodeJS.ProcessEnv
   runner: DagCliRunner
   force?: boolean
 }): Promise<Map<string, string>> {
-  const cacheKey = `${opts.orcaBin}::${opts.botName}`
+  const envSel = normalizeEnvironmentSelector(opts.environment)
+  const cacheKey = `${opts.orcaBin}::${envSel ?? 'local'}::${opts.botName}`
   const cached = !opts.force ? botChatsCache.get(cacheKey) : undefined
   if (cached && cached.expiresAt > Date.now()) {
     return cached.titlesById
@@ -936,11 +944,12 @@ export async function queryBotChatTitles(opts: {
 
   const titlesById = new Map<string, string>()
   try {
-    const { stdout } = await opts.runner(
-      opts.orcaBin,
-      ['bot', 'chats', '--bot', opts.botName, '--json'],
-      { timeout: BOT_CHATS_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: opts.env }
-    )
+    const args = withEnvironmentArgs(['bot', 'chats', '--bot', opts.botName, '--json'], envSel)
+    const { stdout } = await opts.runner(opts.orcaBin, args, {
+      timeout: envSel ? REMOTE_BOT_CHATS_TIMEOUT_MS : BOT_CHATS_TIMEOUT_MS,
+      maxBuffer: 4 * 1024 * 1024,
+      env: opts.env
+    })
     const parsed = parseJsonSafe(stdout)
     const result = parsed?.result as
       | { chats?: Array<{ id?: string | null; title?: string | null }> }
@@ -983,6 +992,9 @@ export async function collectActiveChats(opts: {
   allWorkers: readonly BotWorkerRecord[]
   knownBotNames?: readonly string[]
   workspaceBotMap?: ReadonlyMap<string, string>
+  botEnvironmentMap?: ReadonlyMap<string, string | null>
+  botRawNameMap?: ReadonlyMap<string, string>
+  botHostLabelMap?: ReadonlyMap<string, string | null>
   orcaBin?: string
   env?: NodeJS.ProcessEnv
   runner?: DagCliRunner
@@ -1059,11 +1071,39 @@ export async function collectActiveChats(opts: {
     knownBotNames: [...knownBotSet]
   })
 
-  if (initialStats.running === 0 || !opts.orcaBin || !opts.runner || !opts.env) {
-    return initialStats
+  const attachChatHostMeta = (stats: ChatStats): ChatStats => {
+    if (!opts.botEnvironmentMap && !opts.botHostLabelMap) return stats
+    const tagItem = (item: ActiveChatSummary): ActiveChatSummary => {
+      const envSel = normalizeEnvironmentSelector(opts.botEnvironmentMap?.get(item.botId))
+      const hostLabel = opts.botHostLabelMap?.get(item.botId) || null
+      if (!envSel && !hostLabel) return item
+      return {
+        ...item,
+        ...(envSel ? { environment: envSel } : {}),
+        ...(hostLabel ? { hostLabel } : {})
+      }
+    }
+    const items = stats.items.map(tagItem)
+    const globalItems = (stats.globalItems ?? stats.items).map(tagItem)
+    const byBot: Record<string, BotChatStats> = {}
+    if (stats.byBot) {
+      for (const [k, v] of Object.entries(stats.byBot)) {
+        byBot[k] = { running: v.running, items: v.items.map(tagItem) }
+      }
+    }
+    return {
+      ...stats,
+      items,
+      globalItems,
+      byBot
+    }
   }
 
-  // Enrich titles from `orca bot chats --bot <name> --json` for bots that have running chats
+  if (initialStats.running === 0 || !opts.orcaBin || !opts.runner || !opts.env) {
+    return attachChatHostMeta(initialStats)
+  }
+
+  // Enrich titles from `orca bot chats --bot <name> [--environment <env>] --json` for bots that have running chats
   // with a sessionId so we always display the exact Orca chat tab title (cached 15s, isolated per bot).
   const botsNeedingTitles = new Set<string>()
   for (const chat of initialStats.items) {
@@ -1072,15 +1112,18 @@ export async function collectActiveChats(opts: {
     }
   }
   if (botsNeedingTitles.size === 0) {
-    return initialStats
+    return attachChatHostMeta(initialStats)
   }
 
   const chatTitlesByBot = new Map<string, Map<string, string>>()
   await Promise.all(
     [...botsNeedingTitles].map(async (botName) => {
+      const rawName = opts.botRawNameMap?.get(botName) || botName
+      const botEnv = opts.botEnvironmentMap?.get(botName) ?? null
       const titles = await queryBotChatTitles({
         orcaBin: opts.orcaBin!,
-        botName,
+        botName: rawName,
+        environment: botEnv,
         env: opts.env!,
         runner: opts.runner!,
         force: opts.force
@@ -1092,14 +1135,16 @@ export async function collectActiveChats(opts: {
   )
 
   if (chatTitlesByBot.size === 0) {
-    return initialStats
+    return attachChatHostMeta(initialStats)
   }
 
-  return extractActiveChatsFromSources({
-    hostAgents,
-    cliWorktrees: opts.cliWorktrees,
-    allWorkers: opts.allWorkers,
-    chatTitlesByBot,
-    knownBotNames: [...knownBotSet]
-  })
+  return attachChatHostMeta(
+    extractActiveChatsFromSources({
+      hostAgents,
+      cliWorktrees: opts.cliWorktrees,
+      allWorkers: opts.allWorkers,
+      chatTitlesByBot,
+      knownBotNames: [...knownBotSet]
+    })
+  )
 }

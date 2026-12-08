@@ -188,6 +188,8 @@ export interface ActiveChatSummary {
   agent: string | null
   state: ActiveChatState
   stateStartedAt: number | null
+  environment?: string | null
+  hostLabel?: string | null
 }
 
 export interface BotChatStats {
@@ -208,6 +210,8 @@ export interface BotGroup {
   workspaceId: string | null
   path: string | null
   hostId: string
+  environment?: string | null
+  hostLabel?: string | null
   status: WorkspaceState
   lastActivityAt: number | null
   projects: BoardWorktree[]
@@ -227,6 +231,7 @@ export interface BoardSnapshot {
   workerStats?: WorkerStats
   chatStats?: ChatStats
   needsYouItems?: DagNode[]
+  hosts?: DagHostInfo[]
   categories: SessionCategoryDef[]
   externalDiscoveryEnabled: boolean
   externalSessionCount: number
@@ -366,10 +371,25 @@ export interface DagLinearIssue {
   url: string
 }
 
+export interface DagHostInfo {
+  /** CLI `--environment` selector (`'local'` for this machine, or paired server selector). */
+  id: string
+  /** Friendly display label (e.g. `'本机'` or `'egg的Mac mini'`). */
+  label: string
+  /** True when this host is a paired remote Orca server. */
+  isRemote: boolean
+  /** False when the host was reported unreachable or failed during the latest collect pass. */
+  reachable: boolean
+  /** Number of discovered bots on this host. */
+  botCount: number
+}
+
 export interface DagNode {
   number: number
   uid: string
   botName: string
+  environment?: string | null
+  hostLabel?: string | null
   title: string
   shortTitle: string
   description: string | null
@@ -435,6 +455,10 @@ export interface DagStats {
 
 export interface DagBotSummary {
   name: string
+  rawName?: string | null
+  botId?: string | null
+  environment?: string | null
+  hostLabel?: string | null
   openCount: number
   doneCount: number
   workingCount: number
@@ -447,7 +471,9 @@ export interface DagBotSummary {
 
 export interface DagSnapshot {
   selectedBot: string
+  selectedHost?: string
   activeBotName: string | null
+  hosts?: DagHostInfo[]
   bots: DagBotSummary[]
   nodes: DagNode[]
   edges: DagEdge[]
@@ -460,11 +486,13 @@ export interface DagSnapshot {
 
 export interface DagGetInput {
   botName?: string | null
+  environment?: string | null
   force?: boolean
 }
 
 export interface DagOpenItemInput {
   botName: string
+  environment?: string | null
   chatId?: string | null
   itemNumber?: number | null
   workspaceId?: string | null
