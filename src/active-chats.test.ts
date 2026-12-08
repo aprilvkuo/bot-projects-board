@@ -394,7 +394,7 @@ test('status bar: handles all 4 Worker/Chat combinations with distinct labels, t
     ]
   })
   const pBoth = buildStatusBarPayload({ dag: bothDag, chatStats: oneChat, now: NOW })
-  assert.equal(pBoth.text, '运行 2W + 1对话 · 1阻塞 · 1等待')
+  assert.equal(pBoth.text, '并发 3 (2W+1对话) · 1阻塞 · 1等待')
   assert.equal(pBoth.tone, 'warning')
   assert.ok(pBoth.tooltip.includes('💬 对话(1): rsi-kaggle/bot看板'))
   assert.ok(pBoth.tooltip.includes('▶ 运行(2W):'))
@@ -680,7 +680,7 @@ test('worker integration: board.get, dag.get, and statusBar.update emit strict J
   assert.ok(updates.length >= 1)
   const latest = updates[updates.length - 1]
   assert.equal(latest.id, STATUS_BAR_ITEM_ID)
-  assert.equal(latest.text, '运行 1W + 2对话')
+  assert.equal(latest.text, '并发 3 (1W+2对话)')
   assert.equal(latest.tone, 'success')
   assert.ok(latest.tooltip.includes('💬 对话(2):'))
   assert.ok(latest.tooltip.includes('▶ 运行(1W):'))
@@ -1000,7 +1000,7 @@ test('panel UI v0.5.5: defaults to all bots, auto-expands Active Chats list when
   assert.equal(firstDagReq?.input?.botName, 'all')
   assert.ok(html.includes('💬 运行中对话'))
   assert.ok(html.includes('chat-metric-pill is-live'))
-  assert.ok(html.includes('v0.7.0'))
+  assert.ok(html.includes('v0.8.0'))
   assert.ok(html.includes('active-chats-panel'), 'Active Chats section must auto-expand when running > 0')
   assert.ok(html.includes('chat-bot-chip'))
   assert.ok(html.includes('bot看板'))

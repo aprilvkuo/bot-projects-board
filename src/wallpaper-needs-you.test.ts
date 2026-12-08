@@ -404,7 +404,7 @@ test('v0.7.0 anime wallpaper assets & manifest integrity: all 4 offline WebP fil
     readFile(path.resolve('panel/styles.css'), 'utf8')
   ])
   const manifest = JSON.parse(manifestRaw)
-  assert.equal(manifest.version, '0.7.0')
+  assert.equal(manifest.version, '0.8.0')
 
   const presetSetting = manifest.contributes.settings.find((s: any) => s.key === 'wallpaperPreset')
   assert.ok(presetSetting, 'wallpaperPreset setting must exist')

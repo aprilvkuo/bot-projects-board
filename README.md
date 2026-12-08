@@ -1,8 +1,19 @@
 # Bot Projects Board (`bot-projects-board`)
 
-Orca 右边侧栏常驻插件：**机器人任务拓扑工坊（Bot DAG Command Deck）** + **📅 项目规划视图（Planning View）** + **📋 Bot 项目与会话看板**三视图一键切换。默认打开「🤖 拓扑工坊」，将实时 Orca Items 与活跃 Workers 渲染为动态 SVG 赛博小机器人与带电流脉冲连线的自动分层 DAG 拓扑图；切到「📅 规划视图」一眼掌握各 Project / Track 完成率进度条、Due date 倒计时与优先级/截止日排序；切到「📋 看板列表」无损使用原有 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 agy / claude / codex）** 接管、分类与 JSON 导出功能。
+Orca 右边侧栏常驻插件：**🤖 机器人任务拓扑工坊（含实时运行并发拓扑图）** + **⚙ Worker 并发监控（真实去重并发）** + **📅 项目规划视图（Planning View）** + **📋 Bot 项目与会话看板**四视图一键切换。默认打开「🤖 拓扑工坊」，将实时 Orca Items 与活跃 Workers 渲染为动态 SVG 赛博小机器人与带电流脉冲连线的自动分层 DAG 拓扑图；切到「📅 规划视图」一眼掌握各 Project / Track 完成率进度条、Due date 倒计时与优先级/截止日排序；切到「📋 看板列表」无损使用原有 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 agy / claude / codex）** 接管、分类与 JSON 导出功能。
 
-## 功能（v0.7.0）
+## 功能（v0.8.0）
+
+### v0.8.0 更新要点
+
+- **⚙ 新增「Worker」独立维度与全 Bot 真实去重并发监控**：
+  - **多源融合无遗漏采集（`src/workers-concurrency.ts`）**：并行聚合各 Bot 的 `orca bot work list --json`、`orca orchestration worker-list --json`（补齐精确 `agent/model`、`terminal` 句柄、`liveness`/`terminalState` 与 `workspace`）、`orca bot item list --all --json`（关联 Item 编号/标题/结束时间 `settledAt`）与工作区/分支元数据，自动识别并排除历史失效的远端 `pairing re-made` 幽灵记录，兼容配对主机，零新增 `orca-plugin.json` capability。
+  - **独立「⚙ Worker」视图（带实时运行中数量角标）**：顶部 4 张真实并发 KPI 卡 + 去重公式条 + 各 Bot 实时并发分布条 + 状态筛选（`全部` / `🟢 运行中` / `🟡 等待中` / `✅ 近期完成` / `🔴 失败/停止`）与关键词搜索；默认将运行中与等待中 Worker 置顶，运行中卡片支持 1s 粒度平滑跳动计时；支持一键 `🎯 定位实时终端`（`worker.open` RPC：直达 `terminal.focus`，终端已释放时优雅回退至关联对话/工作区并给出明确提示，绝不静默）。
+  - **严格去重的「真实总并发」全链路展示**：在顶部并发总览条、各视图副标题、Bot 卡片与 Orca 底部状态栏（`并发 N (XW+Y对话)` 与悬浮明细）同步展示「运行中 Worker + 正在执行中的活跃对话（已按 canonical ID / `terminalId` 严格去重，排除空闲与历史会话）」。
+- **⚡ 修复并补齐「运行中」视图实时运行并发拓扑图**：
+  - 根因修复：`v0.7.0` 仅对存在显式 Item 间 `depends_on` 依赖边的活跃项绘制 DAG 拓扑画布，导致所有运行中任务均为 `depends_on: none` 时点击「🟢 运行中」无拓扑图。
+  - 全新 3 层泳道式 **「⚡ 实时运行并发拓扑图」**（`活跃 Bot → 运行中任务 Item（保留任务间依赖边）→ 运行中/等待中 Worker 与活跃对话`）：按 Bot 泳道垂直居中对齐，零连线交叉、像素级曲线贴合，支持 `⇄ 水平流` / `⇅ 垂直流` 切换，点击 Bot / Item / Worker / 对话节点均可直接筛选、打开详情或跳转终端/对话。
+  - 完整沿用 `v0.7.0` 二次元离线壁纸与毛玻璃视觉体系，深浅双主题高对比度、0 JS 报错、69 项单元测试与 `orca plugin validate/check` 全绿通过。
 
 ### v0.7.0 更新要点
 

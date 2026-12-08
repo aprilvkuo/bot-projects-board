@@ -16,6 +16,7 @@ import {
   type CliBotWorkRow
 } from './dag'
 import type { BotWorkerRecord } from './status-bar'
+import type { OrchestrationWorkerRow } from './workers-concurrency'
 
 export type DagCliRunner = (
   file: string,
@@ -108,6 +109,18 @@ const workListCache = new Map<
   }
 >()
 
+const ORCHESTRATION_WORKERS_CACHE_TTL_MS = 10_000
+const LOCAL_ORCH_WORKERS_TIMEOUT_MS = 2500
+const REMOTE_ORCH_WORKERS_TIMEOUT_MS = 6500
+
+const orchestrationWorkersCache = new Map<
+  string,
+  {
+    expiresAt: number
+    workers: OrchestrationWorkerRow[]
+  }
+>()
+
 const unreachableEnvUntil = new Map<string, number>()
 
 const itemCommentsCache = new Map<string, DagItemComment[]>()
@@ -117,6 +130,7 @@ export function clearDagCaches(): void {
   botListCache.clear()
   hostPairedCache.clear()
   workListCache.clear()
+  orchestrationWorkersCache.clear()
   unreachableEnvUntil.clear()
   itemCommentsCache.clear()
 }
@@ -694,6 +708,98 @@ export async function queryBotWorks(
   return workers
 }
 
+export async function queryOrchestrationWorkers(
+  orcaBin: string,
+  env: NodeJS.ProcessEnv,
+  runner: DagCliRunner,
+  force = false,
+  timeout?: number,
+  environment?: string | null,
+  hostLabel?: string | null
+): Promise<OrchestrationWorkerRow[]> {
+  const envSel = normalizeEnvironmentSelector(environment)
+  const effectiveTimeout =
+    timeout ?? (envSel ? REMOTE_ORCH_WORKERS_TIMEOUT_MS : LOCAL_ORCH_WORKERS_TIMEOUT_MS)
+  const cacheKey = `${orcaBin}::${envSel ?? 'local'}`
+  const cached = !force ? orchestrationWorkersCache.get(cacheKey) : undefined
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.workers
+  }
+  if (envSel && isEnvironmentInBackoff(envSel, force)) {
+    return []
+  }
+  try {
+    const parsed = await runJson(
+      orcaBin,
+      ['orchestration', 'worker-list', '--json'],
+      env,
+      runner,
+      effectiveTimeout,
+      envSel
+    )
+    const result = parsed?.result as { workers?: OrchestrationWorkerRow[] } | undefined
+    const rawList = Array.isArray(result?.workers) ? result.workers : []
+    const workers: OrchestrationWorkerRow[] = rawList
+      .filter((w): w is OrchestrationWorkerRow => Boolean(w && typeof w.dispatchId === 'string' && w.dispatchId.trim()))
+      .map((w) => ({
+        ...w,
+        ...(envSel ? { environment: envSel } : {}),
+        ...(hostLabel ? { hostLabel } : {})
+      }))
+    if (parsed) {
+      orchestrationWorkersCache.set(cacheKey, {
+        expiresAt: Date.now() + ORCHESTRATION_WORKERS_CACHE_TTL_MS,
+        workers
+      })
+    }
+    return workers
+  } catch {
+    return []
+  }
+}
+
+async function queryOrchestrationWorkersForEntries(
+  orcaBin: string,
+  entries: readonly BotListEntry[],
+  env: NodeJS.ProcessEnv,
+  runner: DagCliRunner,
+  force = false,
+  timeoutMs?: number
+): Promise<OrchestrationWorkerRow[]> {
+  const hostTargets = new Map<string, { envSel: string | null; hostLabel: string | null }>()
+  for (const e of entries) {
+    const envSel = normalizeEnvironmentSelector(e.environment)
+    const key = envSel ?? 'local'
+    if (!hostTargets.has(key)) {
+      hostTargets.set(key, { envSel, hostLabel: e.hostLabel ?? null })
+    }
+  }
+  if (hostTargets.size === 0) {
+    hostTargets.set('local', { envSel: null, hostLabel: null })
+  }
+  const results = await Promise.all(
+    [...hostTargets.values()].map((t) =>
+      queryOrchestrationWorkers(
+        orcaBin,
+        env,
+        runner,
+        force,
+        timeoutMs ?? (t.envSel ? REMOTE_ORCH_WORKERS_TIMEOUT_MS : LOCAL_ORCH_WORKERS_TIMEOUT_MS),
+        t.envSel,
+        t.hostLabel
+      ).catch(() => [] as OrchestrationWorkerRow[])
+    )
+  )
+  const deduped = new Map<string, OrchestrationWorkerRow>()
+  for (const list of results) {
+    for (const row of list) {
+      const key = `${row.environment ?? 'local'}::${row.dispatchId}`
+      if (!deduped.has(key)) deduped.set(key, row)
+    }
+  }
+  return [...deduped.values()]
+}
+
 export async function collectAllBotsWorkerStats(opts: {
   orcaBin: string
   env: NodeJS.ProcessEnv
@@ -707,6 +813,7 @@ export async function collectAllBotsWorkerStats(opts: {
   total: WorkerStats
   byBot: Record<string, WorkerStats>
   allWorkers: BotWorkerRecord[]
+  orchestrationWorkers: OrchestrationWorkerRow[]
   discoveredBots: BotListEntry[]
 }> {
   const force = Boolean(opts.force)
@@ -739,29 +846,39 @@ export async function collectAllBotsWorkerStats(opts: {
 
   const botEntries = [...entriesByKey.values()]
   if (botEntries.length === 0) {
-    return { total: emptyWorkerStats(), byBot: {}, allWorkers: [], discoveredBots }
+    return { total: emptyWorkerStats(), byBot: {}, allWorkers: [], orchestrationWorkers: [], discoveredBots }
   }
 
-  const perBot = await Promise.all(
-    botEntries.map(async (entry) => {
-      const perTimeout =
-        opts.timeoutMs ?? (entry.environment ? REMOTE_CLI_TIMEOUT_MS : 3500)
-      try {
-        const workers = await queryBotWorks(
-          opts.orcaBin,
-          entry.rawName,
-          opts.env,
-          opts.runner,
-          force,
-          perTimeout,
-          entry.environment
-        )
-        return { botName: entry.name, workers, stats: summarizeWorkers(workers) }
-      } catch {
-        return { botName: entry.name, workers: [] as CliBotWorkRow[], stats: emptyWorkerStats() }
-      }
-    })
-  )
+  const [perBot, orchestrationWorkers] = await Promise.all([
+    Promise.all(
+      botEntries.map(async (entry) => {
+        const perTimeout =
+          opts.timeoutMs ?? (entry.environment ? REMOTE_CLI_TIMEOUT_MS : 3500)
+        try {
+          const workers = await queryBotWorks(
+            opts.orcaBin,
+            entry.rawName,
+            opts.env,
+            opts.runner,
+            force,
+            perTimeout,
+            entry.environment
+          )
+          return { botName: entry.name, workers, stats: summarizeWorkers(workers) }
+        } catch {
+          return { botName: entry.name, workers: [] as CliBotWorkRow[], stats: emptyWorkerStats() }
+        }
+      })
+    ),
+    queryOrchestrationWorkersForEntries(
+      opts.orcaBin,
+      botEntries,
+      opts.env,
+      opts.runner,
+      force,
+      opts.timeoutMs
+    ).catch(() => [] as OrchestrationWorkerRow[])
+  ])
 
   const byBot: Record<string, WorkerStats> = {}
   const allWorkers: BotWorkerRecord[] = []
@@ -783,6 +900,7 @@ export async function collectAllBotsWorkerStats(opts: {
     },
     byBot,
     allWorkers,
+    orchestrationWorkers,
     discoveredBots
   }
 }
@@ -884,6 +1002,8 @@ export interface CollectedDagResult {
   dag: DagSnapshot
   globalDag: DagSnapshot
   allWorkers: BotWorkerRecord[]
+  orchestrationWorkers: OrchestrationWorkerRow[]
+  allItems: CliBotItemRow[]
   discoveredBots: BotListEntry[]
 }
 
@@ -947,43 +1067,52 @@ export async function collectDagSnapshotWithWorkers(opts: {
         unreachableNote ||
         '未发现可用的 Orca Bot（请确认 orca CLI 可访问，或配对主机已在线）'
     })
-    return { dag: empty, globalDag: empty, allWorkers: [], discoveredBots: [] }
+    return { dag: empty, globalDag: empty, allWorkers: [], orchestrationWorkers: [], allItems: [], discoveredBots: [] }
   }
 
-  // Fetch item lists & work lists for all bots in parallel, routing each bot to its owning host (`--environment`)
-  const perBotData = await Promise.all(
-    botEntries.map(async (entry) => {
-      const [rawItems, workers] = await Promise.all([
-        queryBotItems(
-          opts.orcaBin,
-          entry.rawName,
-          opts.env,
-          opts.runner,
-          entry.environment,
-          force
-        ).catch(() => [] as CliBotItemRow[]),
-        queryBotWorks(
-          opts.orcaBin,
-          entry.rawName,
-          opts.env,
-          opts.runner,
-          force,
-          undefined,
-          entry.environment
-        ).catch(() => [] as CliBotWorkRow[])
-      ])
-      const items: CliBotItemRow[] = rawItems.map((it) => ({
-        ...it,
-        owner: {
-          ...(it.owner || {}),
-          name: entry.name
-        },
-        _environment: entry.environment,
-        _hostLabel: entry.hostLabel
-      }))
-      return { entry, botName: entry.name, items, workers }
-    })
-  )
+  // Fetch item lists, work lists, and orchestration worker metadata in parallel
+  const [perBotData, orchestrationWorkers] = await Promise.all([
+    Promise.all(
+      botEntries.map(async (entry) => {
+        const [rawItems, workers] = await Promise.all([
+          queryBotItems(
+            opts.orcaBin,
+            entry.rawName,
+            opts.env,
+            opts.runner,
+            entry.environment,
+            force
+          ).catch(() => [] as CliBotItemRow[]),
+          queryBotWorks(
+            opts.orcaBin,
+            entry.rawName,
+            opts.env,
+            opts.runner,
+            force,
+            undefined,
+            entry.environment
+          ).catch(() => [] as CliBotWorkRow[])
+        ])
+        const items: CliBotItemRow[] = rawItems.map((it) => ({
+          ...it,
+          owner: {
+            ...(it.owner || {}),
+            name: entry.name
+          },
+          _environment: entry.environment,
+          _hostLabel: entry.hostLabel
+        }))
+        return { entry, botName: entry.name, items, workers }
+      })
+    ),
+    queryOrchestrationWorkersForEntries(
+      opts.orcaBin,
+      botEntries,
+      opts.env,
+      opts.runner,
+      force
+    ).catch(() => [] as OrchestrationWorkerRow[])
+  ])
 
   const allBotSummaries: DagBotSummary[] = perBotData.map(({ entry, botName, items, workers }) => {
     let openCount = 0
@@ -1120,7 +1249,7 @@ export async function collectDagSnapshotWithWorkers(opts: {
   globalDag.globalNeedsYouItems = globalNeedsYouItems
   globalDag.stats.globalNeedsYou = globalNeedsYouItems.length
 
-  return { dag, globalDag, allWorkers, discoveredBots: botEntries }
+  return { dag, globalDag, allWorkers, orchestrationWorkers, allItems, discoveredBots: botEntries }
 }
 
 export async function collectDagSnapshot(opts: {
@@ -1146,8 +1275,15 @@ export async function collectStatusBarData(opts: {
   environmentSetting?: string
   pairedEnvironments?: readonly PairedEnvironmentRef[]
   force?: boolean
-}): Promise<{ dag: DagSnapshot; allWorkers: BotWorkerRecord[]; discoveredBots: BotListEntry[] }> {
-  const { globalDag, allWorkers, discoveredBots } = await collectDagSnapshotWithWorkers({
+}): Promise<{
+  dag: DagSnapshot
+  allWorkers: BotWorkerRecord[]
+  orchestrationWorkers: OrchestrationWorkerRow[]
+  allItems: CliBotItemRow[]
+  discoveredBots: BotListEntry[]
+}> {
+  const { globalDag, allWorkers, orchestrationWorkers, allItems, discoveredBots } =
+    await collectDagSnapshotWithWorkers({
     orcaBin: opts.orcaBin,
     env: opts.env,
     runner: opts.runner,
@@ -1157,5 +1293,5 @@ export async function collectStatusBarData(opts: {
     pairedEnvironments: opts.pairedEnvironments,
     input: { botName: 'all', force: Boolean(opts.force) }
   })
-  return { dag: globalDag, allWorkers, discoveredBots }
+  return { dag: globalDag, allWorkers, orchestrationWorkers, allItems, discoveredBots }
 }

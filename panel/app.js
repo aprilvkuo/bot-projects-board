@@ -3,7 +3,7 @@
 
   const POLL_INTERVAL_MS = 15_000
   const REQUEST_TIMEOUT_MS = 25_000
-  const PANEL_VERSION = 'v0.7.0'
+  const PANEL_VERSION = 'v0.8.0'
   const APPEARANCE_STORAGE_KEY = 'bot-projects-board.appearance.v1'
   const MAX_CUSTOM_DATA_URL_LEN = 360_000
 
@@ -35,7 +35,7 @@
   }
 
   const state = {
-    view: 'dag', // 'dag' | 'planning' | 'board'
+    view: 'dag', // 'dag' | 'workers' | 'planning' | 'board'
     // Appearance & Wallpaper state (v0.6.0)
     appearance: { ...DEFAULT_APPEARANCE },
     appearanceOpen: false,
@@ -52,6 +52,15 @@
     showDone: false,
     layoutDir: 'LR', // 'LR' | 'TB'
     layoutDirManual: false,
+    dagTopoMode: 'auto', // 'auto' | 'deps' | 'live'
+    // Workers View state (v0.8.0)
+    workerStatusFilter: 'all', // 'all' | 'running' | 'waiting' | 'completed' | 'failed'
+    workerBotFilter: 'all',
+    workerSearch: '',
+    workerShowActiveChats: false,
+    workerActionNotice: null,
+    workerActionError: null,
+    openingWorkerKey: null,
     selectedNodeNum: null,
     selectedNodeBot: null,
     hoveredNodeNum: null,
@@ -93,6 +102,7 @@
   }
 
   let pollTimer = null
+  let elapsedTimer = null
   let dagInFlight = false
   let pendingDagForce = false
   let boardInFlight = false
@@ -1695,11 +1705,14 @@
         ? []
         : globalChatItems.filter((c) => c.botId !== dag.selectedBot)
 
+    const dagConc = resolveConcurrencyForDag(dag)
     const workerOverviewHtml = renderWorkerOverviewBar({
       scopeLabel: dag.selectedBot === 'all' ? '全部 Bot Worker' : `${dag.selectedBot} Worker`,
       active: activeWorkers,
       total: totalWorkers,
       finished: finishedWorkers,
+      totalConcurrency: dagConc.totalConcurrency,
+      formula: dagConc.formula,
       globalActive: globalActiveWorkers,
       globalTotal: globalTotalWorkers,
       showGlobal: dag.selectedBot !== 'all' && Array.isArray(dag.bots) && dag.bots.length > 1,
@@ -1833,8 +1846,16 @@
     }
     const activeFilterLabel = filterLabelMap[state.statusFilter] || state.statusFilter
 
+    const liveTopo = computeClientLiveTopology(dag)
+    const hasLiveTopo = liveTopo && Array.isArray(liveTopo.nodes) && liveTopo.nodes.length > 0
+
     let filterEmptyHtml = ''
-    if (state.statusFilter !== 'all' && totalFilterMatches === 0 && openNodes.length > 0) {
+    if (
+      state.statusFilter !== 'all' &&
+      totalFilterMatches === 0 &&
+      !(state.statusFilter === 'working' && hasLiveTopo) &&
+      openNodes.length > 0
+    ) {
       const otherBotHintsHtml =
         state.statusFilter === 'needs_you' && otherBotNeedsYou.length > 0
           ? `
@@ -1873,9 +1894,32 @@
       `
     }
 
-    // 1) Render DAG Dependency Chains Canvas (hide irrelevant dimmed canvas when active filter matches zero chain nodes)
+    // 1) Render Topology Canvas:
+    //    - In "运行中" (working) filter: ALWAYS show Live Execution Topology (Bot -> Running Item -> Worker / Chat)
+    //      even when running items have depends_on: none (0 explicit item-to-item edges)!
+    //    - In "全部活跃" (all): show dependency chain when present (with toggle to live topology),
+    //      or automatically show Live Execution Topology when 0 dependency edges exist but workers/items are running.
     let dagCanvasSection = ''
-    if (chainNodes.length > 0 && (state.statusFilter === 'all' || matchingChainNodes.length > 0)) {
+    const showLiveInWorking = state.statusFilter === 'working' && hasLiveTopo
+    const canToggleTopoModes = state.statusFilter === 'all' && chainNodes.length > 0 && hasLiveTopo
+    const preferLiveInAll =
+      state.statusFilter === 'all' &&
+      hasLiveTopo &&
+      (chainNodes.length === 0 || state.dagTopoMode === 'live')
+
+    if (showLiveInWorking) {
+      dagCanvasSection = renderLiveExecutionTopologySection(liveTopo, {
+        showModeToggle: matchingChainNodes.length > 0,
+        activeMode: state.dagTopoMode === 'deps' && matchingChainNodes.length > 0 ? 'deps' : 'live'
+      })
+    }
+
+    if (
+      (!showLiveInWorking || (state.dagTopoMode === 'deps' && matchingChainNodes.length > 0)) &&
+      !preferLiveInAll &&
+      chainNodes.length > 0 &&
+      (state.statusFilter === 'all' || matchingChainNodes.length > 0)
+    ) {
       const effectiveDir = state.layoutDirManual
         ? state.layoutDir
         : window.innerWidth && window.innerWidth < 540
@@ -1941,7 +1985,15 @@
               <span>⚡ 依赖拓扑流水线</span>
               <span class="section-meta">${chainNodes.length} 节点 · ${visibleEdges.length} 条依赖边 · ${layout.layerCount} 层</span>
             </div>
-            <div style="display:flex;gap:5px;align-items:center;">
+            <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+              ${
+                canToggleTopoModes || (showLiveInWorking && matchingChainNodes.length > 0)
+                  ? `<div class="topo-mode-switch" role="tablist" aria-label="拓扑模式">
+                      <button type="button" class="topo-mode-btn active" data-action="dag-topo-mode" data-mode="deps">🔗 依赖链</button>
+                      <button type="button" class="topo-mode-btn" data-action="dag-topo-mode" data-mode="live">🔥 实时并发</button>
+                    </div>`
+                  : ''
+              }
               <button type="button" class="icon-btn" data-action="toggle-dir" title="切换拓扑流向">
                 ${effectiveDir === 'LR' ? '⇄ 水平流' : '⇅ 垂直流'}
               </button>
@@ -1950,7 +2002,7 @@
           <div class="dag-canvas-shell">
             <div class="dag-stage" style="width:${layout.width}px;height:${layout.height}px;min-width:100%;">
               ${layerHeadersHtml}
-              <svg class="dag-edges-svg" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}" height="${layout.height}">
+              <svg class="dag-edges-svg live-topo-edges-svg" style="width:${layout.width}px;height:${layout.height}px;" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}" height="${layout.height}">
                 <defs>
                   <marker id="arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
                     <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#10b981" />
@@ -1972,6 +2024,15 @@
           </div>
         </section>
       `
+    } else if (preferLiveInAll) {
+      dagCanvasSection =
+        renderLiveExecutionTopologySection(liveTopo, {
+          showModeToggle: canToggleTopoModes,
+          activeMode: 'live'
+        }) +
+        (chainNodes.length === 0
+          ? `<div class="notice-bar subtle-topo-hint"><span>💡 当前活跃任务间暂无显式 Item 依赖边（已自动切换为「实时运行并发拓扑图」；如需任务接力连线，可在任务描述写 <code>depends_on: #98</code>）</span></div>`
+          : '')
     } else if (openNodes.length > 0 && state.statusFilter === 'all') {
       dagCanvasSection = `
         <div class="notice-bar warning">
@@ -2395,6 +2456,1052 @@
     `
   }
 
+  // ---------------------------------------------------------------------------
+  // v0.8.0 Helpers: Elapsed Timers, Real Concurrency, Live Topology & Worker View
+  // ---------------------------------------------------------------------------
+  function formatLiveElapsed(startedAt) {
+    if (!startedAt || !Number.isFinite(Number(startedAt))) return '刚启动'
+    const diffSec = Math.max(0, Math.floor((Date.now() - Number(startedAt)) / 1000))
+    if (diffSec < 60) return `${diffSec}s`
+    const mins = Math.floor(diffSec / 60)
+    const secs = diffSec % 60
+    if (mins < 60) return `${mins}m ${String(secs).padStart(2, '0')}s`
+    const hours = Math.floor(mins / 60)
+    const remMins = mins % 60
+    if (hours < 24) return `${hours}h ${String(remMins).padStart(2, '0')}m`
+    const days = Math.floor(hours / 24)
+    return `${days}d ${hours % 24}h`
+  }
+
+  function formatWorkerDurationBetween(startedAt, endedAt) {
+    if (!startedAt || !endedAt) return ''
+    const diffSec = Math.max(1, Math.floor((Number(endedAt) - Number(startedAt)) / 1000))
+    if (diffSec < 60) return `${diffSec}s`
+    const mins = Math.floor(diffSec / 60)
+    if (mins < 60) return `${mins}m`
+    const hours = Math.floor(mins / 60)
+    const remMins = mins % 60
+    return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`
+  }
+
+  function formatWorkerTimingBadge(w) {
+    if (w.status === 'running' || w.status === 'waiting') {
+      const label = w.status === 'waiting' ? '等待' : '已运行'
+      const text = w.startedAt ? `${label} ${formatLiveElapsed(w.startedAt)}` : `${label}中`
+      return `<span class="worker-duration is-live" ${w.startedAt ? `data-live-elapsed-since="${Number(w.startedAt)}" data-live-elapsed-prefix="${label} "` : ''}>⏱ ${esc(text)}</span>`
+    }
+    const dur = formatWorkerDurationBetween(w.startedAt, w.endedAt)
+    if (w.endedAt) {
+      const ago = `${formatAgo(w.endedAt)}前结束`
+      return `<span class="worker-duration">${dur ? `耗时 ${esc(dur)} · ` : ''}${esc(ago)}</span>`
+    }
+    if (w.startedAt) {
+      return `<span class="worker-duration">${esc(formatAgo(w.startedAt))}前启动</span>`
+    }
+    return `<span class="worker-duration">时间未知</span>`
+  }
+
+  function refreshLiveElapsedDomNodes() {
+    if (typeof document === 'undefined' || !document || document.hidden) return
+    if (typeof document.querySelectorAll !== 'function') return
+    const nodes = document.querySelectorAll('[data-live-elapsed-since]')
+    if (!nodes || !nodes.length) return
+    for (let i = 0; i < nodes.length; i += 1) {
+      const el = nodes[i]
+      const ts = Number(el.getAttribute('data-live-elapsed-since'))
+      if (!Number.isFinite(ts) || ts <= 0) continue
+      const prefix = el.getAttribute('data-live-elapsed-prefix') || ''
+      el.textContent = `⏱ ${prefix}${formatLiveElapsed(ts)}`
+    }
+  }
+
+  function resolveConcurrencyForDag(dag) {
+    if (dag && dag.concurrency) return dag.concurrency
+    const activeW = Number(dag && dag.stats && dag.stats.activeWorkers) || 0
+    const waitingW = Number(dag && dag.stats && dag.stats.waitingWorkers) || 0
+    const totalW = Number(dag && dag.stats && dag.stats.totalWorkers) || activeW
+    const activeChats =
+      dag && dag.chatStats && Number.isFinite(dag.chatStats.running)
+        ? dag.chatStats.running
+        : Number(dag && dag.stats && dag.stats.runningChats) || 0
+    const gActiveW = Number(dag && dag.stats && dag.stats.globalActiveWorkers)
+    const gChats = Number(dag && dag.stats && dag.stats.globalRunningChats)
+    const totalConc = activeW + activeChats
+    const globalTotalConc =
+      (Number.isFinite(gActiveW) ? gActiveW : activeW) +
+      (Number.isFinite(gChats) ? gChats : activeChats)
+    return {
+      runningWorkers: activeW,
+      waitingWorkers: waitingW,
+      completedWorkers: Math.max(0, totalW - activeW - waitingW),
+      failedWorkers: 0,
+      totalWorkers: totalW,
+      activeChats,
+      totalConcurrency: totalConc,
+      dedupedOverlapCount: 0,
+      formula: `真实总并发 ${totalConc} = ${activeW} 运行中 Worker + ${activeChats} 活跃对话（已与 Worker 严格去重）`,
+      byBot: {},
+      globalRunningWorkers: Number.isFinite(gActiveW) ? gActiveW : activeW,
+      globalWaitingWorkers: waitingW,
+      globalActiveChats: Number.isFinite(gChats) ? gChats : activeChats,
+      globalTotalConcurrency: globalTotalConc
+    }
+  }
+
+  function resolveWorkersFromDag(dag) {
+    if (dag && Array.isArray(dag.workers) && dag.workers.length > 0) {
+      return dag.workers
+    }
+    // Fallback synthesis from dag.nodes[].workers for older snapshots/tests
+    const map = new Map()
+    const nodes = (dag && Array.isArray(dag.nodes) && dag.nodes) || []
+    for (const node of nodes) {
+      for (const w of node.workers || []) {
+        if (!w || !w.dispatchId || map.has(w.dispatchId)) continue
+        const rawSt = String(w.state || 'unknown').toLowerCase()
+        const status =
+          rawSt === 'working' || rawSt === 'running' || rawSt === 'active' || rawSt === 'starting'
+            ? 'running'
+            : rawSt === 'waiting' || rawSt === 'pending'
+              ? 'waiting'
+              : rawSt === 'completed' || rawSt === 'succeeded' || rawSt === 'done'
+                ? 'completed'
+                : 'failed'
+        map.set(w.dispatchId, {
+          id: w.dispatchId,
+          dispatchId: w.dispatchId,
+          taskId: null,
+          botName: node.botName || 'default',
+          rawBotName: node.botName || 'default',
+          hostLabel: node.hostLabel || null,
+          title: w.title || node.title,
+          shortTitle: (w.title || node.shortTitle || node.title || '').slice(0, 64),
+          rawState: w.state || 'unknown',
+          status,
+          agent: w.agent || null,
+          model: null,
+          agentDisplay: w.agent || null,
+          itemNumber: node.number,
+          itemTitle: node.title,
+          itemStatus: node.dagStatus,
+          chatId: node.chatId || null,
+          sourceTitle: w.sourceTitle || node.chatTitle || null,
+          terminalId: null,
+          terminalState: null,
+          liveness: status === 'running' ? 'live' : 'exited',
+          workspaceId: null,
+          workspaceName: null,
+          repo: null,
+          branch: null,
+          pr: w.pr || null,
+          startedAt: w.startedAt || null,
+          endedAt: null,
+          reportSubject: null
+        })
+      }
+    }
+    return Array.from(map.values())
+  }
+
+  function getGlobalLiveWorkerCount() {
+    const dag = state.dag
+    if (dag && dag.concurrency && Number.isFinite(dag.concurrency.globalRunningWorkers)) {
+      return dag.concurrency.globalRunningWorkers
+    }
+    if (dag && dag.stats && Number.isFinite(dag.stats.globalActiveWorkers)) {
+      return dag.stats.globalActiveWorkers
+    }
+    if (state.board && state.board.concurrency && Number.isFinite(state.board.concurrency.runningWorkers)) {
+      return state.board.concurrency.runningWorkers
+    }
+    if (state.board && state.board.workerStats && Number.isFinite(state.board.workerStats.active)) {
+      return state.board.workerStats.active
+    }
+    return 0
+  }
+
+  // ---------------------------------------------------------------------------
+  // Live Running Execution Topology (Bot -> Running Item -> Worker / Chat)
+  // ---------------------------------------------------------------------------
+  function computeClientLiveTopology(dag) {
+    if (dag && dag.liveTopology && Array.isArray(dag.liveTopology.nodes)) {
+      return dag.liveTopology
+    }
+    const nodes = (dag && Array.isArray(dag.nodes) && dag.nodes) || []
+    const edges = (dag && Array.isArray(dag.edges) && dag.edges) || []
+    const workers = resolveWorkersFromDag(dag).filter((w) => w.status === 'running' || w.status === 'waiting')
+    const rawChats = (dag && dag.chatStats && Array.isArray(dag.chatStats.items) && dag.chatStats.items) || []
+    const activeChats = rawChats.filter((c) => c && c.state === 'working')
+
+    const liveWorkerItems = new Set(workers.filter((w) => w.itemNumber != null).map((w) => w.itemNumber))
+    const runningItems = nodes.filter((n) => n.dagStatus === 'working' || liveWorkerItems.has(n.number))
+    const runningItemSet = new Set(runningItems.map((n) => n.number))
+
+    const botMap = new Map()
+    const touchBot = (name, hostLabel) => {
+      const k = name || '未归属'
+      if (!botMap.has(k)) {
+        botMap.set(k, { botName: k, hostLabel: hostLabel || null, runningItems: 0, runningWorkers: 0, waitingWorkers: 0, activeChats: 0 })
+      }
+      return botMap.get(k)
+    }
+    for (const it of runningItems) touchBot(it.botName, it.hostLabel).runningItems += 1
+    for (const w of workers) {
+      const rec = touchBot(w.botName, w.hostLabel)
+      if (w.status === 'running') rec.runningWorkers += 1
+      else rec.waitingWorkers += 1
+    }
+    for (const c of activeChats) touchBot(c.botId, c.hostLabel).activeChats += 1
+
+    const topoNodes = []
+    const topoEdges = []
+    const bots = Array.from(botMap.values()).sort(
+      (a, b) => (b.runningWorkers + b.activeChats) - (a.runningWorkers + a.activeChats)
+    )
+    for (const b of bots) {
+      const conc = b.runningWorkers + b.activeChats
+      topoNodes.push({
+        id: `bot:${b.botName}`,
+        kind: 'bot',
+        column: 0,
+        botName: b.botName,
+        hostLabel: b.hostLabel,
+        title: b.botName,
+        subtitle: [b.runningWorkers ? `${b.runningWorkers}W` : '', b.activeChats ? `${b.activeChats}对话` : '', b.runningItems ? `${b.runningItems}任务` : ''].filter(Boolean).join(' · ') || '活跃中',
+        status: conc > 0 ? 'working' : 'waiting',
+        badge: `并发 ${conc}`,
+        runningWorkers: b.runningWorkers,
+        activeChats: b.activeChats,
+        totalConcurrency: conc
+      })
+    }
+    const botOrder = new Map()
+    bots.forEach((b, idx) => botOrder.set(b.botName, idx))
+    const getBotRank = (name) => (botOrder.has(name) ? botOrder.get(name) : 9999)
+    runningItems.sort((a, b) => {
+      const rd = getBotRank(a.botName) - getBotRank(b.botName)
+      return rd !== 0 ? rd : a.number - b.number
+    })
+    const itemOrder = new Map()
+    runningItems.forEach((it, idx) => itemOrder.set(`${it.botName}:${it.number}`, idx))
+    workers.sort((a, b) => {
+      const rd = getBotRank(a.botName) - getBotRank(b.botName)
+      if (rd !== 0) return rd
+      const ia = a.itemNumber != null && itemOrder.has(`${a.botName}:${a.itemNumber}`) ? itemOrder.get(`${a.botName}:${a.itemNumber}`) : 9999
+      const ib = b.itemNumber != null && itemOrder.has(`${b.botName}:${b.itemNumber}`) ? itemOrder.get(`${b.botName}:${b.itemNumber}`) : 9999
+      if (ia !== ib) return ia - ib
+      return (b.startedAt || 0) - (a.startedAt || 0)
+    })
+    activeChats.sort((a, b) => getBotRank(a.botId) - getBotRank(b.botId))
+
+    const itemIdByNum = new Map()
+    for (const it of runningItems) {
+      const id = `item:${it.botName}:${it.number}`
+      itemIdByNum.set(it.number, id)
+      const lw = workers.filter((w) => w.itemNumber === it.number && w.botName === it.botName).length
+      topoNodes.push({
+        id,
+        kind: 'item',
+        column: 1,
+        botName: it.botName,
+        hostLabel: it.hostLabel || null,
+        title: `#${it.number} ${it.shortTitle || it.title}`,
+        subtitle: it.project || it.chatTitle || it.botName,
+        status: it.dagStatus,
+        badge: lw > 0 ? `${lw}W 运行` : '进行中',
+        priority: it.priority || null,
+        itemNumber: it.number,
+        chatId: it.chatId || null,
+        runningWorkers: lw
+      })
+      topoEdges.push({ id: `owns:bot:${it.botName}->${id}`, from: `bot:${it.botName}`, to: id, kind: 'owns' })
+    }
+    let depEdges = 0
+    for (const e of edges) {
+      if (runningItemSet.has(e.from) && runningItemSet.has(e.to)) {
+        const fid = itemIdByNum.get(e.from)
+        const tid = itemIdByNum.get(e.to)
+        if (fid && tid && fid !== tid) {
+          topoEdges.push({ id: `dep:${fid}->${tid}`, from: fid, to: tid, kind: 'depends', label: '依赖' })
+          depEdges += 1
+        }
+      }
+    }
+    for (const w of workers) {
+      const wid = `worker:${w.dispatchId}`
+      const parentId =
+        w.itemNumber != null && runningItemSet.has(w.itemNumber) && itemIdByNum.has(w.itemNumber)
+          ? itemIdByNum.get(w.itemNumber)
+          : `bot:${w.botName}`
+      topoNodes.push({
+        id: wid,
+        kind: 'worker',
+        column: 2,
+        botName: w.botName,
+        hostLabel: w.hostLabel || null,
+        title: w.shortTitle || w.title,
+        subtitle: w.agentDisplay || w.agent || w.dispatchId,
+        status: w.status,
+        badge: w.status === 'waiting' ? '等待中' : '运行中',
+        itemNumber: w.itemNumber,
+        dispatchId: w.dispatchId,
+        terminalId: w.terminalId,
+        workspaceId: w.workspaceId,
+        chatId: w.chatId,
+        agentDisplay: w.agentDisplay,
+        startedAt: w.startedAt
+      })
+      topoEdges.push({ id: `exec:${parentId}->${wid}`, from: parentId, to: wid, kind: 'executes' })
+    }
+    for (let i = 0; i < activeChats.length; i += 1) {
+      const c = activeChats[i]
+      const cid = `chat:${c.sessionId || c.terminalId || `${c.botId}-${i}`}`
+      topoNodes.push({
+        id: cid,
+        kind: 'chat',
+        column: 2,
+        botName: c.botId,
+        hostLabel: c.hostLabel || null,
+        title: c.title || '活跃对话',
+        subtitle: c.agent || '对话窗口',
+        status: c.state,
+        badge: '💬 对话',
+        terminalId: c.terminalId,
+        workspaceId: c.workspaceId,
+        chatId: c.sessionId,
+        agentDisplay: c.agent,
+        startedAt: c.stateStartedAt
+      })
+      topoEdges.push({ id: `chat:bot:${c.botId}->${cid}`, from: `bot:${c.botId}`, to: cid, kind: 'chat' })
+    }
+    const rW = workers.filter((w) => w.status === 'running').length
+    const wW = workers.filter((w) => w.status === 'waiting').length
+    return {
+      nodes: topoNodes,
+      edges: topoEdges,
+      summary: {
+        activeBots: bots.length,
+        runningItems: runningItems.length,
+        runningWorkers: rW,
+        waitingWorkers: wW,
+        activeChats: activeChats.length,
+        totalConcurrency: rW + activeChats.length,
+        itemDependencyEdges: depEdges
+      }
+    }
+  }
+
+  function computeLiveTopologyLayout(topo, direction) {
+    const isLR = direction !== 'TB'
+    const allNodes = Array.isArray(topo.nodes) ? topo.nodes : []
+    const allEdges = Array.isArray(topo.edges) ? topo.edges : []
+
+    // Determine non-empty tiers so 2-tier graphs (Bot -> Worker/Chat with 0 items) stay compact
+    const tiersRaw = [
+      { col: 0, label: '🤖 活跃 Bot', nodes: allNodes.filter((n) => n.column === 0) },
+      { col: 1, label: '🟢 运行中任务 Item', nodes: allNodes.filter((n) => n.column === 1) },
+      { col: 2, label: '⚡ 实时并发执行（Worker / 对话）', nodes: allNodes.filter((n) => n.column === 2) }
+    ]
+    const activeTiers = tiersRaw.filter((t) => t.nodes.length > 0)
+
+    const padX = 20
+    const padY = 46
+    const nodeW = isLR ? 246 : 232
+    const nodeH = 80
+    const gapX = isLR ? 84 : 16
+    const gapY = isLR ? 14 : 58
+
+    const posById = {}
+    let maxW = 320
+    let maxH = 180
+    const tierHeaders = []
+
+    if (isLR) {
+      // Group vertically by Bot swimlanes so Bot -> Items -> Workers/Chats align cleanly with zero crossings
+      const botNodes = tiersRaw[0].nodes
+      const itemNodes = tiersRaw[1].nodes
+      const execNodes = tiersRaw[2].nodes
+      const hasItemsTier = itemNodes.length > 0
+      const hasExecTier = execNodes.length > 0
+
+      let colIdx = 0
+      const colX = {}
+      for (const tier of activeTiers) {
+        const x = padX + colIdx * (nodeW + gapX)
+        colX[tier.col] = x
+        tierHeaders.push({ label: tier.label, count: tier.nodes.length, x, y: 12, width: nodeW })
+        maxW = Math.max(maxW, x + nodeW + padX)
+        colIdx += 1
+      }
+
+      let cursorY = padY
+      const placedBots = new Set()
+      for (const botNode of botNodes) {
+        placedBots.add(botNode.botName)
+        const bItems = itemNodes.filter((n) => n.botName === botNode.botName)
+        const bExecs = execNodes.filter((n) => n.botName === botNode.botName)
+        const laneRows = Math.max(1, bItems.length, bExecs.length)
+        const laneHeight = laneRows * nodeH + Math.max(0, laneRows - 1) * gapY
+
+        // Vertically center the Bot node alongside its swimlane
+        const botY = cursorY + Math.round((laneHeight - nodeH) / 2)
+        posById[botNode.id] = { x: colX[0], y: botY, width: nodeW, height: nodeH }
+
+        if (hasItemsTier && bItems.length > 0) {
+          const itemsH = bItems.length * nodeH + Math.max(0, bItems.length - 1) * gapY
+          const startY = cursorY + Math.round((laneHeight - itemsH) / 2)
+          bItems.forEach((it, idx) => {
+            posById[it.id] = { x: colX[1], y: startY + idx * (nodeH + gapY), width: nodeW, height: nodeH }
+          })
+        }
+
+        if (hasExecTier && bExecs.length > 0) {
+          const execsH = bExecs.length * nodeH + Math.max(0, bExecs.length - 1) * gapY
+          const startY = cursorY + Math.round((laneHeight - execsH) / 2)
+          bExecs.forEach((ex, idx) => {
+            posById[ex.id] = { x: colX[2], y: startY + idx * (nodeH + gapY), width: nodeW, height: nodeH }
+          })
+        }
+
+        cursorY += laneHeight + gapY + 10
+        maxH = Math.max(maxH, cursorY + 12)
+      }
+
+      // Safety placement for any orphan nodes whose bot wasn't in botNodes
+      for (const tier of activeTiers) {
+        for (const n of tier.nodes) {
+          if (!posById[n.id]) {
+            posById[n.id] = { x: colX[tier.col], y: cursorY, width: nodeW, height: nodeH }
+            cursorY += nodeH + gapY
+            maxH = Math.max(maxH, cursorY + 12)
+          }
+        }
+      }
+    } else {
+      let curY = 24
+      for (const tier of activeTiers) {
+        tierHeaders.push({ label: tier.label, count: tier.nodes.length, x: padX, y: curY, width: 280 })
+        curY += 26
+        tier.nodes.forEach((n, idx) => {
+          const x = padX + idx * (nodeW + gapX)
+          posById[n.id] = { x, y: curY, width: nodeW, height: nodeH }
+          maxW = Math.max(maxW, x + nodeW + padX)
+        })
+        curY += nodeH + gapY
+        maxH = Math.max(maxH, curY - gapY + 24)
+      }
+    }
+
+    const laidEdges = []
+    for (const e of allEdges) {
+      const a = posById[e.from]
+      const b = posById[e.to]
+      if (!a || !b) continue
+      let path = ''
+      if (e.kind === 'depends') {
+        // Same-column curved dependency arc
+        if (isLR) {
+          const x1 = a.x + a.width
+          const y1 = a.y + a.height * 0.5
+          const x2 = b.x + b.width
+          const y2 = b.y + b.height * 0.5
+          const ctrlX = Math.max(x1, x2) + 34
+          path = `M ${x1} ${y1} C ${ctrlX} ${y1}, ${ctrlX} ${y2}, ${x2} ${y2}`
+        } else {
+          const x1 = a.x + a.width * 0.5
+          const y1 = a.y + a.height
+          const x2 = b.x + b.width * 0.5
+          const y2 = b.y + b.height
+          const ctrlY = Math.max(y1, y2) + 28
+          path = `M ${x1} ${y1} C ${x1} ${ctrlY}, ${x2} ${ctrlY}, ${x2} ${y2}`
+        }
+      } else if (isLR) {
+        const x1 = a.x + a.width
+        const y1 = a.y + a.height * 0.5
+        const x2 = b.x
+        const y2 = b.y + b.height * 0.5
+        const dx = Math.max(26, (x2 - x1) * 0.48)
+        path = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+      } else {
+        const x1 = a.x + a.width * 0.5
+        const y1 = a.y + a.height
+        const x2 = b.x + b.width * 0.5
+        const y2 = b.y
+        const dy = Math.max(24, (y2 - y1) * 0.48)
+        path = `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`
+      }
+      laidEdges.push({ ...e, path })
+    }
+
+    return {
+      direction: isLR ? 'LR' : 'TB',
+      width: Math.max(360, maxW),
+      height: Math.max(160, maxH),
+      tierHeaders,
+      posById,
+      edges: laidEdges
+    }
+  }
+
+  function renderLiveTopologyNodeCard(n) {
+    if (n.kind === 'bot') {
+      const isSelectedBot = state.selectedBot === n.botName
+      return `
+        <button
+          type="button"
+          class="live-topo-node kind-bot ${isSelectedBot ? 'is-focused' : ''}"
+          data-action="live-topo-bot"
+          data-bot="${esc(n.botName)}"
+          title="点击按 Bot「${esc(n.botName)}」筛选（再次点击恢复全部）"
+        >
+          <div class="lt-head">
+            <span class="lt-kind-pill pill-bot">🤖 Bot</span>
+            <span class="lt-badge badge-conc">🔥 ${esc(n.badge || '活跃')}</span>
+          </div>
+          <div class="lt-title">${esc(n.title)}${n.hostLabel ? ` <span class="lt-host-tag">${esc(n.hostLabel)}</span>` : ''}</div>
+          <div class="lt-sub">${esc(n.subtitle || '')}</div>
+        </button>
+      `
+    }
+    if (n.kind === 'item') {
+      const isSelected = state.selectedNodeNum === n.itemNumber
+      return `
+        <button
+          type="button"
+          class="live-topo-node kind-item ${isSelected ? 'is-focused' : ''}"
+          data-action="select-node"
+          data-node="${n.itemNumber}"
+          data-bot="${esc(n.botName)}"
+          title="点击查看 Item #${n.itemNumber} 详情与关联 Worker"
+        >
+          <div class="lt-head">
+            <span class="lt-kind-pill pill-item">${n.priority ? `${esc(n.priority)} · ` : ''}Item #${n.itemNumber}</span>
+            <span class="lt-badge badge-item">${esc(n.badge || '运行中')}</span>
+          </div>
+          <div class="lt-title">${esc((n.title || '').replace(/^#\d+\s*/, ''))}</div>
+          <div class="lt-sub">${esc(n.subtitle || n.botName)}</div>
+        </button>
+      `
+    }
+    if (n.kind === 'worker') {
+      const isWaiting = n.status === 'waiting'
+      const elapsed = n.startedAt ? formatLiveElapsed(n.startedAt) : ''
+      return `
+        <button
+          type="button"
+          class="live-topo-node kind-worker ${isWaiting ? 'is-waiting' : 'is-running'}"
+          data-action="open-worker"
+          data-dispatch="${esc(n.dispatchId || '')}"
+          data-bot="${esc(n.botName || '')}"
+          data-terminal="${esc(n.terminalId || '')}"
+          data-workspace="${esc(n.workspaceId || '')}"
+          data-item="${n.itemNumber != null ? n.itemNumber : ''}"
+          data-chat="${esc(n.chatId || '')}"
+          title="点击定位 Worker 终端或关联对话（${esc(n.dispatchId || '')}）"
+        >
+          <div class="lt-head">
+            <span class="lt-kind-pill ${isWaiting ? 'pill-waiting' : 'pill-worker'}">
+              <span class="lt-live-dot ${isWaiting ? 'dot-waiting' : ''}"></span>
+              ${isWaiting ? '等待 Worker' : '运行 Worker'}
+            </span>
+            ${
+              elapsed
+                ? `<span class="lt-elapsed" data-live-elapsed-since="${Number(n.startedAt)}" data-live-elapsed-prefix="">⏱ ${esc(elapsed)}</span>`
+                : `<span class="lt-badge">${esc(n.badge || '')}</span>`
+            }
+          </div>
+          <div class="lt-title">${esc(n.title)}</div>
+          <div class="lt-sub">${esc(n.agentDisplay || n.subtitle || n.dispatchId || '')}</div>
+        </button>
+      `
+    }
+    // kind === 'chat'
+    const chatElapsed = n.startedAt ? formatLiveElapsed(n.startedAt) : ''
+    return `
+      <button
+        type="button"
+        class="live-topo-node kind-chat"
+        data-action="open-active-chat"
+        data-bot="${esc(n.botName)}"
+        data-chat="${esc(n.chatId || '')}"
+        data-workspace="${esc(n.workspaceId || '')}"
+        data-terminal="${esc(n.terminalId || '')}"
+        title="点击直达 Bot「${esc(n.botName)}」运行中对话窗口"
+      >
+        <div class="lt-head">
+          <span class="lt-kind-pill pill-chat"><span class="lt-live-dot dot-chat"></span>💬 活跃对话</span>
+          ${
+            chatElapsed
+              ? `<span class="lt-elapsed" data-live-elapsed-since="${Number(n.startedAt)}" data-live-elapsed-prefix="">⏱ ${esc(chatElapsed)}</span>`
+              : ''
+          }
+        </div>
+        <div class="lt-title">${esc(n.title)}</div>
+        <div class="lt-sub">${esc(n.botName)}${n.agentDisplay ? ` · ${esc(n.agentDisplay)}` : ''}</div>
+      </button>
+    `
+  }
+
+  function renderLiveExecutionTopologySection(topo, opts) {
+    const options = opts || {}
+    const effectiveDir = state.layoutDirManual
+      ? state.layoutDir
+      : typeof window !== 'undefined' && window.innerWidth && window.innerWidth < 560
+        ? 'TB'
+        : 'LR'
+    const layout = computeLiveTopologyLayout(topo, effectiveDir)
+    const sum = topo.summary || {}
+
+    const headersHtml = layout.tierHeaders
+      .map(
+        (h) => `
+          <div class="live-topo-tier-head" style="left:${h.x}px;top:${h.y}px;width:${h.width}px;">
+            <span>${esc(h.label)}</span>
+            <span class="lt-tier-count">${h.count}</span>
+          </div>
+        `
+      )
+      .join('')
+
+    const edgesHtml = layout.edges
+      .map((e) => {
+        const cls =
+          e.kind === 'depends'
+            ? 'lt-edge-depends'
+            : e.kind === 'chat'
+              ? 'lt-edge-chat'
+              : e.kind === 'owns'
+                ? 'lt-edge-owns'
+                : 'lt-edge-executes'
+        const marker =
+          e.kind === 'depends'
+            ? 'url(#lt-arrow-dep)'
+            : e.kind === 'chat'
+              ? 'url(#lt-arrow-chat)'
+              : 'url(#lt-arrow-exec)'
+        return `<path class="lt-edge ${cls}" d="${e.path}" marker-end="${marker}" />`
+      })
+      .join('')
+
+    const nodesHtml = (topo.nodes || [])
+      .map((n) => {
+        const p = layout.posById[n.id]
+        if (!p) return ''
+        return `
+          <div class="live-topo-node-wrap" style="left:${p.x}px;top:${p.y}px;width:${p.width}px;height:${p.height}px;">
+            ${renderLiveTopologyNodeCard(n)}
+          </div>
+        `
+      })
+      .join('')
+
+    const modeSwitchHtml = options.showModeToggle
+      ? `
+        <div class="topo-mode-switch" role="tablist" aria-label="拓扑模式">
+          <button type="button" class="topo-mode-btn ${options.activeMode === 'deps' ? 'active' : ''}" data-action="dag-topo-mode" data-mode="deps">🔗 依赖链</button>
+          <button type="button" class="topo-mode-btn ${options.activeMode === 'live' ? 'active' : ''}" data-action="dag-topo-mode" data-mode="live">🔥 实时并发</button>
+        </div>
+      `
+      : ''
+
+    return `
+      <section class="deck-section live-topo-section">
+        <div class="section-bar">
+          <div class="section-title">
+            <span>⚡ 实时运行并发拓扑图</span>
+            <span class="section-meta">
+              ${sum.activeBots || 0} Bot → ${sum.runningItems || 0} 任务 → ${sum.runningWorkers || 0} Worker${sum.activeChats ? ` + ${sum.activeChats} 对话` : ''}${sum.itemDependencyEdges ? ` · ${sum.itemDependencyEdges} 条任务依赖边` : ''} · 🔥 真实并发 ${sum.totalConcurrency || 0}
+            </span>
+          </div>
+          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+            ${modeSwitchHtml}
+            <button type="button" class="icon-btn" data-action="open-workers-view" data-filter="running" title="查看全部 Worker 并发明细">
+              ⚙ Worker 列表
+            </button>
+            <button type="button" class="icon-btn" data-action="toggle-dir" title="切换拓扑流向">
+              ${effectiveDir === 'LR' ? '⇄ 水平流' : '⇅ 垂直流'}
+            </button>
+          </div>
+        </div>
+        <div class="dag-canvas-shell live-topo-shell">
+          <div class="dag-stage live-topo-stage" style="width:${layout.width}px;height:${layout.height}px;min-width:100%;">
+            ${headersHtml}
+            <svg class="dag-edges-svg live-topo-edges-svg" style="width:${layout.width}px;height:${layout.height}px;" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}" height="${layout.height}">
+              <defs>
+                <marker id="lt-arrow-exec" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#10b981" />
+                </marker>
+                <marker id="lt-arrow-chat" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#06b6d4" />
+                </marker>
+                <marker id="lt-arrow-dep" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f59e0b" />
+                </marker>
+              </defs>
+              ${edgesHtml}
+            </svg>
+            ${nodesHtml}
+          </div>
+        </div>
+      </section>
+    `
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Workers Concurrency View (⚙ Worker 维度与真实并发监控)
+  // ---------------------------------------------------------------------------
+  function renderWorkerCard(w) {
+    const statusMeta = {
+      running: { label: '运行中', cls: 'ws-running', icon: '🟢' },
+      waiting: { label: '等待中', cls: 'ws-waiting', icon: '🟡' },
+      completed: { label: '近期完成', cls: 'ws-completed', icon: '✅' },
+      failed: { label: '失败/停止', cls: 'ws-failed', icon: '🔴' }
+    }[w.status] || { label: w.rawState || '未知', cls: 'ws-failed', icon: '⚪' }
+
+    const isOpening = state.openingWorkerKey === w.dispatchId
+    const hasLiveTerminal = Boolean(
+      w.terminalId && (w.status === 'running' || w.status === 'waiting' || w.terminalState === 'active')
+    )
+    const wsLabel = [w.repo, w.workspaceName].filter(Boolean).join(' / ')
+
+    return `
+      <article class="worker-card ${statusMeta.cls}" data-worker-dispatch="${esc(w.dispatchId)}">
+        <div class="worker-card-top">
+          <div class="worker-card-badges">
+            <span class="worker-status-badge ${statusMeta.cls}" title="原始状态：${esc(w.rawState || w.status)}${w.liveness ? ` · liveness=${esc(w.liveness)}` : ''}">
+              ${w.status === 'running' ? '<span class="worker-pulse-dot"></span>' : statusMeta.icon}
+              <span>${statusMeta.label}</span>
+            </span>
+            <button
+              type="button"
+              class="worker-bot-pill"
+              data-action="worker-filter-bot-chip"
+              data-bot="${esc(w.botName)}"
+              title="点击仅看 Bot「${esc(w.botName)}」的 Worker"
+            >🤖 ${esc(w.botName)}${w.hostLabel ? ` · ${esc(w.hostLabel)}` : ''}</button>
+            ${
+              w.agentDisplay
+                ? `<span class="worker-agent-pill" title="执行 Agent 与模型：${esc(w.agentDisplay)}">⚡ ${esc(w.agent || '')}${w.model ? `<span class="worker-model-tag">${esc(w.model)}</span>` : ''}</span>`
+                : ''
+            }
+          </div>
+          ${formatWorkerTimingBadge(w)}
+        </div>
+
+        <div class="worker-card-title" title="${esc(w.title)}">${esc(w.shortTitle || w.title)}</div>
+
+        <div class="worker-card-meta">
+          ${
+            w.itemNumber != null
+              ? `<button
+                  type="button"
+                  class="worker-meta-chip chip-item"
+                  data-action="jump-to-dag-node"
+                  data-bot="${esc(w.botName)}"
+                  data-node="${w.itemNumber}"
+                  title="点击查看关联 Item #${w.itemNumber} 详情"
+                >📋 #${w.itemNumber}${w.itemTitle ? ` ${esc(w.itemTitle.slice(0, 28))}` : ''}</button>`
+              : ''
+          }
+          <span class="worker-meta-chip chip-dispatch" title="Dispatch ID: ${esc(w.dispatchId)}${w.taskId ? ` · Task ID: ${esc(w.taskId)}` : ''}">🆔 ${esc(w.dispatchId)}</span>
+          ${
+            wsLabel
+              ? `<span class="worker-meta-chip chip-ws" title="工作区：${esc(wsLabel)}${w.branch ? ` (${esc(w.branch)})` : ''}">📁 ${esc(wsLabel)}${w.branch ? ` · 🌿 ${esc(w.branch)}` : ''}</span>`
+              : w.branch
+                ? `<span class="worker-meta-chip chip-ws">🌿 ${esc(w.branch)}</span>`
+                : ''
+          }
+          ${
+            w.sourceTitle
+              ? `<span class="worker-meta-chip chip-source" title="发起对话：${esc(w.sourceTitle)}">💬 ${esc(w.sourceTitle)}</span>`
+              : ''
+          }
+          ${
+            w.pr
+              ? `<button type="button" class="worker-meta-chip chip-pr" data-action="open-external" data-url="${esc(w.pr)}" title="打开关联 PR">🔗 PR ↗</button>`
+              : ''
+          }
+        </div>
+
+        <div class="worker-card-actions">
+          <button
+            type="button"
+            class="action-btn ${hasLiveTerminal ? 'primary' : ''}"
+            ${isOpening ? 'disabled' : ''}
+            data-action="open-worker"
+            data-dispatch="${esc(w.dispatchId)}"
+            data-bot="${esc(w.botName)}"
+            data-env="${esc(w.environment || '')}"
+            data-terminal="${esc(w.terminalId || '')}"
+            data-workspace="${esc(w.workspaceId || '')}"
+            data-item="${w.itemNumber != null ? w.itemNumber : ''}"
+            data-chat="${esc(w.chatId || '')}"
+          >
+            ${isOpening ? '定位中…' : hasLiveTerminal ? '🎯 定位实时终端' : '↗ 定位对话/工作区'}
+          </button>
+          ${
+            w.itemNumber != null
+              ? `<button
+                  type="button"
+                  class="action-btn"
+                  data-action="jump-to-dag-node"
+                  data-bot="${esc(w.botName)}"
+                  data-node="${w.itemNumber}"
+                >查看 #${w.itemNumber}</button>`
+              : ''
+          }
+        </div>
+      </article>
+    `
+  }
+
+  function renderWorkersView() {
+    if (state.dagLoading && !state.dag) {
+      return `
+        <div class="boot-splash">
+          <div class="boot-spinner"></div>
+          <span>正在同步全 Bot Worker 状态与真实并发数据…</span>
+        </div>
+      `
+    }
+
+    const dag = state.dag
+    if (!dag) {
+      return `
+        <div class="empty-box">
+          <div>暂未加载到 Worker 并发数据</div>
+          <div style="margin-top:8px;">
+            <button type="button" class="action-btn primary" data-action="refresh-all">重新加载</button>
+          </div>
+        </div>
+      `
+    }
+
+    const allWorkers = resolveWorkersFromDag(dag)
+    const conc = resolveConcurrencyForDag(dag)
+    const dagChatStats = dag.chatStats || { running: conc.activeChats || 0, items: [], globalItems: [] }
+    const activeChatItems = Array.isArray(dagChatStats.items) ? dagChatStats.items : []
+
+    // Count buckets across current scope
+    let cRunning = 0
+    let cWaiting = 0
+    let cCompleted = 0
+    let cFailed = 0
+    for (const w of allWorkers) {
+      if (w.status === 'running') cRunning += 1
+      else if (w.status === 'waiting') cWaiting += 1
+      else if (w.status === 'completed') cCompleted += 1
+      else cFailed += 1
+    }
+
+    // Per-bot concurrency strip
+    const botNames = new Set((dag.bots || []).map((b) => b.name))
+    for (const w of allWorkers) if (w.botName) botNames.add(w.botName)
+    for (const k of Object.keys(conc.byBot || {})) botNames.add(k)
+
+    const botConcChips = Array.from(botNames)
+      .map((name) => {
+        const bc = (conc.byBot && conc.byBot[name]) || {
+          runningWorkers: allWorkers.filter((w) => w.botName === name && w.status === 'running').length,
+          waitingWorkers: allWorkers.filter((w) => w.botName === name && w.status === 'waiting').length,
+          activeChats: activeChatItems.filter((c) => c.botId === name && c.state === 'working').length,
+          totalConcurrency: 0
+        }
+        const totalConc = Number.isFinite(bc.totalConcurrency)
+          ? bc.totalConcurrency
+          : bc.runningWorkers + bc.activeChats
+        const wTotal = allWorkers.filter((w) => w.botName === name).length
+        return { name, ...bc, totalConcurrency: totalConc, wTotal }
+      })
+      .sort((a, b) => {
+        if (b.totalConcurrency !== a.totalConcurrency) return b.totalConcurrency - a.totalConcurrency
+        if (b.runningWorkers !== a.runningWorkers) return b.runningWorkers - a.runningWorkers
+        return b.wTotal - a.wTotal
+      })
+
+    // Apply Worker View local filters (status, bot chip, keyword)
+    const q = (state.workerSearch || '').trim().toLowerCase()
+    const filtered = allWorkers.filter((w) => {
+      if (state.workerStatusFilter !== 'all' && w.status !== state.workerStatusFilter) return false
+      if (state.workerBotFilter !== 'all' && w.botName !== state.workerBotFilter) return false
+      if (q) {
+        const hay = [
+          w.title,
+          w.botName,
+          w.dispatchId,
+          w.taskId || '',
+          w.agentDisplay || w.agent || '',
+          w.itemNumber != null ? `#${w.itemNumber}` : '',
+          w.itemTitle || '',
+          w.workspaceName || '',
+          w.repo || '',
+          w.branch || '',
+          w.sourceTitle || ''
+        ]
+          .join(' ')
+          .toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+
+    const liveFiltered = filtered.filter((w) => w.status === 'running' || w.status === 'waiting')
+    const histFiltered = filtered.filter((w) => w.status !== 'running' && w.status !== 'waiting')
+
+    const chatsDrawerHtml = state.workerShowActiveChats
+      ? renderActiveChatsPanel({
+          title: `💬 活跃对话窗口 (${activeChatItems.length}，已与 Worker 严格去重)`,
+          items: activeChatItems,
+          showBotTag: true,
+          closeAction: 'worker-toggle-chats',
+          emptyMessage: '当前暂无运行中的活跃对话窗口'
+        })
+      : ''
+
+    const noticeHtml = state.workerActionError
+      ? `<div class="notice-bar error"><span>${esc(state.workerActionError)}</span><button type="button" class="drawer-close" data-action="dismiss-worker-notice" title="关闭">×</button></div>`
+      : state.workerActionNotice
+        ? `<div class="notice-bar success"><span>${esc(state.workerActionNotice)}</span><button type="button" class="drawer-close" data-action="dismiss-worker-notice" title="关闭">×</button></div>`
+        : ''
+
+    let listHtml = ''
+    if (filtered.length === 0) {
+      listHtml = `
+        <div class="empty-box">
+          <div style="font-weight:600;color:var(--text-primary);">当前筛选条件下暂无匹配 Worker</div>
+          <div class="section-meta" style="margin-top:4px;">可尝试清除关键词或切换回「全部」查看全部 ${allWorkers.length} 条记录</div>
+          ${
+            state.workerStatusFilter !== 'all' || state.workerBotFilter !== 'all' || q
+              ? `<div style="margin-top:8px;"><button type="button" class="action-btn" data-action="worker-reset-filters">重置筛选</button></div>`
+              : ''
+          }
+        </div>
+      `
+    } else if (state.workerStatusFilter === 'all' && liveFiltered.length > 0 && histFiltered.length > 0) {
+      listHtml = `
+        <section class="deck-section">
+          <div class="section-bar">
+            <div class="section-title">
+              <span>⚡ 运行中 / 等待中 Worker（置顶）</span>
+              <span class="section-meta">${liveFiltered.length} 个活跃执行体</span>
+            </div>
+          </div>
+          <div class="workers-grid">${liveFiltered.map(renderWorkerCard).join('')}</div>
+        </section>
+        <section class="deck-section">
+          <div class="section-bar">
+            <div class="section-title">
+              <span>🕘 近期历史 Worker</span>
+              <span class="section-meta">${histFiltered.length} 条近期记录</span>
+            </div>
+          </div>
+          <div class="workers-grid">${histFiltered.map(renderWorkerCard).join('')}</div>
+        </section>
+      `
+    } else {
+      listHtml = `<div class="workers-grid">${filtered.map(renderWorkerCard).join('')}</div>`
+    }
+
+    return `
+      ${noticeHtml}
+      <section class="concurrency-hero" role="region" aria-label="真实并发汇总">
+        <button type="button" class="conc-kpi-card kpi-total ${conc.totalConcurrency > 0 ? 'is-hot' : ''}" data-action="jump-running-topology" title="${esc(conc.formula)} — 点击查看实时运行拓扑图">
+          <div class="conc-kpi-label">🔥 真实总并发</div>
+          <div class="conc-kpi-val">${conc.totalConcurrency}</div>
+          <div class="conc-kpi-sub">${conc.runningWorkers}W + ${conc.activeChats}对话 · 查看拓扑 →</div>
+        </button>
+        <button type="button" class="conc-kpi-card kpi-workers ${cRunning > 0 ? 'is-live' : ''}" data-action="worker-status-filter" data-status="running" title="点击只看运行中 Worker">
+          <div class="conc-kpi-label">⚙ 运行中 Worker</div>
+          <div class="conc-kpi-val">${cRunning}</div>
+          <div class="conc-kpi-sub">等待 ${cWaiting} · 总记录 ${allWorkers.length}</div>
+        </button>
+        <button type="button" class="conc-kpi-card kpi-chats ${conc.activeChats > 0 ? 'is-live' : ''}" data-action="worker-toggle-chats" title="点击展开/收起正在执行中的活跃对话（已排除空闲/历史与重叠 Worker）">
+          <div class="conc-kpi-label">💬 活跃对话</div>
+          <div class="conc-kpi-val">${conc.activeChats}</div>
+          <div class="conc-kpi-sub">已与 Worker 去重 ${state.workerShowActiveChats ? '▴' : '▾'}</div>
+        </button>
+        <button type="button" class="conc-kpi-card kpi-history" data-action="worker-status-filter" data-status="${cFailed > 0 ? 'failed' : 'completed'}" title="近期完成 ${cCompleted} · 失败或停止 ${cFailed}">
+          <div class="conc-kpi-label">📊 近期结算</div>
+          <div class="conc-kpi-val">${cCompleted}<span class="conc-kpi-slash">/${cFailed}</span></div>
+          <div class="conc-kpi-sub">✅ ${cCompleted} 完成 · 🔴 ${cFailed} 异常</div>
+        </button>
+      </section>
+
+      <div class="concurrency-formula-bar" title="${esc(conc.formula)}">
+        <span>📐 ${esc(conc.formula)}</span>
+      </div>
+
+      ${chatsDrawerHtml}
+
+      ${
+        botConcChips.length > 0
+          ? `
+            <div class="bot-concurrency-strip" role="region" aria-label="各 Bot 实时并发分布">
+              <button
+                type="button"
+                class="bot-conc-chip ${state.workerBotFilter === 'all' ? 'active' : ''}"
+                data-action="worker-filter-bot-chip"
+                data-bot="all"
+              >
+                <span>全部 Bot</span>
+                <span class="bcc-num">${conc.totalConcurrency} 并发</span>
+              </button>
+              ${botConcChips
+                .map(
+                  (b) => `
+                  <button
+                    type="button"
+                    class="bot-conc-chip ${b.totalConcurrency > 0 ? 'is-live' : ''} ${state.workerBotFilter === b.name ? 'active' : ''}"
+                    data-action="worker-filter-bot-chip"
+                    data-bot="${esc(b.name)}"
+                    title="${esc(b.name)}：运行中 ${b.runningWorkers}W · 等待 ${b.waitingWorkers}W · 活跃对话 ${b.activeChats} · 总并发 ${b.totalConcurrency}"
+                  >
+                    <span class="bcc-dot"></span>
+                    <span>${esc(b.name)}</span>
+                    <span class="bcc-num">${b.runningWorkers}W${b.activeChats > 0 ? `+${b.activeChats}💬` : ''}</span>
+                  </button>
+                `
+                )
+                .join('')}
+            </div>
+          `
+          : ''
+      }
+
+      <div class="workers-toolbar">
+        <div class="stat-capsules" role="toolbar" aria-label="Worker 状态筛选">
+          <button type="button" class="capsule ${state.workerStatusFilter === 'all' ? 'active' : ''}" data-action="worker-status-filter" data-status="all">
+            <span>全部</span><span class="cap-count">${allWorkers.length}</span>
+          </button>
+          <button type="button" class="capsule cap-working ${state.workerStatusFilter === 'running' ? 'active' : ''}" data-action="worker-status-filter" data-status="running">
+            <span>🟢 运行中</span><span class="cap-count">${cRunning}</span>
+          </button>
+          <button type="button" class="capsule cap-blocked ${state.workerStatusFilter === 'waiting' ? 'active' : ''}" data-action="worker-status-filter" data-status="waiting">
+            <span>🟡 等待中</span><span class="cap-count">${cWaiting}</span>
+          </button>
+          <button type="button" class="capsule cap-done ${state.workerStatusFilter === 'completed' ? 'active' : ''}" data-action="worker-status-filter" data-status="completed">
+            <span>✅ 近期完成</span><span class="cap-count">${cCompleted}</span>
+          </button>
+          <button type="button" class="capsule cap-needs ${state.workerStatusFilter === 'failed' ? 'active' : ''}" data-action="worker-status-filter" data-status="failed">
+            <span>🔴 失败/停止</span><span class="cap-count">${cFailed}</span>
+          </button>
+        </div>
+        <div class="workers-search-wrap">
+          <input
+            type="search"
+            class="search-input"
+            aria-label="搜索 Worker"
+            placeholder="搜索任务标题 / Bot / dispatchId / 模型 / #Item…"
+            value="${esc(state.workerSearch)}"
+            data-action="worker-search"
+          />
+        </div>
+      </div>
+
+      ${listHtml}
+    `
+  }
+
   function renderWorkerOverviewBar(opts) {
     const active = Number(opts.active) || 0
     const total = Math.max(active, Number(opts.total) || 0)
@@ -2434,13 +3541,26 @@
 
     return `
       <div class="worker-overview-wrap">
-        <div class="worker-overview-strip" role="region" aria-label="Worker 与运行中对话统计总览">
+        <div class="worker-overview-strip" role="region" aria-label="真实并发、Worker 与运行中对话统计总览">
           <div class="worker-overview-main">
-            <span class="worker-overview-title">⚙ ${esc(opts.scopeLabel || 'Worker 统计')}</span>
-            <span class="worker-metric-pill ${active > 0 ? 'is-live' : ''}">
+            <button
+              type="button"
+              class="concurrency-pill ${(active + chatRunning) > 0 ? 'is-live' : ''}"
+              data-action="jump-running-topology"
+              title="${esc(opts.formula || `真实总并发 ${active + chatRunning} = ${active} 运行中 Worker + ${chatRunning} 活跃对话（已去重）`)} · 点击查看实时运行拓扑图"
+            >
+              <span>🔥 真实并发 <strong>${Number.isFinite(opts.totalConcurrency) ? opts.totalConcurrency : active + chatRunning}</strong></span>
+            </button>
+            <button
+              type="button"
+              class="worker-metric-pill is-clickable ${active > 0 ? 'is-live' : ''}"
+              data-action="open-workers-view"
+              data-filter="${active > 0 ? 'running' : 'all'}"
+              title="点击切换到「Worker」维度查看全部运行中与近期 Worker 明细"
+            >
               <span class="worker-metric-dot"></span>
-              <span>运行中 <strong>${active}</strong> / 总 Worker <strong>${total}</strong></span>
-            </span>
+              <span>⚙ Worker <strong>${active}</strong>/${total}</span>
+            </button>
             <button
               type="button"
               aria-pressed="${chatsOpen}"
@@ -2457,7 +3577,7 @@
           </div>
           ${
             showGlobal
-              ? `<div class="worker-overview-global" title="全部 Bot 汇总运行中 / 总 Worker 数与活跃对话数">全部 Bot <strong>${gActive}</strong>/${gTotal}W · 💬<strong>${globalChatRunning}</strong></div>`
+              ? `<div class="worker-overview-global" title="全部 Bot 汇总去重真实并发、运行中 Worker 与活跃对话数">全部 Bot 🔥<strong>${gActive + globalChatRunning}</strong> (${gActive}/${gTotal}W · 💬${globalChatRunning})</div>`
               : ''
           }
         </div>
@@ -3029,11 +4149,17 @@
         ? globalCs.running
         : globalChatItems.length
     const allNeedsYou = getGlobalNeedsYouItems()
+    const boardConc = data.concurrency || {
+      totalConcurrency: (globalWs.active || 0) + (globalChatRunning || 0),
+      formula: `真实总并发 ${(globalWs.active || 0) + (globalChatRunning || 0)} = ${globalWs.active || 0} 运行中 Worker + ${globalChatRunning || 0} 活跃对话（已去重）`
+    }
     const boardWorkerOverviewHtml = renderWorkerOverviewBar({
       scopeLabel: '全局 Worker',
       active: globalWs.active,
       total: globalWs.total,
       finished: globalWs.finished,
+      totalConcurrency: boardConc.totalConcurrency,
+      formula: boardConc.formula,
       showGlobal: false,
       chatLabel: '对话运行中',
       chatRunning: globalChatRunning,
@@ -3167,7 +4293,24 @@
           >
             <span>🟡 需要你</span><span class="cap-count">${botNeeds.length}</span>
           </button>
-          <span class="mini-chip ${bot.workerStats && bot.workerStats.active > 0 ? 'worker-live' : ''}" title="运行中 ${bot.workerStats ? bot.workerStats.active : 0} / 总 Worker ${bot.workerStats ? bot.workerStats.total : 0}（已结束 ${bot.workerStats ? bot.workerStats.finished : 0}）">⚙ Worker ${bot.workerStats ? bot.workerStats.active : 0}/${bot.workerStats ? bot.workerStats.total : 0}</span>
+          <button
+            type="button"
+            class="capsule cap-conc ${((bot.concurrency && bot.concurrency.totalConcurrency) || ((bot.workerStats ? bot.workerStats.active : 0) + botChatRunning)) > 0 ? 'is-live' : ''}"
+            data-action="open-workers-view"
+            data-bot="${esc(bot.name)}"
+            data-filter="${bot.workerStats && bot.workerStats.active > 0 ? 'running' : 'all'}"
+            title="点击查看「${esc(bot.name)}」Worker 并发详情（运行中 ${bot.workerStats ? bot.workerStats.active : 0}W + 活跃对话 ${botChatRunning}）"
+          >
+            <span>🔥 并发</span><span class="cap-count">${(bot.concurrency && Number.isFinite(bot.concurrency.totalConcurrency)) ? bot.concurrency.totalConcurrency : (bot.workerStats ? bot.workerStats.active : 0) + botChatRunning}</span>
+          </button>
+          <button
+            type="button"
+            class="mini-chip is-clickable ${bot.workerStats && bot.workerStats.active > 0 ? 'worker-live' : ''}"
+            data-action="open-workers-view"
+            data-bot="${esc(bot.name)}"
+            data-filter="${bot.workerStats && bot.workerStats.active > 0 ? 'running' : 'all'}"
+            title="运行中 ${bot.workerStats ? bot.workerStats.active : 0} / 总 Worker ${bot.workerStats ? bot.workerStats.total : 0} · 点击查看明细"
+          >⚙ Worker ${bot.workerStats ? bot.workerStats.active : 0}/${bot.workerStats ? bot.workerStats.total : 0}</button>
           <button
             type="button"
             aria-pressed="${isBotChatsOpen}"
@@ -3301,6 +4444,16 @@
             <div class="board-row">
               <div class="section-title">🤖 ${esc(bot.name)}${bot.hostLabel ? ` <span class="mini-chip host-chip" title="配对主机：${esc(bot.hostLabel)}">🔗 ${esc(bot.hostLabel)}</span>` : ''} <span class="section-meta">(${projects.length} 工作区 · ⚙ ${bw.active}/${bw.total} Worker · 💬 ${bcRunning} 对话 · ${bot.sessionStats ? bot.sessionStats.total : 0} 会话)</span></div>
               <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <button
+                  type="button"
+                  class="capsule cap-conc ${(bw.active + bcRunning) > 0 ? 'is-live' : ''}"
+                  data-action="open-workers-view"
+                  data-bot="${esc(bot.name)}"
+                  data-filter="${bw.active > 0 ? 'running' : 'all'}"
+                  title="「${esc(bot.name)}」真实并发：${bw.active} Worker + ${bcRunning} 活跃对话 · 点击查看该 Bot 的 Worker 列表"
+                >
+                  <span>${(bw.active + bcRunning) > 0 ? '🔥' : '⚙'} 并发 ${bw.active + bcRunning}</span><span class="cap-count">${bw.active}W</span>
+                </button>
                 <button
                   type="button"
                   aria-pressed="${isBotChatsOpen}"
@@ -3528,7 +4681,7 @@
     const totalWAll = bots.reduce((s, b) => s + (b.totalWorkerCount || 0), 0)
     const totalChatsAll = bots.reduce((s, b) => s + (b.runningChatCount || 0), 0)
 
-    const isDagBackedView = state.view === 'dag' || state.view === 'planning'
+    const isDagBackedView = state.view === 'dag' || state.view === 'workers' || state.view === 'planning'
     const showHostSelect = isDagBackedView && hosts.length > 1 && remoteHosts.length > 0
     const showSingleRemoteBadge = hosts.length === 1 && remoteHosts.length === 1
     const hostControlHtml = showHostSelect
@@ -3590,22 +4743,34 @@
       planningSubText = `${pGroups.filter((g) => g.summary.open > 0).length} 活跃组 · ${pDone}/${pTot} 已完成 (${pPct}%)${pUrg > 0 ? ` · 🔥 ${pUrg} 临期` : ''}`
     }
 
+    const headerConc = resolveConcurrencyForDag(dag)
+    const liveWorkerBadgeCount = getGlobalLiveWorkerCount()
+    const boardTotalConc =
+      state.board && state.board.concurrency && Number.isFinite(state.board.concurrency.totalConcurrency)
+        ? state.board.concurrency.totalConcurrency
+        : (boardWs ? boardWs.active : 0) + boardChatCount
+
     const subStatus =
       state.view === 'dag' && dag && dag.stats
-        ? `<span class="live-dot"></span><span>运行中 ${dag.stats.activeWorkers} / 总 Worker ${dag.stats.totalWorkers ?? dag.stats.activeWorkers} · 💬 ${dagChatCount} 对话 · ${visibleEdgeCount} ${state.showDone ? '总' : '活跃'}依赖边</span>`
-        : state.view === 'planning'
-          ? `<span class="live-dot"></span><span>${esc(planningSubText)}</span>`
-          : state.view === 'board' && state.board
-            ? `<span class="live-dot"></span><span>运行中 ${boardWs ? boardWs.active : 0} / 总 Worker ${boardWs ? boardWs.total : 0} · 💬 ${boardChatCount} 对话 · ${state.board.bots.length} Bot</span>`
-            : `<span class="live-dot"></span><span>Bot 工作区与会话看板</span>`
+        ? `<span class="live-dot"></span><span>🔥 真实并发 ${headerConc.totalConcurrency}（${headerConc.runningWorkers}W + ${headerConc.activeChats}对话） · ${visibleEdgeCount} ${state.showDone ? '总' : '活跃'}依赖边</span>`
+        : state.view === 'workers' && dag
+          ? `<span class="live-dot"></span><span>⚙ ${headerConc.runningWorkers} 运行中${headerConc.waitingWorkers ? ` · ${headerConc.waitingWorkers} 等待` : ''} · 💬 ${headerConc.activeChats} 对话 · 🔥 真实并发 ${headerConc.totalConcurrency}</span>`
+          : state.view === 'planning'
+            ? `<span class="live-dot"></span><span>${esc(planningSubText)}</span>`
+            : state.view === 'board' && state.board
+              ? `<span class="live-dot"></span><span>🔥 真实并发 ${boardTotalConc}（${boardWs ? boardWs.active : 0}W + ${boardChatCount}对话） · ${state.board.bots.length} Bot</span>`
+              : `<span class="live-dot"></span><span>Bot 工作区与会话看板</span>`
 
     const brandTitleText =
       state.view === 'dag'
         ? '机器人任务拓扑工坊'
-        : state.view === 'planning'
-          ? '项目规划视图'
-          : 'Bot 项目看板'
-    const brandIconText = state.view === 'planning' ? '📅' : '🤖'
+        : state.view === 'workers'
+          ? 'Worker 并发监控'
+          : state.view === 'planning'
+            ? '项目规划视图'
+            : 'Bot 项目看板'
+    const brandIconText =
+      state.view === 'workers' ? '⚙' : state.view === 'planning' ? '📅' : '🤖'
 
     root.innerHTML = `
       <header class="cmd-header">
@@ -3619,6 +4784,10 @@
         <div class="header-controls">
           <div class="view-switch" role="tablist" aria-label="视图切换">
             <button type="button" role="tab" aria-selected="${state.view === 'dag'}" class="view-btn ${state.view === 'dag' ? 'active' : ''}" data-action="switch-view" data-view="dag">🤖 拓扑工坊</button>
+            <button type="button" role="tab" aria-selected="${state.view === 'workers'}" class="view-btn view-btn-workers ${state.view === 'workers' ? 'active' : ''}" data-action="switch-view" data-view="workers">
+              <span>⚙ Worker</span>
+              <span class="tab-live-badge ${liveWorkerBadgeCount > 0 ? 'is-live' : ''}">${liveWorkerBadgeCount}</span>
+            </button>
             <button type="button" role="tab" aria-selected="${state.view === 'planning'}" class="view-btn ${state.view === 'planning' ? 'active' : ''}" data-action="switch-view" data-view="planning">📅 规划视图</button>
             <button type="button" role="tab" aria-selected="${state.view === 'board'}" class="view-btn ${state.view === 'board' ? 'active' : ''}" data-action="switch-view" data-view="board">📋 看板列表</button>
           </div>
@@ -3648,7 +4817,7 @@
       </header>
       ${renderAppearancePopover()}
       <main class="main-body">
-        ${state.view === 'dag' ? renderDagView() : state.view === 'planning' ? renderPlanningView() : renderBoardView()}
+        ${state.view === 'dag' ? renderDagView() : state.view === 'workers' ? renderWorkersView() : state.view === 'planning' ? renderPlanningView() : renderBoardView()}
       </main>
       <footer class="cmd-footer">
         <span>Bot DAG Command Deck · ${PANEL_VERSION}</span>
@@ -3789,11 +4958,136 @@
 
     if (action === 'switch-view') {
       const next = target.getAttribute('data-view')
-      if (next === 'dag' || next === 'planning' || next === 'board') {
+      if (next === 'dag' || next === 'workers' || next === 'planning' || next === 'board') {
         state.view = next
         render()
         if (next === 'board' && !state.board) void refreshBoard()
-        if ((next === 'dag' || next === 'planning') && !state.dag) void refreshDag(false)
+        if ((next === 'dag' || next === 'workers' || next === 'planning') && !state.dag) void refreshDag(false)
+      }
+      return
+    }
+
+    if (action === 'open-workers-view') {
+      const nextFilter = target.getAttribute('data-filter') || 'all'
+      const nextBot = target.getAttribute('data-bot') || ''
+      state.view = 'workers'
+      state.workerStatusFilter = ['all', 'running', 'waiting', 'completed', 'failed'].includes(nextFilter)
+        ? nextFilter
+        : 'all'
+      state.workerBotFilter = nextBot || 'all'
+      state.workerActionError = null
+      render()
+      if (!state.dag) void refreshDag(false)
+      return
+    }
+
+    if (action === 'jump-running-topology') {
+      state.view = 'dag'
+      state.statusFilter = 'working'
+      state.dagTopoMode = 'live'
+      render()
+      if (!state.dag) void refreshDag(false)
+      return
+    }
+
+    if (action === 'dag-topo-mode') {
+      const mode = target.getAttribute('data-mode')
+      if (mode === 'deps' || mode === 'live' || mode === 'auto') {
+        state.dagTopoMode = mode
+        render()
+      }
+      return
+    }
+
+    if (action === 'live-topo-bot') {
+      const bName = target.getAttribute('data-bot') || ''
+      if (bName) {
+        state.selectedBot = state.selectedBot === bName ? 'all' : bName
+        state.selectedNodeNum = null
+        render()
+        void refreshDag(true)
+      }
+      return
+    }
+
+    if (action === 'worker-status-filter') {
+      const st = target.getAttribute('data-status') || 'all'
+      state.workerStatusFilter =
+        state.workerStatusFilter === st && st !== 'all' ? 'all' : st
+      render()
+      return
+    }
+
+    if (action === 'worker-filter-bot-chip') {
+      const b = target.getAttribute('data-bot') || 'all'
+      state.workerBotFilter = state.workerBotFilter === b && b !== 'all' ? 'all' : b
+      render()
+      return
+    }
+
+    if (action === 'worker-toggle-chats') {
+      state.workerShowActiveChats = !state.workerShowActiveChats
+      render()
+      return
+    }
+
+    if (action === 'worker-reset-filters') {
+      state.workerStatusFilter = 'all'
+      state.workerBotFilter = 'all'
+      state.workerSearch = ''
+      render()
+      return
+    }
+
+    if (action === 'dismiss-worker-notice') {
+      state.workerActionNotice = null
+      state.workerActionError = null
+      render()
+      return
+    }
+
+    if (action === 'open-worker') {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+      const dispatchId = target.getAttribute('data-dispatch') || ''
+      const botName = target.getAttribute('data-bot') || ''
+      const env = target.getAttribute('data-env') || ''
+      const terminalId = target.getAttribute('data-terminal') || ''
+      const workspaceId = target.getAttribute('data-workspace') || ''
+      const itemRaw = target.getAttribute('data-item') || ''
+      const itemNumber = itemRaw ? Number(itemRaw) : null
+      const chatId = target.getAttribute('data-chat') || ''
+      if (!dispatchId && !terminalId && !workspaceId) return
+      state.openingWorkerKey = dispatchId || terminalId
+      state.workerActionNotice = null
+      state.workerActionError = null
+      state.dagActionNotice = null
+      state.dagActionError = null
+      render()
+      try {
+        const res = await requestWorker('worker.open', {
+          dispatchId,
+          botName: botName || null,
+          environment: env || null,
+          terminalId: terminalId || null,
+          workspaceId: workspaceId || null,
+          itemNumber: Number.isInteger(itemNumber) ? itemNumber : null,
+          chatId: chatId || null
+        })
+        const msg = (res && res.message) || (res && res.ok ? '已定位 Worker' : '未能定位该 Worker')
+        if (state.view === 'workers') {
+          if (res && res.ok) state.workerActionNotice = msg
+          else state.workerActionError = msg
+        } else {
+          if (res && res.ok) state.dagActionNotice = msg
+          else state.dagActionError = msg
+        }
+      } catch (err) {
+        const msg = (err && err.message) || String(err)
+        if (state.view === 'workers') state.workerActionError = `定位 Worker 失败：${msg}`
+        else state.dagActionError = `定位 Worker 失败：${msg}`
+      } finally {
+        state.openingWorkerKey = null
+        render()
       }
       return
     }
@@ -4354,6 +5648,11 @@
       render()
       return
     }
+    if (action === 'worker-search') {
+      state.workerSearch = target.value
+      render()
+      return
+    }
     if (action === 'session-search') {
       state.sessionQuery = target.value
       render()
@@ -4406,15 +5705,25 @@
     stopPolling()
     pollTimer = setInterval(() => {
       if (document.hidden) return
-      if (state.view === 'dag' || state.view === 'planning') void refreshDag(false)
-      else void refreshBoard()
+      if (state.view === 'dag' || state.view === 'workers' || state.view === 'planning') {
+        void refreshDag(false)
+      } else {
+        void refreshBoard()
+      }
     }, POLL_INTERVAL_MS)
+    elapsedTimer = setInterval(() => {
+      refreshLiveElapsedDomNodes()
+    }, 1000)
   }
 
   function stopPolling() {
     if (pollTimer != null) {
       clearInterval(pollTimer)
       pollTimer = null
+    }
+    if (elapsedTimer != null) {
+      clearInterval(elapsedTimer)
+      elapsedTimer = null
     }
   }
 
@@ -4460,7 +5769,7 @@
         window.orca.plugin.on('dag.updated', (snap) => {
           const nextKey = snapshotDataSignature(snap)
           state.dag = snap
-          const isDagBacked = state.view === 'dag' || state.view === 'planning'
+          const isDagBacked = state.view === 'dag' || state.view === 'workers' || state.view === 'planning'
           if (isDagBacked && nextKey !== lastDagPayloadKey) {
             lastDagPayloadKey = nextKey
             render()
@@ -4475,7 +5784,7 @@
             payload && typeof payload.botName === 'string' && payload.botName.trim()
               ? payload.botName.trim()
               : 'all'
-          if (payload && (payload.view === 'dag' || payload.view === 'planning' || payload.view === 'board')) {
+          if (payload && (payload.view === 'dag' || payload.view === 'workers' || payload.view === 'planning' || payload.view === 'board')) {
             state.view = payload.view
           }
           const changed = state.selectedBot !== nextBot
@@ -4538,7 +5847,7 @@
     }
 
     const onVisibility = () => {
-      if (!document.hidden && (state.view === 'dag' || state.view === 'planning')) {
+      if (!document.hidden && (state.view === 'dag' || state.view === 'workers' || state.view === 'planning')) {
         void refreshDag(false)
       }
     }
