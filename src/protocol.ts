@@ -361,6 +361,11 @@ export interface DagQuestionDecision {
   multi?: boolean
 }
 
+export interface DagLinearIssue {
+  key: string
+  url: string
+}
+
 export interface DagNode {
   number: number
   uid: string
@@ -379,6 +384,7 @@ export interface DagNode {
   questionGist?: string | null
   questionDecisions?: DagQuestionDecision[]
   closeNote: string | null
+  linearIssue?: DagLinearIssue
   dependsOn: number[]
   activeBlockers: number[]
   dependents: number[]
@@ -422,6 +428,7 @@ export interface DagStats {
   globalTotalWorkers: number
   runningChats?: number
   globalRunningChats?: number
+  linearLinkedCount?: number
   edgeCount: number
   cycleEdgeCount: number
 }

@@ -47,6 +47,12 @@
   --neon-accent: #38bdf8;
   --neon-accent-bg: rgba(56, 189, 248, 0.14);
 
+  --neon-linear: #a5b4fc;
+  --neon-linear-dot: #7c8aff;
+  --neon-linear-bg: rgba(94, 106, 210, 0.18);
+  --neon-linear-border: rgba(129, 140, 248, 0.42);
+  --neon-linear-hover-bg: rgba(94, 106, 210, 0.30);
+
   --shadow-card: 0 8px 24px rgba(2, 6, 23, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --shadow-drawer: 0 -10px 34px rgba(2, 6, 23, 0.65);
 
@@ -99,6 +105,12 @@ html.light {
 
   --neon-accent: #0284c7;
   --neon-accent-bg: rgba(2, 132, 199, 0.10);
+
+  --neon-linear: #4338ca;
+  --neon-linear-dot: #5e6ad2;
+  --neon-linear-bg: rgba(94, 106, 210, 0.10);
+  --neon-linear-border: rgba(94, 106, 210, 0.34);
+  --neon-linear-hover-bg: rgba(94, 106, 210, 0.18);
 
   --shadow-card: 0 4px 16px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.8);
   --shadow-drawer: 0 -8px 28px rgba(15, 23, 42, 0.16);
@@ -816,6 +828,13 @@ html.light .capsule.cap-chats.is-live {
   color: var(--neon-done);
 }
 
+.capsule.cap-linear.active,
+.capsule.cap-linear:hover {
+  border-color: var(--neon-linear);
+  background: var(--neon-linear-bg);
+  color: var(--neon-linear);
+}
+
 /* =========================================================================
    DAG Section Container & Blueprint Canvas
    ========================================================================= */
@@ -1250,6 +1269,57 @@ html.light .status-done .robot-avatar-box {
   overflow: hidden;
 }
 
+.foot-chips-left {
+  flex: 1 1 auto;
+}
+
+.foot-chips-right {
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
+.linear-badge {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--neon-linear-border);
+  background: var(--neon-linear-bg);
+  color: var(--neon-linear);
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 9.8px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+}
+
+.linear-badge:hover {
+  background: var(--neon-linear-hover-bg);
+  border-color: var(--neon-linear);
+  box-shadow: 0 0 8px rgba(94, 106, 210, 0.30);
+  transform: translateY(-0.5px);
+}
+
+.linear-badge-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: var(--neon-linear-dot);
+  box-shadow: 0 0 5px var(--neon-linear-dot);
+  flex-shrink: 0;
+}
+
+.linear-badge-drawer {
+  font-size: 10.5px;
+  padding: 2px 8px;
+}
+
 .mini-chip {
   font-size: 10px;
   padding: 1px 6px;
@@ -1657,6 +1727,9 @@ html.light .status-done .robot-avatar-box {
 }
 
 .board-item-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);

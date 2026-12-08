@@ -2,6 +2,7 @@ import type {
   DagBotSummary,
   DagEdge,
   DagItemComment,
+  DagLinearIssue,
   DagLinkedWorker,
   DagNode,
   DagNodeStatus,
@@ -16,6 +17,8 @@ import type {
 export interface CliBotItemLink {
   kind?: string
   ref?: string
+  url?: string | null
+  href?: string | null
   title?: string | null
   state?: string | null
   host?: string | null
@@ -38,7 +41,7 @@ export interface CliBotItemRow {
   question?: unknown
   closeNote?: string | null
   wait?: { note?: string | null; until?: number | null } | string | null
-  links?: CliBotItemLink[] | null
+  links?: Array<CliBotItemLink | string> | null
   lastEventId?: string | null
   createdAt?: number | null
   updatedAt?: number | null
@@ -181,6 +184,76 @@ export function buildShortTitle(title: string, maxLen = MAX_SHORT_TITLE_CHARS): 
   const cleaned = title.replace(/\s+/g, ' ').trim()
   if (cleaned.length <= maxLen) return cleaned
   return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+}
+
+const LINEAR_ISSUE_URL_RE =
+  /^https?:\/\/linear\.app\/([A-Za-z0-9_-]{1,64})\/issue\/([A-Za-z][A-Za-z0-9]{0,9}-\d+)(?:\/[^?#\s]*)?(?:[?#][^\s]*)?$/i
+const LINEAR_ISSUE_IN_TEXT_RE =
+  /https?:\/\/linear\.app\/([A-Za-z0-9_-]{1,64})\/issue\/([A-Za-z][A-Za-z0-9]{0,9}-\d+)(?![A-Za-z0-9_-])(?:\/[^\s<>"')\]`]+)?/gi
+
+/**
+ * Parses a Linear Issue URL (`https://linear.app/<workspace>/issue/<KEY>` with optional slug/query/hash)
+ * into a normalized `{ key, url }` pair, or returns `null` for any non-Linear / malformed URL.
+ */
+export function parseLinearIssueFromUrl(rawUrl: string | null | undefined): DagLinearIssue | null {
+  if (typeof rawUrl !== 'string') return null
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return null
+  const match = LINEAR_ISSUE_URL_RE.exec(trimmed)
+  if (!match) return null
+  const workspace = match[1]
+  const key = match[2].toUpperCase()
+  return {
+    key,
+    url: `https://linear.app/${workspace}/issue/${key}`
+  }
+}
+
+/**
+ * Extracts the first valid Linear Issue URL embedded in free-form text (e.g. item description).
+ */
+export function parseLinearIssueFromText(text: string | null | undefined): DagLinearIssue | null {
+  if (typeof text !== 'string' || !text.trim()) return null
+  LINEAR_ISSUE_IN_TEXT_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = LINEAR_ISSUE_IN_TEXT_RE.exec(text)) !== null) {
+    const workspace = match[1]
+    const key = match[2].toUpperCase()
+    if (workspace && key) {
+      return {
+        key,
+        url: `https://linear.app/${workspace}/issue/${key}`
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Extracts a deduplicated, normalized Linear Issue reference from an Orca item.
+ * Priority: first valid Linear URL in `item.links` (`ref` / `url` / `href` / string),
+ * falling back to `item.description` when `links` has none.
+ */
+export function extractLinearIssue(
+  item: Pick<CliBotItemRow, 'links' | 'description'> | null | undefined
+): DagLinearIssue | null {
+  if (!item || typeof item !== 'object') return null
+  if (Array.isArray(item.links)) {
+    for (const link of item.links) {
+      if (typeof link === 'string') {
+        const parsed = parseLinearIssueFromUrl(link)
+        if (parsed) return parsed
+        continue
+      }
+      if (!link || typeof link !== 'object') continue
+      const candidates = [link.ref, link.url, link.href]
+      for (const candidate of candidates) {
+        const parsed = parseLinearIssueFromUrl(candidate)
+        if (parsed) return parsed
+      }
+    }
+  }
+  return parseLinearIssueFromText(item.description)
 }
 
 function extractNumbersFromListChunk(chunk: string): number[] {
@@ -578,6 +651,7 @@ function linkWorkersForItem(
 
   // 1) Explicit dispatch links on item
   for (const link of item.links || []) {
+    if (!link || typeof link !== 'object') continue
     if (link.kind !== 'dispatch' || !link.ref) continue
     const live = workersByDispatch.get(link.ref)
     const dispatchId = link.ref
@@ -713,7 +787,8 @@ export function buildDagSnapshot(input: {
         text: cleanText(c.text, 600) || ''
       }))
 
-    nodes.push({
+    const linearIssue = extractLinearIssue(item)
+    const node: DagNode = {
       number: num,
       uid: item.uid || `item-${num}`,
       botName: item.owner?.name || input.selectedBot,
@@ -731,6 +806,7 @@ export function buildDagSnapshot(input: {
       questionGist: extractQuestionGist(item.question),
       questionDecisions: extractQuestionDecisions(item.question),
       closeNote: cleanText(item.closeNote, 400),
+      ...(linearIssue ? { linearIssue } : {}),
       dependsOn,
       activeBlockers,
       dependents,
@@ -745,7 +821,8 @@ export function buildDagSnapshot(input: {
       createdAt: typeof item.createdAt === 'number' ? item.createdAt : null,
       updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : null,
       closedAt: typeof item.closedAt === 'number' ? item.closedAt : null
-    })
+    }
+    nodes.push(node)
   }
 
   nodes.sort((a, b) => {
@@ -796,6 +873,7 @@ export function buildDagSnapshot(input: {
     globalTotalWorkers: 0,
     runningChats: 0,
     globalRunningChats: 0,
+    linearLinkedCount: 0,
     edgeCount: edges.length,
     cycleEdgeCount: cycleEdges.length
   }
@@ -823,6 +901,7 @@ export function buildDagSnapshot(input: {
     else if (n.dagStatus === 'cancelled') stats.cancelled++
     else {
       stats.totalOpen++
+      if (n.linearIssue) stats.linearLinkedCount = (stats.linearLinkedCount ?? 0) + 1
       if (n.dagStatus === 'working') stats.working++
       else if (n.dagStatus === 'ready') stats.ready++
       else if (n.dagStatus === 'blocked') stats.blocked++

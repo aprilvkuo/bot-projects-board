@@ -3,7 +3,7 @@
 
   const POLL_INTERVAL_MS = 15_000
   const REQUEST_TIMEOUT_MS = 12_000
-  const PANEL_VERSION = 'v0.5.5'
+  const PANEL_VERSION = 'v0.5.6'
 
   const state = {
     view: 'dag', // 'dag' | 'board'
@@ -12,7 +12,7 @@
     dagLoading: true,
     dagError: null,
     selectedBot: 'all', // default to 'all' (全部 Bot) to match bottom status bar
-    statusFilter: 'all', // 'all' | 'working' | 'ready' | 'blocked' | 'needs_you' | 'done'
+    statusFilter: 'all', // 'all' | 'working' | 'ready' | 'blocked' | 'needs_you' | 'linear' | 'done'
     showDone: false,
     layoutDir: 'LR', // 'LR' | 'TB'
     layoutDirManual: false,
@@ -698,6 +698,16 @@
     return a
   }
 
+  function renderLinearBadge(linearIssue, opts) {
+    if (!linearIssue || !linearIssue.key || !linearIssue.url) return ''
+    const variant = (opts && opts.variant) || 'compact'
+    const key = String(linearIssue.key)
+    const url = String(linearIssue.url)
+    const label = variant === 'drawer' ? `Linear: ${key} ↗` : key
+    const extraCls = variant === 'drawer' ? ' linear-badge-drawer' : ''
+    return `<button type="button" class="linear-badge${extraCls}" data-action="open-linear" data-url="${esc(url)}" title="在 Linear 打开 ${esc(key)}"><span class="linear-badge-dot" aria-hidden="true"></span><span>${esc(label)}</span></button>`
+  }
+
   function renderRobotCard(node, opts) {
     const meta = statusMeta(node.dagStatus)
     const isSelected = state.selectedNodeNum === node.number
@@ -740,9 +750,12 @@
         `
         : ''
 
+    const linearBadgeHtml = renderLinearBadge(node.linearIssue)
+
     return `
-      <button
-        type="button"
+      <div
+        role="button"
+        tabindex="0"
         class="robot-card status-${esc(node.dagStatus)} ${selectedCls} ${dimmed}"
         data-action="select-node"
         data-node="${node.number}"
@@ -762,10 +775,10 @@
           </div>
         </div>
         <div class="card-foot">
-          <div class="foot-chips">${footLeft}</div>
-          <div class="foot-chips">${footRight}</div>
+          <div class="foot-chips foot-chips-left">${footLeft}</div>
+          <div class="foot-chips foot-chips-right">${linearBadgeHtml}${footRight}</div>
         </div>
-      </button>
+      </div>
     `
   }
 
@@ -778,6 +791,7 @@
     if (filter === 'ready') return node.dagStatus === 'ready'
     if (filter === 'blocked') return node.dagStatus === 'blocked' || node.dagStatus === 'waiting'
     if (filter === 'needs_you') return node.dagStatus === 'needs_you'
+    if (filter === 'linear') return Boolean(node.linearIssue && node.linearIssue.key)
     if (filter === 'done') return node.dagStatus === 'done' || node.dagStatus === 'cancelled'
     return true
   }
@@ -915,6 +929,16 @@
         `
         : ''
 
+    const linearLinkedCount = Number.isFinite(stats.linearLinkedCount)
+      ? Number(stats.linearLinkedCount)
+      : (dag.nodes || []).filter(
+          (n) =>
+            n.dagStatus !== 'done' &&
+            n.dagStatus !== 'cancelled' &&
+            n.linearIssue &&
+            n.linearIssue.key
+        ).length
+
     // Stat Capsules Strip
     const capsulesHtml = `
       <div class="stat-capsules" role="toolbar" aria-label="任务状态筛选">
@@ -937,6 +961,13 @@
               : ''
           }
         </button>
+        ${
+          linearLinkedCount > 0
+            ? `<button type="button" aria-pressed="${state.statusFilter === 'linear'}" class="capsule cap-linear ${state.statusFilter === 'linear' ? 'active' : ''}" data-action="filter-status" data-status="linear" title="筛选已关联 Linear Issue 的活跃任务">
+                <span class="linear-badge-dot" aria-hidden="true"></span><span>Linear</span><span class="cap-count">${linearLinkedCount}</span>
+              </button>`
+            : ''
+        }
         <button type="button" aria-pressed="${state.showDone}" class="capsule cap-done ${state.showDone ? 'active' : ''}" data-action="toggle-done">
           <span>✅ 已结项 ${state.showDone ? '▴' : '▾'}</span><span class="cap-count">${stats.done}</span>
         </button>
@@ -989,6 +1020,7 @@
       ready: '可立刻并发',
       blocked: '等待上游',
       needs_you: '待你拍板 / 需要你',
+      linear: '已关联 Linear',
       done: '已结项'
     }
     const activeFilterLabel = filterLabelMap[state.statusFilter] || state.statusFilter
@@ -1377,6 +1409,7 @@
                 <span class="item-num">Item #${node.number}</span>
                 <span class="state-pill ${meta.pillClass}">${meta.emoji} ${meta.label}</span>
                 <span class="mini-chip">L${node.layer}</span>
+                ${renderLinearBadge(node.linearIssue, { variant: 'drawer' })}
                 ${
                   node.chatTitle
                     ? `<button type="button" class="mini-chip clickable-chip" data-action="open-item-chat" data-bot="${esc(node.botName)}" data-chat="${esc(node.chatId || '')}" data-node="${node.number}" title="点击打开该任务所属对话窗口">💬 ${esc(node.chatTitle)}</button>`
@@ -1644,6 +1677,7 @@
                   >
                     <div class="board-item-title">
                       <span class="item-num">#${item.number}</span>
+                      ${renderLinearBadge(item.linearIssue)}
                       ${showBotTag ? `<span class="mini-chip">🤖 ${esc(item.botName)}</span>` : ''}
                       ${item.chatTitle ? `<span class="mini-chip">💬 ${esc(item.chatTitle)}</span>` : ''}
                       <span>${esc(item.shortTitle || item.title)}</span>
@@ -2546,7 +2580,9 @@
       return
     }
 
-    if (action === 'open-external') {
+    if (action === 'open-external' || action === 'open-linear') {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault()
       const url = target.getAttribute('data-url')
       if (url && window.orca && window.orca.shell && window.orca.shell.openExternal) {
         await window.orca.shell.openExternal(url).catch(() => {})
@@ -2734,10 +2770,13 @@
 
   function handleKeyDown(ev) {
     if (ev.key !== 'Enter' && ev.key !== ' ') return
+    if (ev.target && ev.target.closest && ev.target.closest('button, a, input, select, textarea')) {
+      return
+    }
     const target = ev.target && ev.target.closest ? ev.target.closest('[role="button"][data-action]') : null
     if (!target) return
     ev.preventDefault()
-    void handleClick({ target })
+    void handleClick({ target, stopPropagation: () => {}, preventDefault: () => {} })
   }
 
   function init() {
