@@ -6,17 +6,20 @@ import {
   buildDagSnapshot,
   computeDagLayout,
   computeTopologicalLayers,
+  extractLinearIssue,
   extractQuestionDecisions,
   extractQuestionGist,
   parseDependenciesFromText,
   parseItemDependencies,
+  parseLinearIssueFromText,
+  parseLinearIssueFromUrl,
   partitionAcyclicEdges,
   resolveDagNodeStatus,
   type CliBotItemRow,
   type CliBotWorkRow
 } from './dag'
 import { clearDagCaches, collectDagSnapshot, type DagCliRunner } from './dag-collector'
-import activate, { clearWorkerCaches } from './worker'
+import activate, { clearWorkerCaches, toStrictJsonValue } from './worker'
 
 test('parseDependenciesFromText parses all Chinese and English dependency formats', () => {
   assert.deepEqual(parseDependenciesFromText('depends_on: #98', 100), [98])
@@ -933,7 +936,7 @@ test('v0.5.3 regression: clicking Needs You in both DAG view and Board List view
   // 1) Initial DAG view on rsi-kaggle (0 needs_you) shows cross-bot spotlight for egg #125
   assert.ok(html.includes('needs-spotlight-bar'))
   assert.ok(html.includes('egg · #125'))
-  assert.ok(html.includes('v0.5.5'))
+  assert.ok(html.includes('v0.5.6'))
 
   // Background poll with identical data must NOT wipe root.innerHTML (prevents click swallowing)
   const rendersBeforePoll = renderCount
@@ -991,4 +994,409 @@ test('v0.5.3 regression: clicking Needs You in both DAG view and Board List view
   await click({ 'data-action': 'board-toggle-bot-needs', 'data-bot': 'egg' })
   assert.ok(html.includes('board-needs-inline'))
   assert.ok(html.includes('💬 去拍板'))
+})
+
+function assertNoUndefinedKeysDeep(value: unknown, path = 'root'): void {
+  if (value === null || typeof value !== 'object') return
+  if (Array.isArray(value)) {
+    value.forEach((v, i) => {
+      assert.notEqual(v, undefined, `${path}[${i}] must not be undefined`)
+      assertNoUndefinedKeysDeep(v, `${path}[${i}]`)
+    })
+    return
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    assert.notEqual(v, undefined, `${path}.${k} must not be undefined`)
+    assertNoUndefinedKeysDeep(v, `${path}.${k}`)
+  }
+}
+
+test('v0.5.6: parseLinearIssueFromUrl & extractLinearIssue handle standard, slug, multi-link, description fallback, and non-Linear URLs', () => {
+  // Standard Linear URL
+  assert.deepEqual(parseLinearIssueFromUrl('https://linear.app/egguo/issue/EGG-7'), {
+    key: 'EGG-7',
+    url: 'https://linear.app/egguo/issue/EGG-7'
+  })
+
+  // Slug suffix with Chinese characters + lowercase team key normalization
+  assert.deepEqual(
+    parseLinearIssueFromUrl(
+      'https://linear.app/egguo/issue/egg-12/p2-rsi2-放宽-rsi2-进化步幅1-保守-2-激进-40-80-行结构级提案'
+    ),
+    {
+      key: 'EGG-12',
+      url: 'https://linear.app/egguo/issue/EGG-12'
+    }
+  )
+
+  // Query string / hash / trailing slash
+  assert.deepEqual(parseLinearIssueFromUrl('http://linear.app/team-x/issue/eng-404?tab=comments#c1'), {
+    key: 'ENG-404',
+    url: 'https://linear.app/team-x/issue/ENG-404'
+  })
+
+  // Reject non-Linear and malformed URLs
+  assert.equal(parseLinearIssueFromUrl('https://github.com/aprilvkuo/bot-projects-board/pull/11'), null)
+  assert.equal(parseLinearIssueFromUrl('https://linear.app/egguo/project/rsi-kaggle'), null)
+  assert.equal(parseLinearIssueFromUrl('https://linear.app/egguo/issue/EGG-7abc'), null)
+  assert.equal(parseLinearIssueFromUrl('javascript:alert(1)'), null)
+  assert.equal(parseLinearIssueFromUrl(''), null)
+
+  // Multi-link priority: first valid Linear URL in links wins over later ones and description
+  assert.deepEqual(
+    extractLinearIssue({
+      links: [
+        { kind: 'dispatch', ref: 'ctx_abc123' },
+        { kind: 'url', ref: 'https://github.com/aprilvkuo/bot-projects-board/pull/12' },
+        { kind: 'url', ref: 'https://linear.app/egguo/issue/EGG-7/enveda-casmi26' },
+        { kind: 'url', ref: 'https://linear.app/egguo/issue/EGG-8/duplicate-second' }
+      ],
+      description: 'Also mentions https://linear.app/egguo/issue/EGG-99'
+    }),
+    { key: 'EGG-7', url: 'https://linear.app/egguo/issue/EGG-7' }
+  )
+
+  // String link and url/href object field support
+  assert.deepEqual(
+    extractLinearIssue({
+      links: ['https://linear.app/egguo/issue/EGG-5/quantum-dqi'],
+      description: null
+    }),
+    { key: 'EGG-5', url: 'https://linear.app/egguo/issue/EGG-5' }
+  )
+  assert.deepEqual(
+    extractLinearIssue({
+      links: [{ url: 'https://linear.app/egguo/issue/EGG-6' }],
+      description: null
+    }),
+    { key: 'EGG-6', url: 'https://linear.app/egguo/issue/EGG-6' }
+  )
+
+  // Description fallback when links contain no Linear URL
+  assert.deepEqual(
+    extractLinearIssue({
+      links: [{ kind: 'dispatch', ref: 'ctx_xyz' }],
+      description: '同步至 Linear：https://linear.app/egguo/issue/EGG-10/validation-ab 详见说明'
+    }),
+    { key: 'EGG-10', url: 'https://linear.app/egguo/issue/EGG-10' }
+  )
+
+  // Malformed key in text is ignored
+  assert.equal(
+    parseLinearIssueFromText('bad link https://linear.app/egguo/issue/EGG-10xyz here'),
+    null
+  )
+
+  // Non-Linear item returns null
+  assert.equal(
+    extractLinearIssue({
+      links: [{ kind: 'url', ref: 'https://kaggle.com/competitions/enveda' }],
+      description: 'No linear link here'
+    }),
+    null
+  )
+})
+
+test('v0.5.6: buildDagSnapshot emits strict JSON linearIssue (no undefined keys) and linearLinkedCount', () => {
+  const items: CliBotItemRow[] = [
+    {
+      number: 127,
+      uid: 'u-127',
+      owner: { name: 'rsi-kaggle' },
+      title: 'Enveda CASMI26 冲金',
+      status: 'waiting',
+      links: [
+        {
+          kind: 'url',
+          ref: 'https://linear.app/egguo/issue/EGG-7/p0-rsi-enveda-casmi26-冲金'
+        }
+      ]
+    },
+    {
+      number: 147,
+      uid: 'u-147',
+      owner: { name: 'rsi-kaggle' },
+      title: '发布 rsi-auto v8.6.0',
+      description: 'depends_on: item:127\nLinear: https://linear.app/egguo/issue/EGG-11',
+      status: 'planned',
+      links: []
+    },
+    {
+      number: 151,
+      uid: 'u-151',
+      owner: { name: 'rsi-kaggle' },
+      title: '无 Linear 关联任务',
+      status: 'in_progress',
+      links: [{ kind: 'dispatch', ref: 'ctx_151', state: 'working' }]
+    },
+    {
+      number: 99,
+      uid: 'u-99',
+      owner: { name: 'rsi-kaggle' },
+      title: '已结项带 Linear 链接',
+      status: 'done',
+      links: [{ kind: 'url', ref: 'https://linear.app/egguo/issue/EGG-1' }]
+    }
+  ]
+
+  const snap = buildDagSnapshot({
+    selectedBot: 'all',
+    activeBotName: 'rsi-kaggle',
+    bots: [],
+    items,
+    workers: []
+  })
+
+  // Strict JSON check before and after toStrictJsonValue
+  assertNoUndefinedKeysDeep(snap)
+  assertNoUndefinedKeysDeep(toStrictJsonValue(snap))
+
+  const n127 = snap.nodes.find((n) => n.number === 127)!
+  const n147 = snap.nodes.find((n) => n.number === 147)!
+  const n151 = snap.nodes.find((n) => n.number === 151)!
+  const n99 = snap.nodes.find((n) => n.number === 99)!
+
+  assert.deepEqual(n127.linearIssue, {
+    key: 'EGG-7',
+    url: 'https://linear.app/egguo/issue/EGG-7'
+  })
+  assert.deepEqual(n147.linearIssue, {
+    key: 'EGG-11',
+    url: 'https://linear.app/egguo/issue/EGG-11'
+  })
+  assert.equal('linearIssue' in n151, false, 'node without Linear issue must omit linearIssue key')
+  assert.deepEqual(n99.linearIssue, {
+    key: 'EGG-1',
+    url: 'https://linear.app/egguo/issue/EGG-1'
+  })
+  // Only open items (127 and 147) count toward active linearLinkedCount
+  assert.equal(snap.stats.linearLinkedCount, 2)
+})
+
+test('v0.5.6 panel UI: renders EGG-xx Linear badges on DAG cards, Detail Drawer, Board Needs-You list, filters Linear capsule, and clicks openExternal without selecting card', async () => {
+  const appJs = await readFile(join(process.cwd(), 'panel', 'app.js'), 'utf8')
+
+  const snap = buildDagSnapshot({
+    selectedBot: 'all',
+    activeBotName: 'rsi-kaggle',
+    bots: [
+      {
+        name: 'rsi-kaggle',
+        openCount: 3,
+        doneCount: 0,
+        workingCount: 1,
+        needsYouCount: 1,
+        activeWorkerCount: 1,
+        finishedWorkerCount: 0,
+        totalWorkerCount: 1,
+        runningChatCount: 0
+      }
+    ],
+    items: [
+      {
+        number: 127,
+        uid: 'u-127',
+        owner: { name: 'rsi-kaggle' },
+        title: 'Enveda CASMI26 冲金',
+        status: 'in_progress',
+        chat: { id: 'c-127', kind: 'chat', title: 'rsi' },
+        links: [{ kind: 'url', ref: 'https://linear.app/egguo/issue/EGG-7/enveda' }]
+      },
+      {
+        number: 136,
+        uid: 'u-136',
+        owner: { name: 'rsi-kaggle' },
+        title: 'Gaming Agent 拍板决策',
+        status: 'needs_you',
+        question: { gist: '是否继续投入？', decisions: [{ question: '继续？', replies: [{ label: '继续', recommended: true }] }] },
+        links: [{ kind: 'url', ref: 'https://linear.app/egguo/issue/EGG-9/gga' }]
+      },
+      {
+        number: 151,
+        uid: 'u-151',
+        owner: { name: 'rsi-kaggle' },
+        title: '无 Linear 关联的本地任务',
+        status: 'planned',
+        links: []
+      }
+    ],
+    workers: []
+  })
+
+  const mockBoard = {
+    bots: [
+      {
+        name: 'rsi-kaggle',
+        workspaceId: 'ws-rsi',
+        path: '/Users/egg/.orca/bots/rsi-kaggle',
+        hostId: 'local',
+        status: 'active',
+        lastActivityAt: Date.now(),
+        projects: [],
+        homeSessions: [],
+        sessionStats: { total: 0, working: 0, subagents: 0, orca: 0, external: 0, byBucket: { agy: 0, claude: 0, codex: 0, other: 0 }, byCategory: {} },
+        workerStats: { active: 1, finished: 0, total: 1 },
+        chatStats: { running: 0, items: [] },
+        needsYouCount: 1,
+        config: null
+      }
+    ],
+    unassigned: [],
+    sessions: [],
+    sessionStats: { total: 0, working: 0, subagents: 0, orca: 0, external: 0, byBucket: { agy: 0, claude: 0, codex: 0, other: 0 }, byCategory: {} },
+    workerStats: { active: 1, finished: 0, total: 1 },
+    chatStats: { running: 0, items: [], globalRunning: 0, globalItems: [], byBot: {} },
+    needsYouItems: snap.globalNeedsYouItems,
+    categories: [],
+    externalDiscoveryEnabled: false,
+    externalSessionCount: 0,
+    activeBotName: 'rsi-kaggle',
+    focusedWorkspaceId: null,
+    showUnassigned: true,
+    source: 'cli+host',
+    note: null,
+    updatedAt: Date.now()
+  }
+
+  let html = ''
+  const listeners = new Map<string, (ev: any) => any>()
+  const openedExternals: string[] = []
+
+  const rootEl = {
+    get innerHTML() {
+      return html
+    },
+    set innerHTML(val: string) {
+      html = val
+    },
+    addEventListener(type: string, fn: (ev: any) => any) {
+      listeners.set(type, fn)
+    }
+  }
+
+  const makeTarget = (attrs: Record<string, string>) => {
+    const el = {
+      getAttribute: (k: string) => (k in attrs ? attrs[k] : null),
+      closest: (sel: string) => {
+        if (sel === '[data-action]' && 'data-action' in attrs) return el
+        return null
+      }
+    }
+    return el
+  }
+
+  const click = async (attrs: Record<string, string>) => {
+    const fn = listeners.get('click')
+    assert.ok(fn, 'click handler registered')
+    let stopped = false
+    let prevented = false
+    await fn!({
+      target: makeTarget(attrs),
+      stopPropagation: () => {
+        stopped = true
+      },
+      preventDefault: () => {
+        prevented = true
+      }
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    return { stopped, prevented }
+  }
+
+  const sandbox: any = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (cb: () => void) => cb(),
+    cancelAnimationFrame: () => {},
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Error,
+    Promise,
+    navigator: {},
+    document: {
+      hidden: false,
+      getElementById: (id: string) => (id === 'app' ? rootEl : null),
+      querySelector: () => null,
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    },
+    window: {
+      innerWidth: 900,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      orca: {
+        shell: {
+          openExternal: async (url: string) => {
+            openedExternals.push(url)
+          }
+        },
+        plugin: {
+          request: async (name: string) => {
+            if (name === 'dag.get') return { ...snap, updatedAt: Date.now() }
+            if (name === 'board.get') return { ...mockBoard, updatedAt: Date.now() }
+            return { ok: true }
+          },
+          on: () => ({ dispose: () => {} })
+        },
+        on: () => ({ dispose: () => {} })
+      }
+    }
+  }
+  sandbox.window.window = sandbox.window
+  sandbox.window.document = sandbox.document
+  sandbox.window.navigator = sandbox.navigator
+
+  vm.runInNewContext(appJs, sandbox)
+  await new Promise((r) => setTimeout(r, 20))
+
+  // 1) DAG cards render compact EGG-7 / EGG-9 badges, top Linear capsule with count 2, and v0.5.6 footer
+  assert.ok(html.includes('v0.5.6'))
+  assert.ok(html.includes('EGG-7'))
+  assert.ok(html.includes('EGG-9'))
+  assert.ok(html.includes('title="在 Linear 打开 EGG-7"'))
+  assert.ok(html.includes('data-status="linear"'))
+  assert.ok(html.includes('<span class="cap-count">2</span>'))
+  // Outer robot card uses role="button" div (never invalid nested <button> inside <button>)
+  assert.ok(html.includes('role="button"'))
+  assert.ok(!html.includes('<button\n        type="button"\n        class="robot-card'))
+
+  // 2) Clicking EGG-7 calls stopPropagation + shell.openExternal and does NOT open detail drawer
+  const clickRes = await click({
+    'data-action': 'open-linear',
+    'data-url': 'https://linear.app/egguo/issue/EGG-7'
+  })
+  assert.equal(clickRes.stopped, true, 'Linear badge click must call stopPropagation')
+  assert.deepEqual(openedExternals, ['https://linear.app/egguo/issue/EGG-7'])
+  assert.ok(!html.includes('detail-drawer'), 'Clicking Linear badge must not select card / open drawer')
+
+  // 3) Clicking card opens detail drawer with clickable Linear: EGG-7 ↗
+  await click({ 'data-action': 'select-node', 'data-node': '127' })
+  assert.ok(html.includes('detail-drawer'))
+  assert.ok(html.includes('Linear: EGG-7 ↗'))
+
+  // 4) Clicking top Linear capsule filters visible standalone cards to only Linear-linked items
+  await click({ 'data-action': 'close-drawer' })
+  await click({ 'data-action': 'filter-status', 'data-status': 'linear' })
+  assert.ok(html.includes('Enveda CASMI26 冲金'))
+  assert.ok(html.includes('Gaming Agent 拍板决策'))
+  assert.ok(!html.includes('无 Linear 关联的本地任务'))
+
+  // 5) Board List needs-you panel also shows EGG-9 badge
+  await click({ 'data-action': 'switch-view', 'data-view': 'board' })
+  await click({ 'data-action': 'board-toggle-needs' })
+  assert.ok(html.includes('board-needs-panel'))
+  assert.ok(html.includes('EGG-9'))
+  assert.ok(html.includes('https://linear.app/egguo/issue/EGG-9'))
 })

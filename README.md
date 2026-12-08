@@ -2,7 +2,17 @@
 
 Orca 右边侧栏常驻插件：**机器人任务拓扑工坊（Bot DAG Command Deck）** + **Bot 项目与会话看板**双视图一键切换。默认打开「🤖 拓扑工坊」，将实时 Orca Items 与活跃 Workers 渲染为动态 SVG 赛博小机器人与带电流脉冲连线的自动分层 DAG 拓扑图；一键切回「📋 看板列表」可无损使用原有 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 agy / claude / codex）** 接管、分类与 JSON 导出功能。
 
-## 功能（v0.5.5）
+## 功能（v0.5.6）
+
+### v0.5.6 更新要点
+
+- **打通 Orca Items ↔ Linear (`EGG-xx`) ↔ 看板三端联动**：
+  - **自动解析 Linear Issue 链接**：在 `src/dag.ts` 新增纯函数 `parseLinearIssueFromUrl` / `parseLinearIssueFromText` / `extractLinearIssue`，优先从 Orca Item 的 `links`（兼容 `ref` / `url` / `href` 及字符串数组，支持标准 `https://linear.app/<ws>/issue/<KEY>` 与带中文/英文 slug 后缀链接并自动规范化去重）提取 Linear Issue Key 与规范 URL，无链接时自动回退解析 `description`；`DagNode.linearIssue` 保持严格 JSON 零 `undefined` 键，并在 `DagStats` 输出活跃关联计数 `linearLinkedCount`。
+  - **紧凑可点击的 `EGG-xx` 直达徽章**：
+    - 在「🤖 拓扑工坊」DAG 节点卡片与独立工位卡片底部元信息区渲染紧凑靛蓝 `EGG-xx` 徽章（不撑大卡片、不触发卡片选中），悬停提示 `在 Linear 打开 EGG-xx`，点击调用 `orca.shell.openExternal` 安全直达 Linear Issue；
+    - 在节点详情抽屉元信息区同步展示可点击的 `Linear: EGG-xx ↗` 徽章；
+    - 在「📋 看板列表」待你拍板列表行同步紧凑展示 `EGG-xx` 直达徽章；
+    - 顶部状态筛选区仅在存在已关联 Linear 项时自动出现轻量的 `Linear N` 筛选胶囊，点击可一键聚焦已关联 Linear 的活跃任务。
 
 ### v0.5.5 更新要点
 
