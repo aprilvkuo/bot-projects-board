@@ -936,7 +936,7 @@ test('v0.5.3 regression: clicking Needs You in both DAG view and Board List view
   // 1) Initial DAG view on rsi-kaggle (0 needs_you) shows cross-bot spotlight for egg #125
   assert.ok(html.includes('needs-spotlight-bar'))
   assert.ok(html.includes('egg · #125'))
-  assert.ok(html.includes('v0.5.7'))
+  assert.ok(html.includes('v0.5.8'))
 
   // Background poll with identical data must NOT wipe root.innerHTML (prevents click swallowing)
   const rendersBeforePoll = renderCount
@@ -1173,7 +1173,7 @@ test('v0.5.6: buildDagSnapshot emits strict JSON linearIssue (no undefined keys)
   assert.equal(snap.stats.linearLinkedCount, 2)
 })
 
-test('v0.5.6 panel UI: renders EGG-xx Linear badges on DAG cards, Detail Drawer, Board Needs-You list, filters Linear capsule, and clicks openExternal without selecting card', async () => {
+test('v0.5.6 panel UI (v0.5.8 silent Linear compat): renders EGG-xx Linear badges on DAG cards, Detail Drawer, Board Needs-You list without top Linear capsule, and clicks openExternal without selecting card', async () => {
   const appJs = await readFile(join(process.cwd(), 'panel', 'app.js'), 'utf8')
 
   const snap = buildDagSnapshot({
@@ -1361,13 +1361,12 @@ test('v0.5.6 panel UI: renders EGG-xx Linear badges on DAG cards, Detail Drawer,
   vm.runInNewContext(appJs, sandbox)
   await new Promise((r) => setTimeout(r, 20))
 
-  // 1) DAG cards render compact EGG-7 / EGG-9 badges, top Linear capsule with count 2, and v0.5.6 footer
-  assert.ok(html.includes('v0.5.7'))
+  // 1) DAG cards render compact EGG-7 / EGG-9 badges, NO persistent top Linear capsule (v0.5.8), and v0.5.8 footer
+  assert.ok(html.includes('v0.5.8'))
   assert.ok(html.includes('EGG-7'))
   assert.ok(html.includes('EGG-9'))
   assert.ok(html.includes('title="在 Linear 打开 EGG-7"'))
-  assert.ok(html.includes('data-status="linear"'))
-  assert.ok(html.includes('<span class="cap-count">2</span>'))
+  assert.ok(!html.includes('data-status="linear"'), 'top bar must not show persistent Linear capsule in v0.5.8')
   // Outer robot card uses role="button" div (never invalid nested <button> inside <button>)
   assert.ok(html.includes('role="button"'))
   assert.ok(!html.includes('<button\n        type="button"\n        class="robot-card'))
@@ -1385,15 +1384,9 @@ test('v0.5.6 panel UI: renders EGG-xx Linear badges on DAG cards, Detail Drawer,
   await click({ 'data-action': 'select-node', 'data-node': '127' })
   assert.ok(html.includes('detail-drawer'))
   assert.ok(html.includes('Linear: EGG-7 ↗'))
-
-  // 4) Clicking top Linear capsule filters visible standalone cards to only Linear-linked items
   await click({ 'data-action': 'close-drawer' })
-  await click({ 'data-action': 'filter-status', 'data-status': 'linear' })
-  assert.ok(html.includes('Enveda CASMI26 冲金'))
-  assert.ok(html.includes('Gaming Agent 拍板决策'))
-  assert.ok(!html.includes('无 Linear 关联的本地任务'))
 
-  // 5) Board List needs-you panel also shows EGG-9 badge
+  // 4) Board List needs-you panel also shows EGG-9 badge
   await click({ 'data-action': 'switch-view', 'data-view': 'board' })
   await click({ 'data-action': 'board-toggle-needs' })
   assert.ok(html.includes('board-needs-panel'))

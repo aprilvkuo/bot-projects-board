@@ -371,6 +371,56 @@ export interface DagLinearIssue {
   url: string
 }
 
+export type ItemPriority = 'P0' | 'P1' | 'P2' | 'P3'
+
+export type DueUrgency = 'overdue' | 'today' | 'urgent' | 'normal'
+
+export interface DagDueInfo {
+  /** Normalized local calendar date `YYYY-MM-DD`. */
+  date: string
+  /** Compact month-day label `MM-DD` (e.g. `12-14`). */
+  shortDate: string
+  /** Signed days relative to local today (`<0` overdue, `0` today, `1..7` urgent, `>7` normal). */
+  daysRemaining: number
+  /** Urgency tier for countdown styling & filtering. */
+  urgency: DueUrgency
+  /** Compact Chinese countdown badge label (e.g. `逾期 2 天`, `今天截止`, `剩 6 天 · 12-14`). */
+  label: string
+}
+
+export type PlanningSortMode = 'priority' | 'due' | 'recent'
+export type PlanningGroupBy = 'project' | 'bot'
+export type PlanningProjectSource = 'project' | 'track' | 'bot' | 'ungrouped'
+
+export interface PlanningProjectSummary {
+  /** Normalized lowercase group key used for stable UI toggles. */
+  key: string
+  /** Display label (e.g. `rsi`, `rsi2`, `board`, `egg`, `未分组`). */
+  label: string
+  /** How this group was derived. */
+  source: PlanningProjectSource
+  /** Completed (`done`) item count in this group. */
+  done: number
+  /** Total non-cancelled items (`done + open`) counted toward completion rate. */
+  total: number
+  /** Active (non-terminal) item count in this group. */
+  open: number
+  /** Completion percentage 0..100 (`Math.round(done / total * 100)`). */
+  completionPct: number
+  /** Active item counts by operational state. */
+  inProgress: number
+  needsYou: number
+  blocked: number
+  waiting: number
+  ready: number
+  /** Active items with `daysRemaining <= 7` (overdue, today, or due within 7 days). */
+  overdueOrUrgent: number
+  /** Highest priority among active items (omitted when none). */
+  topPriority?: ItemPriority
+  /** Earliest due date among active items (omitted when none). */
+  nextDue?: DagDueInfo
+}
+
 export interface DagHostInfo {
   /** CLI `--environment` selector (`'local'` for this machine, or paired server selector). */
   id: string
@@ -405,6 +455,16 @@ export interface DagNode {
   questionDecisions?: DagQuestionDecision[]
   closeNote: string | null
   linearIssue?: DagLinearIssue
+  /** Normalized Project / Track grouping label (explicit `project:` / `track:` / title prefix / owning Bot fallback). */
+  project?: string
+  /** Source of `project` classification. */
+  projectSource?: PlanningProjectSource
+  /** Explicit track tag if present (`track: rsi`, `[P0 · rsi]`, etc.). */
+  track?: string
+  /** Normalized priority (`P0`–`P3`), omitted when unspecified. */
+  priority?: ItemPriority
+  /** Parsed due date & countdown metadata, omitted when unspecified. */
+  due?: DagDueInfo
   dependsOn: number[]
   activeBlockers: number[]
   dependents: number[]
@@ -449,6 +509,8 @@ export interface DagStats {
   runningChats?: number
   globalRunningChats?: number
   linearLinkedCount?: number
+  overdueOrUrgent?: number
+  p0Count?: number
   edgeCount: number
   cycleEdgeCount: number
 }
@@ -477,6 +539,10 @@ export interface DagSnapshot {
   bots: DagBotSummary[]
   nodes: DagNode[]
   edges: DagEdge[]
+  /** Pre-computed Project/Track progress summaries (including Done items in completion rate). */
+  projects?: PlanningProjectSummary[]
+  /** Pre-computed Bot progress summaries (including Done items in completion rate). */
+  botProjects?: PlanningProjectSummary[]
   globalNeedsYouItems?: DagNode[]
   chatStats?: ChatStats
   stats: DagStats
@@ -508,7 +574,7 @@ export interface DagOpenItemOutput {
 
 export interface PanelFocusScopeEvent {
   botName: string
-  view?: 'dag' | 'board'
+  view?: 'dag' | 'planning' | 'board'
 }
 
 declare module 'orca' {

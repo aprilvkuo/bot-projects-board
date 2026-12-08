@@ -3353,7 +3353,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     }
   }
 
-  log('worker activated (v0.5.7)')
+  log('worker activated (v0.5.8)')
 
   const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
     if (disposed) return
@@ -3698,7 +3698,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         settings.statusBar
       )
       log(
-        `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, workers=${dag.stats.activeWorkers}/${dag.stats.totalWorkers}, chats=${dag.stats.runningChats ?? 0}/${dag.stats.globalRunningChats ?? 0}, linear=${dag.stats.linearLinkedCount ?? 0}, edges=${dag.stats.edgeCount})`
+        `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, projects=${dag.projects?.length ?? 0}, urgent=${dag.stats.overdueOrUrgent ?? 0}, workers=${dag.stats.activeWorkers}/${dag.stats.totalWorkers}, chats=${dag.stats.runningChats ?? 0}/${dag.stats.globalRunningChats ?? 0}, edges=${dag.stats.edgeCount})`
       )
       return toStrictJsonValue(dag)
     } catch (err) {

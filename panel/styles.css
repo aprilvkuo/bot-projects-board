@@ -261,9 +261,9 @@ html.light .app-shell {
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
-  padding: 4px 10px;
+  padding: 4px 8px;
   border-radius: 8px;
   cursor: pointer;
   transition: all 0.18s ease;
@@ -2262,4 +2262,612 @@ html.light .decision-panel {
   color: var(--neon-cyan, #22d3ee);
   border-color: rgba(34, 211, 238, 0.35);
   background: rgba(6, 182, 212, 0.1);
+}
+
+/* =========================================================================
+   v0.5.8 Planning View, Priority & Due Date Countdown Badges
+   ========================================================================= */
+
+/* Priority badges (P0 red / P1 orange / P2 blue / P3 slate) */
+.prio-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 5px;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  line-height: 1;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.prio-p0 {
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.22);
+  border: 1px solid rgba(244, 63, 94, 0.55);
+  box-shadow: 0 0 8px rgba(244, 63, 94, 0.25);
+}
+
+.prio-p1 {
+  color: #fdba74;
+  background: rgba(249, 115, 22, 0.18);
+  border: 1px solid rgba(249, 115, 22, 0.45);
+}
+
+.prio-p2 {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.15);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+}
+
+.prio-p3 {
+  color: var(--text-secondary);
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid var(--border-subtle);
+}
+
+html.light .prio-p0 {
+  color: #be123c;
+  background: rgba(225, 29, 72, 0.11);
+  border-color: rgba(225, 29, 72, 0.42);
+  box-shadow: none;
+}
+
+html.light .prio-p1 {
+  color: #c2410c;
+  background: rgba(234, 88, 12, 0.10);
+  border-color: rgba(234, 88, 12, 0.38);
+}
+
+html.light .prio-p2 {
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.10);
+  border-color: rgba(2, 132, 199, 0.34);
+}
+
+/* Due date countdown badges */
+.due-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.due-overdue,
+.due-today {
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.22);
+  border: 1px solid rgba(244, 63, 94, 0.55);
+  box-shadow: 0 0 9px rgba(244, 63, 94, 0.24);
+}
+
+.due-urgent {
+  color: #fcd34d;
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.20), rgba(249, 115, 22, 0.20));
+  border: 1px solid rgba(249, 115, 22, 0.52);
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.18);
+}
+
+.due-normal {
+  color: var(--text-secondary);
+  background: rgba(148, 163, 184, 0.11);
+  border: 1px solid var(--border-subtle);
+}
+
+html.light .due-overdue,
+html.light .due-today {
+  color: #be123c;
+  background: rgba(225, 29, 72, 0.11);
+  border-color: rgba(225, 29, 72, 0.44);
+  box-shadow: none;
+}
+
+html.light .due-urgent {
+  color: #c2410c;
+  background: rgba(234, 88, 12, 0.11);
+  border-color: rgba(234, 88, 12, 0.42);
+  box-shadow: none;
+}
+
+.project-chip {
+  color: var(--neon-accent);
+  border-color: rgba(56, 189, 248, 0.32);
+  background: var(--neon-accent-bg);
+}
+
+/* Planning View overall summary banner */
+.planning-summary-banner {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(6, 182, 212, 0.08)), var(--bg-surface);
+  padding: 9px 12px;
+  box-shadow: var(--shadow-card);
+}
+
+.planning-summary-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.planning-summary-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+/* Planning View control toolbar */
+.planning-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.planning-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.planning-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-pill);
+  border: 1px solid var(--border-subtle);
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.planning-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3.5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.planning-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.planning-seg-btn.active {
+  color: #fff;
+  background: linear-gradient(135deg, #059669, #0891b2);
+  box-shadow: 0 2px 8px rgba(6, 182, 212, 0.28);
+}
+
+.planning-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.capsule.cap-urgent.active {
+  border-color: rgba(249, 115, 22, 0.65);
+  background: rgba(249, 115, 22, 0.18);
+  color: #fdba74;
+}
+
+html.light .capsule.cap-urgent.active {
+  color: #c2410c;
+  background: rgba(234, 88, 12, 0.12);
+}
+
+/* Project / Track Group Cards */
+.planning-groups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.planning-group-card {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  transition: border-color 0.18s ease;
+}
+
+.planning-group-card:hover {
+  border-color: var(--border-strong);
+}
+
+.planning-group-card.is-completed-group {
+  opacity: 0.86;
+}
+
+.planning-group-head {
+  padding: 9px 11px 8px;
+  background: rgba(148, 163, 184, 0.05);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.planning-group-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.planning-group-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.planning-group-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--neon-accent);
+}
+
+.planning-group-dot.tone-active {
+  background: var(--neon-working);
+  box-shadow: 0 0 8px var(--neon-working-glow);
+}
+
+.planning-group-dot.tone-urgent {
+  background: #f97316;
+  box-shadow: 0 0 8px rgba(249, 115, 22, 0.45);
+}
+
+.planning-group-dot.tone-complete {
+  background: var(--neon-done);
+}
+
+.planning-group-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: 0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.planning-source-tag {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 0 5px;
+  line-height: 1.5;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+/* Progress bar */
+.planning-progress-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.planning-progress-track {
+  width: 88px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  overflow: hidden;
+  position: relative;
+}
+
+.planning-progress-wrap.is-lg .planning-progress-track {
+  width: 112px;
+  height: 8px;
+}
+
+.planning-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.28s ease;
+  background: linear-gradient(90deg, #06b6d4, #10b981);
+}
+
+.planning-progress-fill.tone-complete {
+  background: linear-gradient(90deg, #10b981, #34d399);
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.4);
+}
+
+.planning-progress-fill.tone-urgent {
+  background: linear-gradient(90deg, #f59e0b, #f97316);
+  box-shadow: 0 0 8px rgba(249, 115, 22, 0.35);
+}
+
+.planning-progress-fill.tone-active {
+  background: linear-gradient(90deg, #0ea5e9, #10b981);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.35);
+}
+
+.planning-progress-fill.tone-neutral {
+  background: linear-gradient(90deg, #64748b, #38bdf8);
+}
+
+.planning-progress-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.planning-progress-label strong {
+  color: var(--text-primary);
+}
+
+.planning-group-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.planning-group-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.plan-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-pill);
+  color: var(--text-secondary);
+}
+
+.plan-meta-pill.pm-working {
+  color: var(--neon-working);
+  background: var(--neon-working-bg);
+  border-color: rgba(16, 185, 129, 0.32);
+}
+
+.plan-meta-pill.pm-needs {
+  color: var(--neon-needs);
+  background: var(--neon-needs-bg);
+  border-color: rgba(251, 191, 36, 0.38);
+}
+
+.plan-meta-pill.pm-blocked {
+  color: var(--neon-blocked);
+  background: var(--neon-blocked-bg);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+.plan-meta-pill.pm-ready {
+  color: var(--neon-ready);
+  background: var(--neon-ready-bg);
+  border-color: rgba(34, 197, 94, 0.30);
+}
+
+.plan-meta-pill.pm-waiting {
+  color: var(--neon-waiting);
+  background: var(--neon-waiting-bg);
+  border-color: rgba(129, 140, 248, 0.32);
+}
+
+.plan-meta-pill.pm-urgent {
+  color: #fdba74;
+  background: rgba(249, 115, 22, 0.16);
+  border-color: rgba(249, 115, 22, 0.42);
+}
+
+html.light .plan-meta-pill.pm-urgent {
+  color: #c2410c;
+  background: rgba(234, 88, 12, 0.10);
+}
+
+.plan-meta-pill.pm-done {
+  color: var(--neon-done);
+  background: var(--neon-done-bg);
+  border-color: rgba(52, 211, 153, 0.30);
+}
+
+.plan-done-toggle {
+  appearance: none;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 7px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.plan-done-toggle:hover,
+.plan-done-toggle.active {
+  color: var(--neon-done);
+  border-color: rgba(52, 211, 153, 0.42);
+  background: var(--neon-done-bg);
+}
+
+/* High-density task rows */
+.planning-task-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.planning-task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.09);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+  flex-wrap: wrap;
+}
+
+.planning-task-row:last-child {
+  border-bottom: none;
+}
+
+.planning-task-row:hover {
+  background: var(--bg-surface-hover);
+}
+
+.planning-task-row.selected {
+  background: rgba(56, 189, 248, 0.11);
+  box-shadow: inset 3px 0 0 var(--neon-accent);
+}
+
+.planning-task-row.is-done {
+  opacity: 0.72;
+}
+
+.planning-row-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.planning-row-id {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.planning-row-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.planning-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.plan-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.plan-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.plan-st-working {
+  color: var(--neon-working);
+  background: var(--neon-working-bg);
+}
+
+.plan-st-ready {
+  color: var(--neon-ready);
+  background: var(--neon-ready-bg);
+}
+
+.plan-st-blocked {
+  color: var(--neon-blocked);
+  background: var(--neon-blocked-bg);
+}
+
+.plan-st-needs_you {
+  color: var(--neon-needs);
+  background: var(--neon-needs-bg);
+}
+
+.plan-st-waiting {
+  color: var(--neon-waiting);
+  background: var(--neon-waiting-bg);
+}
+
+.plan-st-done {
+  color: var(--neon-done);
+  background: var(--neon-done-bg);
+}
+
+.planning-bot-tag {
+  font-size: 9.5px;
+}
+
+.planning-group-empty {
+  padding: 10px 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.planning-done-sublist {
+  border-top: 1px dashed var(--border-subtle);
+  background: rgba(15, 23, 42, 0.22);
+}
+
+html.light .planning-done-sublist {
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.planning-done-subhead {
+  padding: 5px 11px 2px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
