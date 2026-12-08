@@ -3,7 +3,7 @@
 
   const POLL_INTERVAL_MS = 15_000
   const REQUEST_TIMEOUT_MS = 25_000
-  const PANEL_VERSION = 'v0.8.0'
+  const PANEL_VERSION = 'v0.8.1'
   const APPEARANCE_STORAGE_KEY = 'bot-projects-board.appearance.v1'
   const MAX_CUSTOM_DATA_URL_LEN = 360_000
 
@@ -48,8 +48,9 @@
     dagError: null,
     selectedHost: 'all', // 'all' | 'local' | '<paired-env-selector>'
     selectedBot: 'all', // default to 'all' (全部 Bot) to match bottom status bar
-    statusFilter: 'all', // 'all' | 'working' | 'ready' | 'blocked' | 'needs_you' | 'done'
+    statusFilter: 'all', // 'all' | 'working' | 'ready' | 'blocked' | 'waiting' | 'needs_you' | 'done'
     showDone: false,
+    showWaitingVault: false,
     layoutDir: 'LR', // 'LR' | 'TB'
     layoutDirManual: false,
     dagTopoMode: 'auto', // 'auto' | 'deps' | 'live'
@@ -72,9 +73,10 @@
     // Planning View state (v0.5.8 -> v0.6.0)
     planningSort: 'priority', // 'priority' | 'due' | 'recent'
     planningGroupBy: 'project', // 'project' | 'bot'
-    planningFilter: 'all', // 'all' | 'needs_you' | 'urgent_high' | 'blocked'
+    planningFilter: 'all', // 'all' | 'needs_you' | 'urgent_high' | 'blocked' | 'waiting'
     planningFocusedGroupKey: null,
     planningExpandedDoneGroups: {}, // { "<groupKey>": boolean }
+    planningExpandedWaitingGroups: {}, // { "<groupKey>": boolean }
     planningShowCompletedGroups: false,
     // Board list state (100% legacy compatibility)
     board: null,
@@ -86,6 +88,8 @@
     boardSearch: '',
     boardShowIdle: false,
     boardShowNeedsYou: false,
+    boardShowWaiting: false,
+    boardShowDeferredWaiting: false,
     boardShowActiveChats: null, // null = auto-expand when running > 0; true/false = manual toggle
     boardExpandedBotNeeds: {}, // { "<botName>": boolean }
     boardExpandedBotChats: {}, // { "<botName>": boolean }
@@ -1352,6 +1356,77 @@
     return `<span class="${cls}" title="${esc(tip)}"><span aria-hidden="true">${icon}</span><span>${esc(text)}</span></span>`
   }
 
+  function isScheduledWaitingNode(node) {
+    return Boolean(
+      node &&
+        node.dagStatus === 'waiting' &&
+        node.autoWake &&
+        node.autoWake.enabled &&
+        node.autoWake.horizon !== 'none'
+    )
+  }
+
+  function isMultiDayScheduledWaitingNode(node) {
+    return Boolean(isScheduledWaitingNode(node) && node.autoWake.horizon === 'scheduled')
+  }
+
+  function shortAutoWakeTime(autoWake) {
+    if (!autoWake || !autoWake.label) return ''
+    return String(autoWake.label)
+      .replace(/^⏰\s*/, '')
+      .replace(/\s*自动启动$/, '')
+      .trim()
+  }
+
+  function sortWaitingNodesByWake(nodes) {
+    return [...(nodes || [])].sort((a, b) => {
+      const aSched = isScheduledWaitingNode(a) ? 0 : 1
+      const bSched = isScheduledWaitingNode(b) ? 0 : 1
+      if (aSched !== bSched) return aSched - bSched
+      const aMs =
+        a && a.autoWake && Number.isFinite(a.autoWake.nextRunAtMs)
+          ? a.autoWake.nextRunAtMs
+          : Number.POSITIVE_INFINITY
+      const bMs =
+        b && b.autoWake && Number.isFinite(b.autoWake.nextRunAtMs)
+          ? b.autoWake.nextRunAtMs
+          : Number.POSITIVE_INFINITY
+      if (aMs !== bMs) return aMs - bMs
+      return (a.number || 0) - (b.number || 0)
+    })
+  }
+
+  function renderAutoWakeBadge(autoWake, opts) {
+    const compact = Boolean(opts && opts.compact)
+    if (!autoWake || !autoWake.enabled || autoWake.horizon === 'none') {
+      return `<span class="auto-wake-badge wake-none${compact ? ' is-compact' : ''}" title="未检测到已启用的定时自动唤醒任务，请检查是否需要人工跟进或补设 Automation">⚠️ 未设自动唤醒</span>`
+    }
+    const horizon = autoWake.horizon === 'imminent' ? 'imminent' : 'scheduled'
+    const autoShortId =
+      autoWake.automationId && typeof autoWake.automationId === 'string'
+        ? autoWake.automationId.slice(0, 8)
+        : ''
+    const tipParts = [autoWake.label]
+    if (autoWake.automationName) {
+      tipParts.push(
+        `定时任务：${autoWake.automationName}${autoShortId ? ` (${autoShortId})` : ''}`
+      )
+    } else if (autoShortId) {
+      tipParts.push(`Automation: ${autoShortId}`)
+    }
+    if (horizon === 'imminent') tipParts.push('24h 内即将自动唤醒')
+    else tipParts.push('跨天定时挂起 · 到点自动启动')
+    const text = compact ? autoWake.label.replace(/\s*自动启动$/, ' 自启') : autoWake.label
+    return `<span class="auto-wake-badge wake-${horizon}${compact ? ' is-compact' : ''}" title="${esc(tipParts.join(' · '))}">${esc(text)}</span>`
+  }
+
+  function getGlobalWaitingItems() {
+    const nodes = (state.dag && Array.isArray(state.dag.nodes) ? state.dag.nodes : []).filter(
+      (n) => n && n.dagStatus === 'waiting'
+    )
+    return sortWaitingNodesByWake(nodes)
+  }
+
   const CLIENT_PRIO_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 }
   const CLIENT_PLANNING_STATUS_RANK = {
     needs_you: 0,
@@ -1555,6 +1630,8 @@
       footLeft = `<span class="mini-chip worker-live">🚀 无阻塞 · 可派发</span>`
     } else if (node.dagStatus === 'needs_you') {
       footLeft = `<span class="mini-chip blocker-chip">⚑ 待你拍板 · 点击查看</span>`
+    } else if (node.dagStatus === 'waiting') {
+      footLeft = renderAutoWakeBadge(node.autoWake)
     } else if (node.dagStatus === 'done') {
       footLeft = `<span class="mini-chip">✓ ${node.closedAt ? formatAgo(node.closedAt) + '前结项' : '已完成'}</span>`
     } else if (node.chatTitle) {
@@ -1617,6 +1694,59 @@
     `
   }
 
+  function renderWaitingVaultCard(node, opts) {
+    const isSelected =
+      state.selectedNodeNum === node.number &&
+      (!state.selectedNodeBot || state.selectedNodeBot === node.botName)
+    const dimmed = opts && opts.dimmed ? 'dimmed' : ''
+    const selectedCls = isSelected ? 'selected' : ''
+    const horizon =
+      node.autoWake && node.autoWake.enabled && node.autoWake.horizon === 'imminent'
+        ? 'imminent'
+        : 'scheduled'
+    const priorityBadgeHtml = renderPriorityBadge(node.priority)
+    const dueBadgeHtml = renderDueBadge(node.due)
+    const linearBadgeHtml = renderLinearBadge(node.linearIssue)
+    const autoShortId =
+      node.autoWake && node.autoWake.automationId
+        ? String(node.autoWake.automationId).slice(0, 8)
+        : ''
+    const waitReason = node.waitNote ? String(node.waitNote) : ''
+
+    return `
+      <div
+        role="button"
+        tabindex="0"
+        class="robot-card waiting-vault-card status-waiting horizon-${horizon} ${selectedCls} ${dimmed}"
+        data-action="select-node"
+        data-node="${node.number}"
+        data-bot="${esc(node.botName || '')}"
+      >
+        <div class="waiting-card-head">
+          <div class="card-id-row">
+            <span class="item-num">#${node.number}</span>
+            ${priorityBadgeHtml}
+            ${state.dag && state.dag.selectedBot === 'all' && node.botName ? `<span class="mini-chip">${esc(node.botName)}</span>` : ''}
+          </div>
+          <div class="waiting-card-wake-row">${renderAutoWakeBadge(node.autoWake)}</div>
+          <div class="card-title" title="${esc(node.title)}">${esc(node.shortTitle || node.title)}</div>
+        </div>
+        ${
+          waitReason
+            ? `<div class="waiting-card-reason" title="${esc(waitReason)}">${esc(waitReason)}</div>`
+            : ''
+        }
+        <div class="card-foot">
+          <div class="foot-chips foot-chips-left">
+            ${autoShortId ? `<span class="mini-chip" title="已绑定 Automation ${esc(node.autoWake.automationName || autoShortId)}">⏱ ${esc(autoShortId)}</span>` : ''}
+            ${node.chatTitle ? `<span class="mini-chip">#${esc(node.chatTitle)}</span>` : ''}
+          </div>
+          <div class="foot-chips foot-chips-right">${dueBadgeHtml}${linearBadgeHtml}</div>
+        </div>
+      </div>
+    `
+  }
+
   // ---------------------------------------------------------------------------
   // Rendering: DAG Command Deck Main View
   // ---------------------------------------------------------------------------
@@ -1624,7 +1754,8 @@
     if (filter === 'all') return true
     if (filter === 'working') return node.dagStatus === 'working'
     if (filter === 'ready') return node.dagStatus === 'ready'
-    if (filter === 'blocked') return node.dagStatus === 'blocked' || node.dagStatus === 'waiting'
+    if (filter === 'blocked') return node.dagStatus === 'blocked'
+    if (filter === 'waiting') return node.dagStatus === 'waiting'
     if (filter === 'needs_you') return node.dagStatus === 'needs_you'
     if (filter === 'linear') return Boolean(node.linearIssue && node.linearIssue.key)
     if (filter === 'done') return node.dagStatus === 'done' || node.dagStatus === 'cancelled'
@@ -1731,7 +1862,8 @@
           : `Bot「${dag.selectedBot}」当前暂无运行中的对话窗口`
     })
 
-    const blockedTotal = (stats.blocked || 0) + (stats.waiting || 0)
+    const blockedCount = stats.blocked || 0
+    const waitingCount = stats.waiting || 0
     const globalNeedsYou = getGlobalNeedsYouItems()
     const otherBotNeedsYou =
       dag.selectedBot === 'all'
@@ -1779,8 +1911,11 @@
         <button type="button" aria-pressed="${state.statusFilter === 'ready'}" class="capsule cap-ready ${state.statusFilter === 'ready' ? 'active' : ''}" data-action="filter-status" data-status="ready">
           <span>⚡ 可立刻并发</span><span class="cap-count">${stats.ready}</span>
         </button>
-        <button type="button" aria-pressed="${state.statusFilter === 'blocked'}" class="capsule cap-blocked ${state.statusFilter === 'blocked' ? 'active' : ''}" data-action="filter-status" data-status="blocked">
-          <span>⏳ 等待上游</span><span class="cap-count">${blockedTotal}</span>
+        <button type="button" aria-pressed="${state.statusFilter === 'blocked'}" class="capsule cap-blocked ${state.statusFilter === 'blocked' ? 'active' : ''}" data-action="filter-status" data-status="blocked" title="仅筛选真正被活跃上游依赖边阻塞的任务">
+          <span>⏳ 等上游</span><span class="cap-count">${blockedCount}</span>
+        </button>
+        <button type="button" aria-pressed="${state.statusFilter === 'waiting'}" class="capsule cap-waiting ${state.statusFilter === 'waiting' ? 'active' : ''}" data-action="filter-status" data-status="waiting" title="筛选外部等待 / 定时自动唤醒任务，点击自动展开收纳抽屉">
+          <span>⏰ 外部等待</span><span class="cap-count">${waitingCount}</span>
         </button>
         <button type="button" aria-pressed="${state.statusFilter === 'needs_you'}" class="capsule cap-needs ${state.statusFilter === 'needs_you' ? 'active' : ''}" data-action="filter-status" data-status="needs_you" title="筛选需要你拍板的任务">
           <span>🟡 待你拍板</span><span class="cap-count">${stats.needsYou}</span>${
@@ -1817,6 +1952,13 @@
     const standaloneOpenNodes = openNodes.filter((n) => !chainedNums.has(n.number))
     const standaloneDoneNodes = doneNodes.filter((n) => !chainedNums.has(n.number))
 
+    // Denoise: separate scheduled auto-wake waiting items into a dedicated collapsible drawer
+    // while keeping active standalone lanes + any unscheduled/orphan waiting items visible up front.
+    const standaloneScheduledWaiting = sortWaitingNodesByWake(
+      standaloneOpenNodes.filter((n) => isScheduledWaitingNode(n))
+    )
+    const standaloneActiveNodes = standaloneOpenNodes.filter((n) => !isScheduledWaitingNode(n))
+
     const focusRelated = collectRelatedSet(state.selectedNodeNum, visibleEdges)
 
     const isNodeDimmed = (n) => {
@@ -1831,15 +1973,23 @@
         : chainNodes.filter((n) => matchesStatusFilter(n, state.statusFilter))
     const filteredStandalone =
       state.statusFilter === 'all'
-        ? standaloneOpenNodes
-        : standaloneOpenNodes.filter((n) => matchesStatusFilter(n, state.statusFilter))
-    const totalFilterMatches = matchingChainNodes.length + filteredStandalone.length
+        ? standaloneActiveNodes
+        : standaloneActiveNodes.filter((n) => matchesStatusFilter(n, state.statusFilter))
+    const matchingWaitingVault =
+      state.statusFilter === 'all' || state.statusFilter === 'waiting'
+        ? standaloneScheduledWaiting
+        : []
+    const totalFilterMatches =
+      matchingChainNodes.length +
+      filteredStandalone.length +
+      (state.statusFilter === 'waiting' ? matchingWaitingVault.length : 0)
 
     const filterLabelMap = {
       all: '全部活跃',
       working: '运行中',
       ready: '可立刻并发',
-      blocked: '等待上游',
+      blocked: '等上游',
+      waiting: '外部等待',
       needs_you: '待你拍板 / 需要你',
       linear: '已关联 Linear',
       done: '已结项'
@@ -2041,15 +2191,21 @@
       `
     }
 
-    // 2) Parallel Standalone Active Lanes
+    // 2) Parallel Standalone Active Lanes (active independent tasks + orphan unscheduled waiting only)
+    const parallelSectionTitle =
+      state.statusFilter === 'needs_you'
+        ? '🟡 待你拍板任务'
+        : state.statusFilter === 'waiting'
+          ? '⚠️ 未设自动唤醒的异常等待'
+          : '🚀 并行独立工位'
     const parallelSection =
-      standaloneOpenNodes.length > 0 && (state.statusFilter === 'all' || filteredStandalone.length > 0)
+      standaloneActiveNodes.length > 0 && (state.statusFilter === 'all' || filteredStandalone.length > 0)
         ? `
           <section class="deck-section">
             <div class="section-bar">
               <div class="section-title">
-                <span>${state.statusFilter === 'needs_you' ? '🟡 待你拍板任务' : '🚀 并行独立工位'}</span>
-                <span class="section-meta">${filteredStandalone.length} / ${standaloneOpenNodes.length} 个无上游阻塞任务</span>
+                <span>${parallelSectionTitle}</span>
+                <span class="section-meta">${filteredStandalone.length} / ${standaloneActiveNodes.length} 个活跃独立任务</span>
               </div>
             </div>
             ${
@@ -2058,6 +2214,44 @@
                     .map((n) => renderRobotCard(n, { dimmed: focusRelated ? !focusRelated.has(n.number) : false }))
                     .join('')}</div>`
                 : `<div class="empty-box">当前筛选条件下无匹配并行任务</div>`
+            }
+          </section>
+        `
+        : ''
+
+    // 2.5) Collapsible Scheduled External Waiting Vault (default collapsed to keep canvas clean)
+    const isWaitingVaultOpen = Boolean(state.showWaitingVault || state.statusFilter === 'waiting')
+    const nearestWaiting = matchingWaitingVault[0] || null
+    const nearestWakeShort =
+      nearestWaiting && nearestWaiting.autoWake ? shortAutoWakeTime(nearestWaiting.autoWake) : ''
+    const waitingSummaryParts = [
+      `${matchingWaitingVault.length} 项`,
+      '全已设自动启动'
+    ]
+    if (nearestWaiting && nearestWakeShort) {
+      waitingSummaryParts.push(`最近：#${nearestWaiting.number} ${nearestWakeShort}`)
+    }
+    if (!isWaitingVaultOpen) {
+      waitingSummaryParts.push('默认收纳以保持画布清爽')
+    }
+    const waitingVaultSection =
+      matchingWaitingVault.length > 0
+        ? `
+          <section class="waiting-vault ${isWaitingVaultOpen ? 'is-open' : ''}" aria-label="定时自动唤醒与外部等待抽屉">
+            <button type="button" class="waiting-vault-header" data-action="toggle-waiting-vault" aria-expanded="${isWaitingVaultOpen}">
+              <span class="waiting-vault-title">⏰ 定时自动唤醒 / 外部等待（${esc(waitingSummaryParts.join(' · '))}）</span>
+              <span class="waiting-vault-toggle">${isWaitingVaultOpen ? '收起 ▴' : '展开查看 ▾'}</span>
+            </button>
+            ${
+              isWaitingVaultOpen
+                ? `<div class="waiting-vault-body">${matchingWaitingVault
+                    .map((n) =>
+                      renderWaitingVaultCard(n, {
+                        dimmed: focusRelated ? !focusRelated.has(n.number) : false
+                      })
+                    )
+                    .join('')}</div>`
+                : ''
             }
           </section>
         `
@@ -2109,6 +2303,7 @@
       ${filterEmptyHtml}
       ${dagCanvasSection}
       ${parallelSection}
+      ${waitingVaultSection}
       ${noOpenHtml}
       ${doneSection}
       ${drawerHtml}
@@ -2359,9 +2554,21 @@
         }
 
         ${
-          node.description || node.waitNote
+          node.description || node.waitNote || node.autoWake
             ? `<div class="drawer-block">
                 <div class="drawer-block-label">背景 / 等待说明</div>
+                ${
+                  node.autoWake
+                    ? `<div class="drawer-autowake-row">
+                        ${renderAutoWakeBadge(node.autoWake)}
+                        ${
+                          node.autoWake.automationName
+                            ? `<span class="section-meta">${esc(node.autoWake.automationName)}${node.autoWake.automationId ? ` (${esc(String(node.autoWake.automationId).slice(0, 8))})` : ''}</span>`
+                            : ''
+                        }
+                      </div>`
+                    : ''
+                }
                 ${node.waitNote ? `<div class="drawer-text" style="color:var(--neon-waiting);">等待条件：${esc(node.waitNote)}</div>` : ''}
                 ${node.description ? `<div class="drawer-text">${esc(node.description)}</div>` : ''}
               </div>`
@@ -3603,6 +3810,9 @@
         (Array.isArray(node.activeBlockers) && node.activeBlockers.length > 0)
       )
     }
+    if (filter === 'waiting') {
+      return node.dagStatus === 'waiting'
+    }
     return true
   }
 
@@ -3623,6 +3833,9 @@
       return `<span class="plan-status plan-st-blocked" title="被上游任务阻塞：${esc((node.activeBlockers || []).map((b) => `#${b}`).join(', '))}">🔒 ${esc(blockers)}</span>`
     }
     if (node.dagStatus === 'waiting') {
+      if (node.autoWake) {
+        return renderAutoWakeBadge(node.autoWake, { compact: true })
+      }
       return `<span class="plan-status plan-st-waiting"><span class="plan-dot"></span>等待中</span>`
     }
     if (node.dagStatus === 'done') {
@@ -3693,8 +3906,28 @@
       state.planningFilter === 'all'
         ? openNodes
         : openNodes.filter((n) => matchesPlanningFilter(n, state.planningFilter))
-    const sortedOpen = sortPlanningNodesClient(filteredOpen, state.planningSort)
+    const sortedOpen =
+      state.planningFilter === 'waiting'
+        ? sortWaitingNodesByWake(filteredOpen)
+        : sortPlanningNodesClient(filteredOpen, state.planningSort)
     const sortedDone = sortPlanningNodesClient(doneNodes, 'recent')
+
+    // In default Planning view, tuck multi-day scheduled waiting items into a clean collapsible bar
+    // while keeping active work, <=24h imminent wakes, and orphan unscheduled waits directly visible.
+    const primaryOpen =
+      state.planningFilter === 'all'
+        ? sortedOpen.filter((n) => !isMultiDayScheduledWaitingNode(n))
+        : sortedOpen
+    const deferredWaiting =
+      state.planningFilter === 'all'
+        ? sortWaitingNodesByWake(sortedOpen.filter((n) => isMultiDayScheduledWaitingNode(n)))
+        : []
+    const isWaitingExpanded = Boolean(state.planningExpandedWaitingGroups[s.key])
+    const nearestDeferred = deferredWaiting[0] || null
+    const nearestDeferredShort =
+      nearestDeferred && nearestDeferred.autoWake
+        ? shortAutoWakeTime(nearestDeferred.autoWake)
+        : ''
 
     const isDoneExpanded = Boolean(state.planningExpandedDoneGroups[s.key])
     const sourceBadgeMap = {
@@ -3729,7 +3962,11 @@
       )
     }
     if (s.ready > 0) statusPills.push(`<span class="plan-meta-pill pm-ready">⚡ ${s.ready} Ready</span>`)
-    if (s.waiting > 0) statusPills.push(`<span class="plan-meta-pill pm-waiting">🕒 ${s.waiting} 等待</span>`)
+    if (s.waiting > 0) {
+      statusPills.push(
+        `<button type="button" class="plan-meta-pill pm-waiting is-clickable" data-action="planning-filter" data-filter="waiting" title="点击筛选外部等待 / 定时自动唤醒任务">⏰ ${s.waiting} 等待</button>`
+      )
+    }
     if (s.overdueOrUrgent > 0) {
       statusPills.push(
         `<button type="button" class="plan-meta-pill pm-urgent is-clickable" data-action="planning-filter" data-filter="urgent_high" title="点击筛选临期与高优事项">🔥 ${s.overdueOrUrgent} 临期</button>`
@@ -3773,13 +4010,41 @@
           </div>
         </div>
         ${
-          sortedOpen.length > 0
+          primaryOpen.length > 0
             ? `<div class="planning-task-list">
-                ${sortedOpen.map((n) => renderPlanningTaskRow(n, { showBot: opts && opts.showBot })).join('')}
+                ${primaryOpen.map((n) => renderPlanningTaskRow(n, { showBot: opts && opts.showBot })).join('')}
               </div>`
-            : s.open === 0
+            : deferredWaiting.length > 0
               ? ''
-              : `<div class="planning-group-empty">当前筛选下无匹配活跃任务</div>`
+              : s.open === 0
+                ? ''
+                : `<div class="planning-group-empty">当前筛选下无匹配活跃任务</div>`
+        }
+        ${
+          deferredWaiting.length > 0
+            ? `<div class="planning-waiting-vault">
+                <button
+                  type="button"
+                  class="planning-waiting-toggle ${isWaitingExpanded ? 'active' : ''}"
+                  data-action="planning-toggle-group-waiting"
+                  data-group="${esc(s.key)}"
+                  aria-expanded="${isWaitingExpanded}"
+                  title="默认收纳跨天定时挂起任务，点击展开查看自动启动时间"
+                >
+                  <span>⏰ 跨天定时挂起（${deferredWaiting.length} 项 · 已设自动启动${nearestDeferred && nearestDeferredShort ? ` · 最近：#${nearestDeferred.number} ${esc(nearestDeferredShort)}` : ''}）</span>
+                  <span>${isWaitingExpanded ? '收起 ▴' : '展开 ▾'}</span>
+                </button>
+                ${
+                  isWaitingExpanded
+                    ? `<div class="planning-task-list planning-waiting-sublist">
+                        ${deferredWaiting
+                          .map((n) => renderPlanningTaskRow(n, { showBot: opts && opts.showBot }))
+                          .join('')}
+                      </div>`
+                    : ''
+                }
+              </div>`
+            : ''
         }
         ${
           isDoneExpanded && sortedDone.length > 0
@@ -3847,6 +4112,12 @@
         n.dagStatus !== 'cancelled' &&
         matchesPlanningFilter(n, 'blocked')
     ).length
+    const waitingCount = allNodes.filter(
+      (n) =>
+        n.dagStatus !== 'done' &&
+        n.dagStatus !== 'cancelled' &&
+        matchesPlanningFilter(n, 'waiting')
+    ).length
     const globalNeedsYou = getGlobalNeedsYouItems()
     const otherBotNeedsYou =
       dag.selectedBot === 'all'
@@ -3910,6 +4181,9 @@
           </button>
           <button type="button" aria-pressed="${state.planningFilter === 'blocked'}" class="capsule cap-blocked ${state.planningFilter === 'blocked' ? 'active' : ''}" data-action="planning-filter" data-filter="blocked">
             <span>⏳ 阻塞项</span><span class="cap-count">${blockedCount}</span>
+          </button>
+          <button type="button" aria-pressed="${state.planningFilter === 'waiting'}" class="capsule cap-waiting ${state.planningFilter === 'waiting' ? 'active' : ''}" data-action="planning-filter" data-filter="waiting" title="筛选外部等待与定时自动唤醒事项">
+            <span>⏰ 外部等待</span><span class="cap-count">${waitingCount}</span>
           </button>
         </div>
       </div>
@@ -4149,6 +4423,7 @@
         ? globalCs.running
         : globalChatItems.length
     const allNeedsYou = getGlobalNeedsYouItems()
+    const allWaiting = getGlobalWaitingItems()
     const boardConc = data.concurrency || {
       totalConcurrency: (globalWs.active || 0) + (globalChatRunning || 0),
       formula: `真实总并发 ${(globalWs.active || 0) + (globalChatRunning || 0)} = ${globalWs.active || 0} 运行中 Worker + ${globalChatRunning || 0} 活跃对话（已去重）`
@@ -4185,6 +4460,19 @@
         >
           <span>🟡 需要你</span><span class="cap-count">${allNeedsYou.length}</span>
         </button>
+        ${
+          allWaiting.length > 0
+            ? `<button
+                type="button"
+                aria-pressed="${state.boardShowWaiting}"
+                class="capsule cap-waiting board-waiting-btn ${state.boardShowWaiting ? 'active' : ''}"
+                data-action="board-toggle-waiting"
+                title="展开或收起外部等待 / 定时自动唤醒事项（默认收纳降噪）"
+              >
+                <span>⏰ 外部等待</span><span class="cap-count">${allWaiting.length}</span>
+              </button>`
+            : ''
+        }
       </div>
     `
 
@@ -4203,6 +4491,63 @@
       `
       : ''
 
+    const boardImmediateWaiting = allWaiting.filter((n) => !isMultiDayScheduledWaitingNode(n))
+    const boardDeferredWaiting = allWaiting.filter((n) => isMultiDayScheduledWaitingNode(n))
+    const renderBoardWaitingRow = (node) => `
+      <div class="board-item board-waiting-row">
+        <div class="board-item-main clickable" data-action="jump-to-dag-node" data-bot="${esc(node.botName || '')}" data-node="${node.number}">
+          <div class="board-item-title">
+            <span class="planning-row-id">#${node.number}</span>
+            ${node.botName ? `<span class="mini-chip">${esc(node.botName)}</span>` : ''}
+            ${renderAutoWakeBadge(node.autoWake, { compact: true })}
+            <span>${esc(node.shortTitle || node.title)}</span>
+          </div>
+          ${node.waitNote ? `<div class="board-item-desc">${esc(node.waitNote)}</div>` : ''}
+        </div>
+        <button
+          type="button"
+          class="action-btn"
+          data-action="open-item-chat"
+          data-bot="${esc(node.botName || '')}"
+          data-env="${esc(node.environment || '')}"
+          data-chat="${esc(node.chatId || '')}"
+          data-node="${node.number}"
+        >💬 对话</button>
+      </div>
+    `
+    const showDeferredInBoard = Boolean(state.boardShowDeferredWaiting || boardImmediateWaiting.length === 0)
+    const globalWaitingPanelHtml =
+      state.boardShowWaiting && allWaiting.length > 0
+        ? `
+          <div class="board-card board-waiting-panel">
+            <div class="board-row">
+              <div class="section-title">⏰ 定时自动唤醒 / 外部等待 (${allWaiting.length})</div>
+              <button type="button" class="action-btn" data-action="board-toggle-waiting">收起</button>
+            </div>
+            ${
+              boardImmediateWaiting.length > 0
+                ? `<div class="board-list">${boardImmediateWaiting.map(renderBoardWaitingRow).join('')}</div>`
+                : ''
+            }
+            ${
+              boardDeferredWaiting.length > 0
+                ? `<div class="planning-waiting-vault">
+                    <button type="button" class="planning-waiting-toggle ${showDeferredInBoard ? 'active' : ''}" data-action="board-toggle-deferred-waiting" aria-expanded="${showDeferredInBoard}">
+                      <span>⏰ 跨天定时挂起（${boardDeferredWaiting.length} 项 · 已设自动启动）</span>
+                      <span>${showDeferredInBoard ? '收起 ▴' : '展开 ▾'}</span>
+                    </button>
+                    ${
+                      showDeferredInBoard
+                        ? `<div class="board-list" style="padding:6px 8px 8px;">${boardDeferredWaiting.map(renderBoardWaitingRow).join('')}</div>`
+                        : ''
+                    }
+                  </div>`
+                : ''
+            }
+          </div>
+        `
+        : ''
+
     let bodyHtml = ''
     if (state.boardTab === 'current') {
       bodyHtml = renderBoardCurrentBot(data, currentBot, allNeedsYou)
@@ -4219,6 +4564,7 @@
       ${boardWorkerOverviewHtml}
       ${subtabsHtml}
       ${globalNeedsPanelHtml}
+      ${globalWaitingPanelHtml}
       ${bodyHtml}
     `
   }
@@ -5169,6 +5515,15 @@
       return
     }
 
+    if (action === 'planning-toggle-group-waiting') {
+      const gKey = target.getAttribute('data-group') || ''
+      if (gKey) {
+        state.planningExpandedWaitingGroups[gKey] = !state.planningExpandedWaitingGroups[gKey]
+        render()
+      }
+      return
+    }
+
     if (action === 'planning-toggle-completed-groups') {
       state.planningShowCompletedGroups = !state.planningShowCompletedGroups
       render()
@@ -5192,6 +5547,9 @@
       state.statusFilter = nextStatus
       state.dagActionNotice = null
       state.dagActionError = null
+      if (nextStatus === 'waiting') {
+        state.showWaitingVault = true
+      }
       if (nextStatus === 'needs_you' && state.dag && Array.isArray(state.dag.nodes)) {
         const curSel = findSelectedNode(state.dag.nodes)
         if (!curSel || curSel.dagStatus !== 'needs_you') {
@@ -5205,6 +5563,8 @@
       render()
       if (nextStatus === 'needs_you' && state.selectedNodeNum != null) {
         scrollElementIntoViewSafe('.detail-drawer')
+      } else if (nextStatus === 'waiting') {
+        scrollElementIntoViewSafe('.waiting-vault')
       }
       return
     }
@@ -5393,6 +5753,18 @@
       return
     }
 
+    if (action === 'board-toggle-waiting') {
+      state.boardShowWaiting = !state.boardShowWaiting
+      render()
+      return
+    }
+
+    if (action === 'board-toggle-deferred-waiting') {
+      state.boardShowDeferredWaiting = !state.boardShowDeferredWaiting
+      render()
+      return
+    }
+
     if (action === 'board-open-all-needs') {
       state.boardShowNeedsYou = true
       render()
@@ -5419,6 +5791,17 @@
 
     if (action === 'toggle-done') {
       state.showDone = !state.showDone
+      render()
+      return
+    }
+
+    if (action === 'toggle-waiting-vault') {
+      if (state.statusFilter === 'waiting') {
+        state.statusFilter = 'all'
+        state.showWaitingVault = false
+      } else {
+        state.showWaitingVault = !state.showWaitingVault
+      }
       render()
       return
     }

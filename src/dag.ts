@@ -15,6 +15,7 @@ import type {
   WorkerStats
 } from './protocol'
 import { buildPlanningSummaries, extractItemPlanningMeta } from './planning'
+import { isScheduledWaitingNode, resolveItemAutoWake, type CliAutomationRow } from './auto-wake'
 
 export interface CliBotItemLink {
   kind?: string
@@ -42,7 +43,7 @@ export interface CliBotItemRow {
   chat?: { id?: string; kind?: string; title?: string | null } | null
   question?: unknown
   closeNote?: string | null
-  wait?: { note?: string | null; until?: number | null } | string | null
+  wait?: { note?: string | null; text?: string | null; reason?: string | null; until?: number | null; at?: number | null } | string | null
   links?: Array<CliBotItemLink | string> | null
   lastEventId?: string | null
   createdAt?: number | null
@@ -337,7 +338,11 @@ export function parseDependenciesFromText(
 export function extractWaitNote(wait: CliBotItemRow['wait']): string | null {
   if (!wait) return null
   if (typeof wait === 'string') return cleanText(wait, 400)
-  if (typeof wait === 'object' && typeof wait.note === 'string') return cleanText(wait.note, 400)
+  if (typeof wait === 'object') {
+    if (typeof wait.note === 'string' && wait.note.trim()) return cleanText(wait.note, 400)
+    if (typeof wait.text === 'string' && wait.text.trim()) return cleanText(wait.text, 400)
+    if (typeof wait.reason === 'string' && wait.reason.trim()) return cleanText(wait.reason, 400)
+  }
   return null
 }
 
@@ -722,8 +727,10 @@ export function buildDagSnapshot(input: {
   bots: DagBotSummary[]
   items: readonly CliBotItemRow[]
   workers: readonly CliBotWorkRow[]
+  automations?: readonly CliAutomationRow[]
   note?: string | null
   updatedAt?: number
+  tzOffsetMinutes?: number
 }): DagSnapshot {
   const updatedAt = input.updatedAt ?? Date.now()
   const dedupedItems = new Map<number, CliBotItemRow>()
@@ -824,6 +831,19 @@ export function buildDagSnapshot(input: {
       typeof item._hostLabel === 'string' && item._hostLabel.trim()
         ? item._hostLabel.trim()
         : null
+    const waitNote = extractWaitNote(item.wait)
+    const autoWake =
+      dagStatus === 'waiting'
+        ? resolveItemAutoWake({
+            itemNumber: num,
+            waitNote,
+            environment: itemEnv,
+            ownerBotId: item.owner?.botId ?? null,
+            automations: input.automations,
+            now: updatedAt,
+            tzOffsetMinutes: input.tzOffsetMinutes
+          })
+        : undefined
     const node: DagNode = {
       number: num,
       uid: item.uid || `item-${num}`,
@@ -839,7 +859,8 @@ export function buildDagSnapshot(input: {
       chatId: typeof item.chat?.id === 'string' && item.chat.id.trim() ? item.chat.id.trim() : null,
       chatTitle: item.chat?.title ?? null,
       chatKind: item.chat?.kind ?? null,
-      waitNote: extractWaitNote(item.wait),
+      waitNote,
+      ...(autoWake ? { autoWake } : {}),
       questionText: extractQuestionText(item.question),
       questionGist: extractQuestionGist(item.question),
       questionDecisions: extractQuestionDecisions(item.question),
@@ -906,6 +927,8 @@ export function buildDagSnapshot(input: {
     needsYou: 0,
     globalNeedsYou: 0,
     waiting: 0,
+    waitingScheduled: 0,
+    waitingUnscheduled: 0,
     done: 0,
     cancelled: 0,
     activeWorkers: 0,
@@ -955,7 +978,14 @@ export function buildDagSnapshot(input: {
       else if (n.dagStatus === 'ready') stats.ready++
       else if (n.dagStatus === 'blocked') stats.blocked++
       else if (n.dagStatus === 'needs_you') stats.needsYou++
-      else if (n.dagStatus === 'waiting') stats.waiting++
+      else if (n.dagStatus === 'waiting') {
+        stats.waiting++
+        if (isScheduledWaitingNode(n)) {
+          stats.waitingScheduled = (stats.waitingScheduled ?? 0) + 1
+        } else {
+          stats.waitingUnscheduled = (stats.waitingUnscheduled ?? 0) + 1
+        }
+      }
     }
     for (const w of n.workers) {
       if (!w.dispatchId) continue

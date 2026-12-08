@@ -815,6 +815,13 @@ html.light .capsule.cap-chats.is-live {
   color: var(--neon-blocked);
 }
 
+.capsule.cap-waiting.active,
+.capsule.cap-waiting:hover {
+  border-color: var(--neon-waiting);
+  background: var(--neon-waiting-bg);
+  color: var(--neon-waiting);
+}
+
 .capsule.cap-needs.active,
 .capsule.cap-needs:hover {
   border-color: var(--neon-needs);
@@ -3164,6 +3171,7 @@ html.has-wallpaper .needs-spotlight-bar,
 html.has-wallpaper .dag-canvas-shell,
 html.has-wallpaper .robot-card,
 html.has-wallpaper .standalone-section,
+html.has-wallpaper .waiting-vault,
 html.has-wallpaper .done-vault,
 html.has-wallpaper .planning-summary-banner,
 html.has-wallpaper .planning-controls,
@@ -4510,4 +4518,206 @@ html.has-wallpaper .live-topo-node,
 html.has-wallpaper .concurrency-formula-bar {
   backdrop-filter: blur(14px) saturate(1.15);
   -webkit-backdrop-filter: blur(14px) saturate(1.15);
+}
+
+
+/* =========================================================================
+   v0.8.1 — External Waiting Denoise Vault & Auto-Wake Badges
+   ========================================================================= */
+.waiting-vault {
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--neon-waiting) 28%, var(--border-subtle));
+  background: var(--bg-surface);
+  overflow: hidden;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.waiting-vault.is-open {
+  border-color: color-mix(in srgb, var(--neon-waiting) 48%, var(--border-subtle));
+}
+
+.waiting-vault-header {
+  width: 100%;
+  appearance: none;
+  border: none;
+  background: color-mix(in srgb, var(--neon-waiting-bg) 42%, transparent);
+  color: var(--text-secondary);
+  padding: 8px 12px;
+  font-size: 11.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.waiting-vault-header:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--neon-waiting-bg) 70%, var(--bg-surface-hover));
+}
+
+.waiting-vault-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.waiting-vault-toggle {
+  flex-shrink: 0;
+  color: var(--neon-waiting);
+  font-weight: 600;
+}
+
+.waiting-vault-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border-subtle);
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(238px, 1fr));
+  gap: 8px;
+}
+
+.waiting-card-wake-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.waiting-vault-card {
+  min-height: 98px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.waiting-vault-card.horizon-imminent {
+  border-color: color-mix(in srgb, #14b8a6 42%, var(--border-subtle));
+}
+
+.waiting-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.waiting-card-reason {
+  font-size: 11px;
+  line-height: 1.42;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.auto-wake-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.auto-wake-badge.is-compact {
+  font-size: 10px;
+  padding: 1.5px 6px;
+}
+
+.auto-wake-badge.wake-imminent {
+  color: #2dd4bf;
+  background: rgba(20, 184, 166, 0.16);
+  border: 1px solid rgba(45, 212, 191, 0.38);
+}
+
+.auto-wake-badge.wake-scheduled {
+  color: var(--neon-waiting);
+  background: var(--neon-waiting-bg);
+  border: 1px solid color-mix(in srgb, var(--neon-waiting) 32%, transparent);
+}
+
+.auto-wake-badge.wake-none {
+  color: var(--neon-blocked);
+  background: var(--neon-blocked-bg);
+  border: 1px solid color-mix(in srgb, var(--neon-blocked) 45%, transparent);
+}
+
+html.light .auto-wake-badge.wake-imminent {
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.13);
+  border-color: rgba(13, 148, 136, 0.36);
+}
+
+html.light .waiting-vault-card.horizon-imminent {
+  border-color: rgba(13, 148, 136, 0.42);
+}
+
+html.light .waiting-vault-header {
+  background: rgba(79, 70, 229, 0.08);
+  color: var(--text-primary);
+}
+
+.drawer-autowake-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.planning-waiting-vault {
+  margin-top: 6px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed color-mix(in srgb, var(--neon-waiting) 32%, var(--border-subtle));
+  background: color-mix(in srgb, var(--neon-waiting-bg) 28%, transparent);
+  overflow: hidden;
+}
+
+.planning-waiting-toggle {
+  width: 100%;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.planning-waiting-toggle:hover,
+.planning-waiting-toggle.active {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--neon-waiting-bg) 45%, transparent);
+}
+
+.planning-waiting-sublist {
+  border-top: 1px solid var(--border-subtle);
+  padding: 4px 6px 6px;
+}
+
+.board-waiting-panel {
+  border-color: color-mix(in srgb, var(--neon-waiting) 36%, var(--border-subtle));
+}
+
+.board-waiting-row .board-item-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }

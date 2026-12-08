@@ -1,4 +1,5 @@
 import type { ActiveChatSummary, ChatStats, DagBotSummary, DagNode, DagSnapshot } from './protocol'
+import { isScheduledWaitingNode } from './auto-wake'
 import { isActiveWorkerState, isTerminalItemStatus, type CliBotWorkRow } from './dag'
 
 export const STATUS_BAR_ITEM_ID = 'bot-board-status'
@@ -38,6 +39,8 @@ export interface StatusBarSummary {
   outOfContactWorkers: StatusBarOutOfContactWorker[]
   blockedItems: DagNode[]
   waitingItems: DagNode[]
+  scheduledWaitingItems: DagNode[]
+  unscheduledWaitingItems: DagNode[]
   runningItems: DagNode[]
   runningWorkers: Array<{ botName: string; title: string; dispatchId: string }>
   perBot: DagBotSummary[]
@@ -198,16 +201,27 @@ export function summarizeStatusBar(input: {
   const needsYouItems: DagNode[] = []
   const blockedItems: DagNode[] = []
   const waitingItems: DagNode[] = []
+  const scheduledWaitingItems: DagNode[] = []
+  const unscheduledWaitingItems: DagNode[] = []
   const runningItems: DagNode[] = []
   let readyItems = 0
 
   for (const node of dag.nodes) {
     if (node.dagStatus === 'needs_you') needsYouItems.push(node)
     else if (node.dagStatus === 'blocked') blockedItems.push(node)
-    else if (node.dagStatus === 'waiting') waitingItems.push(node)
+    else if (node.dagStatus === 'waiting') {
+      waitingItems.push(node)
+      if (isScheduledWaitingNode(node)) scheduledWaitingItems.push(node)
+      else unscheduledWaitingItems.push(node)
+    }
     else if (node.dagStatus === 'working') runningItems.push(node)
     else if (node.dagStatus === 'ready') readyItems += 1
   }
+  scheduledWaitingItems.sort(
+    (a, b) =>
+      (a.autoWake?.nextRunAtMs ?? Number.POSITIVE_INFINITY) -
+      (b.autoWake?.nextRunAtMs ?? Number.POSITIVE_INFINITY)
+  )
 
   const outOfContactWorkers = extractOutOfContactWorkers({
     nodes: dag.nodes,
@@ -260,6 +274,8 @@ export function summarizeStatusBar(input: {
     outOfContactWorkers,
     blockedItems,
     waitingItems,
+    scheduledWaitingItems,
+    unscheduledWaitingItems,
     runningItems,
     runningWorkers,
     perBot: dag.bots
@@ -274,8 +290,10 @@ function buildCompactText(summary: StatusBarSummary): {
   const nNeeds = summary.needsYouItems.length
   const nLost = summary.outOfContactWorkers.length
   const nBlocked = summary.blockedItems.length
-  const nWaiting = summary.waitingItems.length
-  const nBlockers = nNeeds + nLost + nBlocked + nWaiting
+  const nUnscheduledWait = summary.unscheduledWaitingItems.length
+  const nScheduledWait = summary.scheduledWaitingItems.length
+  // Healthy auto-wake waiting items do NOT trigger warning alerts or yellow noise.
+  const nAlertBlockers = nNeeds + nLost + nBlocked + nUnscheduledWait
   const nWorkers = summary.workingWorkers
   const nChats = summary.runningChats.length
   const hasRunning = nWorkers > 0 || nChats > 0 || summary.inProgressItems > 0
@@ -296,7 +314,7 @@ function buildCompactText(summary: StatusBarSummary): {
     const otherBlockers: string[] = []
     if (nLost > 0) otherBlockers.push(`${nLost}失联W`)
     if (nBlocked > 0) otherBlockers.push(`${nBlocked}阻塞`)
-    if (nWaiting > 0) otherBlockers.push(`${nWaiting}等待`)
+    if (nUnscheduledWait > 0) otherBlockers.push(`${nUnscheduledWait}等待`)
 
     let text: string
     if (otherBlockers.length === 0) {
@@ -314,11 +332,11 @@ function buildCompactText(summary: StatusBarSummary): {
     }
   }
 
-  if (nBlockers > 0) {
+  if (nAlertBlockers > 0) {
     const blockerParts: string[] = []
     if (nLost > 0) blockerParts.push(`${nLost}失联W`)
     if (nBlocked > 0) blockerParts.push(`${nBlocked}阻塞`)
-    if (nWaiting > 0) blockerParts.push(`${nWaiting}等待`)
+    if (nUnscheduledWait > 0) blockerParts.push(`${nUnscheduledWait}等待`)
     const parts = [runLabel || '空闲', ...blockerParts]
     return {
       text: clampText(parts.join(' · '), MAX_STATUS_BAR_TEXT_CHARS),
@@ -337,11 +355,24 @@ function buildCompactText(summary: StatusBarSummary): {
     }
   }
 
+  if (summary.readyItems > 0) {
+    return {
+      text: clampText(`空闲 · ${summary.readyItems}可并发`, MAX_STATUS_BAR_TEXT_CHARS),
+      tone: 'neutral',
+      icon: 'bot'
+    }
+  }
+
+  if (nScheduledWait > 0) {
+    return {
+      text: clampText(`空闲 · ${nScheduledWait}定时待启`, MAX_STATUS_BAR_TEXT_CHARS),
+      tone: 'neutral',
+      icon: 'bot'
+    }
+  }
+
   return {
-    text:
-      summary.readyItems > 0
-        ? clampText(`空闲 · ${summary.readyItems}可并发`, MAX_STATUS_BAR_TEXT_CHARS)
-        : '全部空闲',
+    text: '全部空闲',
     tone: 'neutral',
     icon: 'bot'
   }
@@ -439,15 +470,34 @@ export function buildStatusBarTooltip(summary: StatusBarSummary): string {
       lines.push(`⏳ 阻塞(${summary.blockedItems.length}): ${shown.join('; ')}${extra}`)
     }
 
-    if (summary.waitingItems.length > 0) {
-      const shown = summary.waitingItems
+    if (summary.unscheduledWaitingItems.length > 0) {
+      const shown = summary.unscheduledWaitingItems
         .slice(0, maxPerSection)
         .map((n) => formatItemEntry(n, titleLen))
       const extra =
-        summary.waitingItems.length > shown.length
-          ? ` +${summary.waitingItems.length - shown.length}`
+        summary.unscheduledWaitingItems.length > shown.length
+          ? ` +${summary.unscheduledWaitingItems.length - shown.length}`
           : ''
-      lines.push(`🕒 等待(${summary.waitingItems.length}): ${shown.join('; ')}${extra}`)
+      lines.push(
+        `🕒 等待(${summary.unscheduledWaitingItems.length}): ${shown.join('; ')}${extra}`
+      )
+    }
+
+    if (summary.scheduledWaitingItems.length > 0) {
+      const shown = summary.scheduledWaitingItems.slice(0, maxPerSection).map((n) => {
+        const wakeShort = (n.autoWake?.label || '')
+          .replace(/^⏰\s*/, '')
+          .replace(/\s*自动启动$/, '')
+          .trim()
+        return wakeShort ? `#${n.number}(${wakeShort})` : formatItemEntry(n, titleLen)
+      })
+      const extra =
+        summary.scheduledWaitingItems.length > shown.length
+          ? ` +${summary.scheduledWaitingItems.length - shown.length}`
+          : ''
+      lines.push(
+        `⏰ 定时等待(${summary.scheduledWaitingItems.length}): ${shown.join('; ')}${extra}`
+      )
     }
 
     if (includeRunningChats && summary.runningChats.length > 0) {
@@ -516,7 +566,8 @@ export function buildStatusBarTooltip(summary: StatusBarSummary): string {
   if (summary.needsYouItems.length > 0) counts.push(`🟡待拍板${summary.needsYouItems.length}`)
   if (summary.outOfContactWorkers.length > 0) counts.push(`🔴失联W${summary.outOfContactWorkers.length}`)
   if (summary.blockedItems.length > 0) counts.push(`⏳阻塞${summary.blockedItems.length}`)
-  if (summary.waitingItems.length > 0) counts.push(`🕒等待${summary.waitingItems.length}`)
+  if (summary.unscheduledWaitingItems.length > 0) counts.push(`🕒等待${summary.unscheduledWaitingItems.length}`)
+  if (summary.scheduledWaitingItems.length > 0) counts.push(`⏰定时${summary.scheduledWaitingItems.length}`)
   if (summary.runningChats.length > 0) counts.push(`💬对话${summary.runningChats.length}`)
   if (summary.workingWorkers > 0) counts.push(`▶${summary.workingWorkers}W`)
   const fallbackLines = [
