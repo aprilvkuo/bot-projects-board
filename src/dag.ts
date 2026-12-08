@@ -14,6 +14,7 @@ import type {
   DagStats,
   WorkerStats
 } from './protocol'
+import { buildPlanningSummaries, extractItemPlanningMeta } from './planning'
 
 export interface CliBotItemLink {
   kind?: string
@@ -805,6 +806,16 @@ export function buildDagSnapshot(input: {
       }))
 
     const linearIssue = extractLinearIssue(item)
+    const ownerBotName = item.owner?.name || input.selectedBot
+    const planning = extractItemPlanningMeta(
+      {
+        title,
+        description: item.description,
+        doneMeans: item.doneMeans,
+        botName: ownerBotName === 'all' ? null : ownerBotName
+      },
+      updatedAt
+    )
     const itemEnv =
       typeof item._environment === 'string' && item._environment.trim()
         ? item._environment.trim()
@@ -816,7 +827,7 @@ export function buildDagSnapshot(input: {
     const node: DagNode = {
       number: num,
       uid: item.uid || `item-${num}`,
-      botName: item.owner?.name || input.selectedBot,
+      botName: ownerBotName,
       ...(itemEnv ? { environment: itemEnv } : {}),
       ...(itemHostLabel ? { hostLabel: itemHostLabel } : {}),
       title,
@@ -834,6 +845,11 @@ export function buildDagSnapshot(input: {
       questionDecisions: extractQuestionDecisions(item.question),
       closeNote: cleanText(item.closeNote, 400),
       ...(linearIssue ? { linearIssue } : {}),
+      project: planning.project,
+      projectSource: planning.projectSource,
+      ...(planning.track ? { track: planning.track } : {}),
+      ...(planning.priority ? { priority: planning.priority } : {}),
+      ...(planning.due ? { due: planning.due } : {}),
       dependsOn,
       activeBlockers,
       dependents,
@@ -901,6 +917,8 @@ export function buildDagSnapshot(input: {
     runningChats: 0,
     globalRunningChats: 0,
     linearLinkedCount: 0,
+    overdueOrUrgent: 0,
+    p0Count: 0,
     edgeCount: edges.length,
     cycleEdgeCount: cycleEdges.length
   }
@@ -929,6 +947,10 @@ export function buildDagSnapshot(input: {
     else {
       stats.totalOpen++
       if (n.linearIssue) stats.linearLinkedCount = (stats.linearLinkedCount ?? 0) + 1
+      if (n.priority === 'P0') stats.p0Count = (stats.p0Count ?? 0) + 1
+      if (n.due && n.due.daysRemaining <= 7) {
+        stats.overdueOrUrgent = (stats.overdueOrUrgent ?? 0) + 1
+      }
       if (n.dagStatus === 'working') stats.working++
       else if (n.dagStatus === 'ready') stats.ready++
       else if (n.dagStatus === 'blocked') stats.blocked++
@@ -978,6 +1000,9 @@ export function buildDagSnapshot(input: {
     stats.globalRunningChats = stats.runningChats || 0
   }
 
+  const projects = buildPlanningSummaries(nodes, 'project')
+  const botProjects = buildPlanningSummaries(nodes, 'bot')
+
   return {
     selectedBot: input.selectedBot,
     ...(input.selectedHost ? { selectedHost: input.selectedHost } : {}),
@@ -986,6 +1011,8 @@ export function buildDagSnapshot(input: {
     bots: input.bots,
     nodes,
     edges,
+    projects,
+    botProjects,
     globalNeedsYouItems: nodes.filter((n) => n.dagStatus === 'needs_you'),
     chatStats: {
       running: 0,

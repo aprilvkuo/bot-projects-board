@@ -3,17 +3,17 @@
 
   const POLL_INTERVAL_MS = 15_000
   const REQUEST_TIMEOUT_MS = 25_000
-  const PANEL_VERSION = 'v0.5.7'
+  const PANEL_VERSION = 'v0.5.8'
 
   const state = {
-    view: 'dag', // 'dag' | 'board'
+    view: 'dag', // 'dag' | 'planning' | 'board'
     // DAG state
     dag: null,
     dagLoading: true,
     dagError: null,
     selectedHost: 'all', // 'all' | 'local' | '<paired-env-selector>'
     selectedBot: 'all', // default to 'all' (全部 Bot) to match bottom status bar
-    statusFilter: 'all', // 'all' | 'working' | 'ready' | 'blocked' | 'needs_you' | 'linear' | 'done'
+    statusFilter: 'all', // 'all' | 'working' | 'ready' | 'blocked' | 'needs_you' | 'done'
     showDone: false,
     layoutDir: 'LR', // 'LR' | 'TB'
     layoutDirManual: false,
@@ -23,6 +23,12 @@
     dagActionNotice: null,
     dagActionError: null,
     decisionPicks: {}, // { "<nodeNum>:<qIdx>": string[] }
+    // Planning View state (v0.5.8)
+    planningSort: 'priority', // 'priority' | 'due' | 'recent'
+    planningGroupBy: 'project', // 'project' | 'bot'
+    planningFilter: 'all', // 'all' | 'urgent_high' | 'blocked'
+    planningExpandedDoneGroups: {}, // { "<groupKey>": boolean }
+    planningShowCompletedGroups: false,
     // Board list state (100% legacy compatibility)
     board: null,
     boardLoading: false,
@@ -716,6 +722,222 @@
     return `<button type="button" class="linear-badge${extraCls}" data-action="open-linear" data-url="${esc(url)}" title="在 Linear 打开 ${esc(key)}"><span class="linear-badge-dot" aria-hidden="true"></span><span>${esc(label)}</span></button>`
   }
 
+  function renderPriorityBadge(priority) {
+    if (!priority) return ''
+    const p = String(priority).toUpperCase()
+    if (p !== 'P0' && p !== 'P1' && p !== 'P2' && p !== 'P3') return ''
+    const cls = `prio-badge prio-${p.toLowerCase()}`
+    const titleMap = {
+      P0: 'P0 · 最高优先级',
+      P1: 'P1 · 高优先级',
+      P2: 'P2 · 中优先级',
+      P3: 'P3 · 低优先级'
+    }
+    return `<span class="${cls}" title="${titleMap[p] || p}">${esc(p)}</span>`
+  }
+
+  function renderDueBadge(due, opts) {
+    if (!due || !due.label) return ''
+    const urgency = due.urgency || 'normal'
+    const cls = `due-badge due-${esc(urgency)}`
+    const icon =
+      urgency === 'overdue' || urgency === 'today'
+        ? '⏰'
+        : urgency === 'urgent'
+          ? '🔥'
+          : '📅'
+    const text =
+      opts && opts.verbose && due.date
+        ? `${due.label} (${due.date})`
+        : due.label
+    const tip = due.date ? `截止日期：${due.date}（${due.label}）` : due.label
+    return `<span class="${cls}" title="${esc(tip)}"><span aria-hidden="true">${icon}</span><span>${esc(text)}</span></span>`
+  }
+
+  const CLIENT_PRIO_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 }
+  const CLIENT_PLANNING_STATUS_RANK = {
+    needs_you: 0,
+    working: 1,
+    ready: 2,
+    blocked: 3,
+    waiting: 4,
+    done: 5,
+    cancelled: 6
+  }
+
+  function clientPriorityRank(p) {
+    return p && Object.prototype.hasOwnProperty.call(CLIENT_PRIO_RANK, p) ? CLIENT_PRIO_RANK[p] : 4
+  }
+
+  function clientLatestActivityMs(node) {
+    let ts = Math.max(node.updatedAt || 0, node.createdAt || 0, node.closedAt || 0)
+    if (Array.isArray(node.activeWorkers)) {
+      for (const w of node.activeWorkers) {
+        if (w && typeof w.startedAt === 'number' && w.startedAt > ts) ts = w.startedAt
+      }
+    }
+    return ts
+  }
+
+  function sortPlanningNodesClient(nodes, sortMode) {
+    return [...nodes].sort((a, b) => {
+      const aTerm = a.dagStatus === 'done' || a.dagStatus === 'cancelled' ? 1 : 0
+      const bTerm = b.dagStatus === 'done' || b.dagStatus === 'cancelled' ? 1 : 0
+      if (aTerm !== bTerm) return aTerm - bTerm
+
+      const aPrio = clientPriorityRank(a.priority)
+      const bPrio = clientPriorityRank(b.priority)
+      const aDue = a.due && typeof a.due.daysRemaining === 'number' ? a.due.daysRemaining : Infinity
+      const bDue = b.due && typeof b.due.daysRemaining === 'number' ? b.due.daysRemaining : Infinity
+      const aStat =
+        Object.prototype.hasOwnProperty.call(CLIENT_PLANNING_STATUS_RANK, a.dagStatus)
+          ? CLIENT_PLANNING_STATUS_RANK[a.dagStatus]
+          : 9
+      const bStat =
+        Object.prototype.hasOwnProperty.call(CLIENT_PLANNING_STATUS_RANK, b.dagStatus)
+          ? CLIENT_PLANNING_STATUS_RANK[b.dagStatus]
+          : 9
+      const aAct = clientLatestActivityMs(a)
+      const bAct = clientLatestActivityMs(b)
+
+      if (sortMode === 'due') {
+        if (aDue !== bDue) return aDue - bDue
+        if (aPrio !== bPrio) return aPrio - bPrio
+        if (aStat !== bStat) return aStat - bStat
+        if (aAct !== bAct) return bAct - aAct
+        return b.number - a.number
+      }
+
+      if (sortMode === 'recent') {
+        if (aAct !== bAct) return bAct - aAct
+        if (aPrio !== bPrio) return aPrio - bPrio
+        if (aDue !== bDue) return aDue - bDue
+        return b.number - a.number
+      }
+
+      // Default: priority (P0 -> P3 -> unspecified)
+      if (aPrio !== bPrio) return aPrio - bPrio
+      if (aDue !== bDue) return aDue - bDue
+      if (aStat !== bStat) return aStat - bStat
+      if (aAct !== bAct) return bAct - aAct
+      return b.number - a.number
+    })
+  }
+
+  function resolveNodeGroupKey(node, groupBy) {
+    if (groupBy === 'bot') {
+      return ((node.botName || '').trim() || '未分组').toLowerCase()
+    }
+    return ((node.project || node.botName || '').trim() || '未分组').toLowerCase()
+  }
+
+  function buildClientPlanningGroups(dag, groupBy) {
+    const allNodes = (dag && Array.isArray(dag.nodes) ? dag.nodes : []).filter(
+      (n) => n && n.dagStatus !== 'cancelled'
+    )
+    const precomputed =
+      groupBy === 'bot'
+        ? dag && Array.isArray(dag.botProjects)
+          ? dag.botProjects
+          : null
+        : dag && Array.isArray(dag.projects)
+          ? dag.projects
+          : null
+
+    const nodesByKey = new Map()
+    for (const n of allNodes) {
+      const key = resolveNodeGroupKey(n, groupBy)
+      if (!nodesByKey.has(key)) nodesByKey.set(key, [])
+      nodesByKey.get(key).push(n)
+    }
+
+    if (precomputed && precomputed.length > 0) {
+      return precomputed.map((summary) => ({
+        summary,
+        nodes: nodesByKey.get(summary.key) || []
+      }))
+    }
+
+    // Fallback aggregation when snapshot has no precomputed summaries (e.g. older snapshots)
+    const groups = []
+    for (const [key, list] of nodesByKey.entries()) {
+      const first = list[0]
+      const label =
+        groupBy === 'bot'
+          ? (first && first.botName) || '未分组'
+          : (first && (first.project || first.botName)) || '未分组'
+      const source =
+        groupBy === 'bot'
+          ? label === '未分组'
+            ? 'ungrouped'
+            : 'bot'
+          : (first && first.projectSource) || (first && first.botName ? 'bot' : 'ungrouped')
+      let done = 0
+      let open = 0
+      let inProgress = 0
+      let needsYou = 0
+      let blocked = 0
+      let waiting = 0
+      let ready = 0
+      let overdueOrUrgent = 0
+      let topPriority = null
+      let nextDue = null
+      for (const n of list) {
+        if (n.dagStatus === 'done') {
+          done += 1
+          continue
+        }
+        open += 1
+        if (n.dagStatus === 'working') inProgress += 1
+        else if (n.dagStatus === 'needs_you') needsYou += 1
+        else if (n.dagStatus === 'blocked') blocked += 1
+        else if (n.dagStatus === 'waiting') waiting += 1
+        else ready += 1
+        if (n.priority && clientPriorityRank(n.priority) < clientPriorityRank(topPriority)) {
+          topPriority = n.priority
+        }
+        if (n.due && typeof n.due.daysRemaining === 'number') {
+          if (n.due.daysRemaining <= 7) overdueOrUrgent += 1
+          if (!nextDue || n.due.daysRemaining < nextDue.daysRemaining) nextDue = n.due
+        }
+      }
+      const total = done + open
+      groups.push({
+        summary: {
+          key,
+          label,
+          source,
+          done,
+          total,
+          open,
+          completionPct: total > 0 ? Math.round((done / total) * 100) : 0,
+          inProgress,
+          needsYou,
+          blocked,
+          waiting,
+          ready,
+          overdueOrUrgent,
+          topPriority,
+          nextDue
+        },
+        nodes: list
+      })
+    }
+    groups.sort((a, b) => {
+      const ao = a.summary.open > 0 ? 0 : 1
+      const bo = b.summary.open > 0 ? 0 : 1
+      if (ao !== bo) return ao - bo
+      if (a.summary.overdueOrUrgent !== b.summary.overdueOrUrgent) {
+        return b.summary.overdueOrUrgent - a.summary.overdueOrUrgent
+      }
+      const ap = clientPriorityRank(a.summary.topPriority)
+      const bp = clientPriorityRank(b.summary.topPriority)
+      if (ap !== bp) return ap - bp
+      return b.summary.open - a.summary.open
+    })
+    return groups
+  }
+
   function renderRobotCard(node, opts) {
     const meta = statusMeta(node.dagStatus)
     const isSelected = state.selectedNodeNum === node.number
@@ -759,6 +981,11 @@
         : ''
 
     const linearBadgeHtml = renderLinearBadge(node.linearIssue)
+    const priorityBadgeHtml = renderPriorityBadge(node.priority)
+    const dueBadgeHtml =
+      node.dagStatus !== 'done' && node.dagStatus !== 'cancelled'
+        ? renderDueBadge(node.due)
+        : ''
 
     return `
       <div
@@ -776,6 +1003,7 @@
           <div class="card-head-info">
             <div class="card-id-row">
               <span class="item-num">#${node.number}</span>
+              ${priorityBadgeHtml}
               ${state.dag && state.dag.selectedBot === 'all' && node.botName ? `<span class="mini-chip">${esc(node.botName)}</span>` : ''}
               <span class="state-pill ${meta.pillClass}">${meta.emoji} ${meta.label}</span>
             </div>
@@ -784,7 +1012,7 @@
         </div>
         <div class="card-foot">
           <div class="foot-chips foot-chips-left">${footLeft}</div>
-          <div class="foot-chips foot-chips-right">${linearBadgeHtml}${footRight}</div>
+          <div class="foot-chips foot-chips-right">${dueBadgeHtml}${linearBadgeHtml}${footRight}</div>
         </div>
       </div>
     `
@@ -937,17 +1165,7 @@
         `
         : ''
 
-    const linearLinkedCount = Number.isFinite(stats.linearLinkedCount)
-      ? Number(stats.linearLinkedCount)
-      : (dag.nodes || []).filter(
-          (n) =>
-            n.dagStatus !== 'done' &&
-            n.dagStatus !== 'cancelled' &&
-            n.linearIssue &&
-            n.linearIssue.key
-        ).length
-
-    // Stat Capsules Strip
+    // Stat Capsules Strip (v0.5.8: Linear capsule removed from top bar; EGG-xx stays silently on cards/drawer)
     const capsulesHtml = `
       <div class="stat-capsules" role="toolbar" aria-label="任务状态筛选">
         <button type="button" aria-pressed="${state.statusFilter === 'all'}" class="capsule ${state.statusFilter === 'all' ? 'active' : ''}" data-action="filter-status" data-status="all">
@@ -969,13 +1187,6 @@
               : ''
           }
         </button>
-        ${
-          linearLinkedCount > 0
-            ? `<button type="button" aria-pressed="${state.statusFilter === 'linear'}" class="capsule cap-linear ${state.statusFilter === 'linear' ? 'active' : ''}" data-action="filter-status" data-status="linear" title="筛选已关联 Linear Issue 的活跃任务">
-                <span class="linear-badge-dot" aria-hidden="true"></span><span>Linear</span><span class="cap-count">${linearLinkedCount}</span>
-              </button>`
-            : ''
-        }
         <button type="button" aria-pressed="${state.showDone}" class="capsule cap-done ${state.showDone ? 'active' : ''}" data-action="toggle-done">
           <span>✅ 已结项 ${state.showDone ? '▴' : '▾'}</span><span class="cap-count">${stats.done}</span>
         </button>
@@ -1418,7 +1629,10 @@
             <div style="min-width:0;">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;">
                 <span class="item-num">Item #${node.number}</span>
+                ${renderPriorityBadge(node.priority)}
                 <span class="state-pill ${meta.pillClass}">${meta.emoji} ${meta.label}</span>
+                ${renderDueBadge(node.due, { verbose: true })}
+                ${node.project ? `<span class="mini-chip project-chip" title="所属 Project / Track">📁 ${esc(node.project)}</span>` : ''}
                 <span class="mini-chip">L${node.layer}</span>
                 ${renderLinearBadge(node.linearIssue, { variant: 'drawer' })}
                 ${
@@ -1438,6 +1652,7 @@
               class="action-btn ${node.dagStatus === 'needs_you' ? 'needs-cta' : ''}"
               data-action="open-item-chat"
               data-bot="${esc(node.botName)}"
+              data-env="${esc(node.environment || '')}"
               data-chat="${esc(node.chatId || '')}"
               data-node="${node.number}"
               title="打开所属 Bot 工作区并聚焦该任务对话窗口"
@@ -1639,6 +1854,357 @@
         </div>
         ${chatsPanelHtml}
       </div>
+    `
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Planning View (📅 规划视图 — Project Progress + Due Countdown + Sorting)
+  // ---------------------------------------------------------------------------
+  function matchesPlanningFilter(node, filter) {
+    if (filter === 'urgent_high') {
+      const isUrgentDue = Boolean(node.due && typeof node.due.daysRemaining === 'number' && node.due.daysRemaining <= 7)
+      return node.priority === 'P0' || isUrgentDue || node.dagStatus === 'needs_you'
+    }
+    if (filter === 'blocked') {
+      return (
+        node.dagStatus === 'blocked' ||
+        (Array.isArray(node.activeBlockers) && node.activeBlockers.length > 0)
+      )
+    }
+    return true
+  }
+
+  function renderPlanningStatusChip(node) {
+    if (node.dagStatus === 'working') {
+      const liveWorker = node.activeWorkers && node.activeWorkers[0]
+      const ag = liveWorker && liveWorker.agent ? ` · ${shortAgentName(liveWorker.agent)}` : ''
+      return `<span class="plan-status plan-st-working"><span class="plan-dot"></span>运行中${esc(ag)}</span>`
+    }
+    if (node.dagStatus === 'needs_you') {
+      return `<span class="plan-status plan-st-needs_you"><span class="plan-dot"></span>待拍板</span>`
+    }
+    if (node.dagStatus === 'blocked') {
+      const blockers =
+        Array.isArray(node.activeBlockers) && node.activeBlockers.length > 0
+          ? `等 ${node.activeBlockers.slice(0, 2).map((b) => `#${b}`).join(',')}${node.activeBlockers.length > 2 ? '…' : ''}`
+          : '阻塞中'
+      return `<span class="plan-status plan-st-blocked" title="被上游任务阻塞：${esc((node.activeBlockers || []).map((b) => `#${b}`).join(', '))}">🔒 ${esc(blockers)}</span>`
+    }
+    if (node.dagStatus === 'waiting') {
+      return `<span class="plan-status plan-st-waiting"><span class="plan-dot"></span>等待中</span>`
+    }
+    if (node.dagStatus === 'done') {
+      return `<span class="plan-status plan-st-done">✓ 已结项</span>`
+    }
+    if (node.dagStatus === 'cancelled') {
+      return `<span class="plan-status plan-st-done">⚪ 已取消</span>`
+    }
+    return `<span class="plan-status plan-st-ready"><span class="plan-dot"></span>Ready</span>`
+  }
+
+  function renderPlanningTaskRow(node, opts) {
+    const isSelected = state.selectedNodeNum === node.number
+    const isDone = node.dagStatus === 'done' || node.dagStatus === 'cancelled'
+    const prioHtml = renderPriorityBadge(node.priority)
+    const dueHtml = isDone ? '' : renderDueBadge(node.due)
+    const linearHtml = renderLinearBadge(node.linearIssue)
+    const showBot = opts && opts.showBot && node.botName
+    return `
+      <div
+        role="button"
+        tabindex="0"
+        class="planning-task-row ${isSelected ? 'selected' : ''} ${isDone ? 'is-done' : ''}"
+        data-action="select-node"
+        data-node="${node.number}"
+      >
+        <div class="planning-row-main">
+          <span class="planning-row-id">#${node.number}</span>
+          ${prioHtml}
+          ${renderPlanningStatusChip(node)}
+          <span class="planning-row-title" title="${esc(node.title)}">${esc(node.shortTitle || node.title)}</span>
+        </div>
+        <div class="planning-row-meta">
+          ${dueHtml}
+          ${linearHtml}
+          ${showBot ? `<span class="mini-chip planning-bot-tag">${esc(node.botName)}</span>` : ''}
+          ${isDone && node.closedAt ? `<span class="section-meta">${formatAgo(node.closedAt)}前</span>` : ''}
+        </div>
+      </div>
+    `
+  }
+
+  function renderPlanningGroupCard(group, opts) {
+    const s = group.summary
+    const allGroupNodes = Array.isArray(group.nodes) ? group.nodes : []
+    const openNodes = allGroupNodes.filter((n) => n.dagStatus !== 'done' && n.dagStatus !== 'cancelled')
+    const doneNodes = allGroupNodes.filter((n) => n.dagStatus === 'done')
+
+    const filteredOpen =
+      state.planningFilter === 'all'
+        ? openNodes
+        : openNodes.filter((n) => matchesPlanningFilter(n, state.planningFilter))
+    const sortedOpen = sortPlanningNodesClient(filteredOpen, state.planningSort)
+    const sortedDone = sortPlanningNodesClient(doneNodes, 'recent')
+
+    const isDoneExpanded = Boolean(state.planningExpandedDoneGroups[s.key])
+    const sourceBadgeMap = {
+      project: 'Project',
+      track: 'Track',
+      bot: 'Bot',
+      ungrouped: '默认'
+    }
+    const sourceLabel = sourceBadgeMap[s.source] || ''
+    const pct = Math.max(0, Math.min(100, Number(s.completionPct) || 0))
+    const progressTone =
+      pct >= 100
+        ? 'tone-complete'
+        : s.overdueOrUrgent > 0
+          ? 'tone-urgent'
+          : s.inProgress > 0
+            ? 'tone-active'
+            : 'tone-neutral'
+
+    const statusPills = []
+    if (s.inProgress > 0) statusPills.push(`<span class="plan-meta-pill pm-working">🟢 ${s.inProgress} 运行中</span>`)
+    if (s.needsYou > 0) statusPills.push(`<span class="plan-meta-pill pm-needs">🟡 ${s.needsYou} 待拍板</span>`)
+    if (s.blocked > 0) statusPills.push(`<span class="plan-meta-pill pm-blocked">🔒 ${s.blocked} 阻塞</span>`)
+    if (s.ready > 0) statusPills.push(`<span class="plan-meta-pill pm-ready">⚡ ${s.ready} Ready</span>`)
+    if (s.waiting > 0) statusPills.push(`<span class="plan-meta-pill pm-waiting">🕒 ${s.waiting} 等待</span>`)
+    if (s.overdueOrUrgent > 0) {
+      statusPills.push(`<span class="plan-meta-pill pm-urgent">🔥 ${s.overdueOrUrgent} 临期</span>`)
+    }
+
+    const doneToggleHtml =
+      doneNodes.length > 0
+        ? `<button
+            type="button"
+            class="plan-done-toggle ${isDoneExpanded ? 'active' : ''}"
+            data-action="planning-toggle-group-done"
+            data-group="${esc(s.key)}"
+            aria-expanded="${isDoneExpanded}"
+            title="点击展开或收起该分组的已结项任务"
+          >✅ 已结项 ${doneNodes.length} ${isDoneExpanded ? '▴' : '▾'}</button>`
+        : ''
+
+    return `
+      <section class="planning-group-card ${s.open === 0 ? 'is-completed-group' : ''}" data-project-key="${esc(s.key)}">
+        <div class="planning-group-head">
+          <div class="planning-group-title-row">
+            <div class="planning-group-name-wrap">
+              <span class="planning-group-dot ${progressTone}" aria-hidden="true"></span>
+              <span class="planning-group-name">${esc(s.label)}</span>
+              ${sourceLabel ? `<span class="planning-source-tag">${esc(sourceLabel)}</span>` : ''}
+              ${s.topPriority ? renderPriorityBadge(s.topPriority) : ''}
+            </div>
+            <div class="planning-progress-wrap" title="已完成 ${s.done} / 总计 ${s.total} 项（${pct}%）">
+              <div class="planning-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+                <div class="planning-progress-fill ${progressTone}" style="width:${pct}%;"></div>
+              </div>
+              <span class="planning-progress-label"><strong>${s.done}</strong>/${s.total} · ${pct}%</span>
+            </div>
+          </div>
+          <div class="planning-group-meta-row">
+            <div class="planning-group-pills">
+              ${statusPills.length > 0 ? statusPills.join('') : `<span class="plan-meta-pill pm-done">✅ 全部已完成</span>`}
+            </div>
+            ${doneToggleHtml}
+          </div>
+        </div>
+        ${
+          sortedOpen.length > 0
+            ? `<div class="planning-task-list">
+                ${sortedOpen.map((n) => renderPlanningTaskRow(n, { showBot: opts && opts.showBot })).join('')}
+              </div>`
+            : s.open === 0
+              ? ''
+              : `<div class="planning-group-empty">当前筛选下无匹配活跃任务</div>`
+        }
+        ${
+          isDoneExpanded && sortedDone.length > 0
+            ? `<div class="planning-done-sublist">
+                <div class="planning-done-subhead">已结项任务 (${sortedDone.length})</div>
+                ${sortedDone
+                  .slice(0, 20)
+                  .map((n) => renderPlanningTaskRow(n, { showBot: opts && opts.showBot }))
+                  .join('')}
+                ${
+                  sortedDone.length > 20
+                    ? `<div class="section-meta" style="padding:4px 8px;">还有 ${sortedDone.length - 20} 项历史已结项任务</div>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
+      </section>
+    `
+  }
+
+  function renderPlanningView() {
+    if (state.dagLoading && !state.dag) {
+      return `
+        <div class="boot-splash">
+          <div class="boot-spinner"></div>
+          <span>正在加载 Project 规划进度、优先级与截止日倒计时…</span>
+        </div>
+      `
+    }
+
+    const dag = state.dag
+    if (!dag) {
+      return `
+        <div class="empty-box">
+          <div>暂未加载到任务规划数据</div>
+          <div style="margin-top:8px;">
+            <button type="button" class="action-btn primary" data-action="refresh-all">重新加载</button>
+          </div>
+        </div>
+      `
+    }
+
+    const allNodes = Array.isArray(dag.nodes) ? dag.nodes : []
+    const groups = buildClientPlanningGroups(dag, state.planningGroupBy)
+    const totalDone = groups.reduce((acc, g) => acc + (g.summary.done || 0), 0)
+    const totalCount = groups.reduce((acc, g) => acc + (g.summary.total || 0), 0)
+    const totalOpen = groups.reduce((acc, g) => acc + (g.summary.open || 0), 0)
+    const overallPct = totalCount > 0 ? Math.round((totalDone / totalCount) * 100) : 0
+    const urgentHighCount = allNodes.filter(
+      (n) =>
+        n.dagStatus !== 'done' &&
+        n.dagStatus !== 'cancelled' &&
+        matchesPlanningFilter(n, 'urgent_high')
+    ).length
+    const blockedCount = allNodes.filter(
+      (n) =>
+        n.dagStatus !== 'done' &&
+        n.dagStatus !== 'cancelled' &&
+        matchesPlanningFilter(n, 'blocked')
+    ).length
+
+    const multiBotVisible =
+      state.planningGroupBy === 'project' &&
+      dag.selectedBot === 'all' &&
+      Array.isArray(dag.bots) &&
+      dag.bots.length > 1
+
+    const summaryBannerHtml = `
+      <div class="planning-summary-banner" role="region" aria-label="规划总进度">
+        <div class="planning-summary-top">
+          <div class="planning-summary-title">
+            <span>📅 整体完成进度</span>
+            <span class="section-meta">${groups.length} 个${state.planningGroupBy === 'bot' ? 'Bot' : 'Project'} · ${totalOpen} 活跃</span>
+          </div>
+          <div class="planning-progress-wrap is-lg">
+            <div class="planning-progress-track" role="progressbar" aria-valuenow="${overallPct}" aria-valuemin="0" aria-valuemax="100">
+              <div class="planning-progress-fill ${overallPct >= 100 ? 'tone-complete' : 'tone-active'}" style="width:${overallPct}%;"></div>
+            </div>
+            <span class="planning-progress-label"><strong>${totalDone}</strong>/${totalCount} · ${overallPct}%</span>
+          </div>
+        </div>
+      </div>
+    `
+
+    const controlsHtml = `
+      <div class="planning-controls" role="toolbar" aria-label="规划视图排序与筛选">
+        <div class="planning-control-row">
+          <div class="planning-seg" role="group" aria-label="排序方式">
+            <button type="button" class="planning-seg-btn ${state.planningSort === 'priority' ? 'active' : ''}" data-action="planning-sort" data-sort="priority">优先级 (P0→P3)</button>
+            <button type="button" class="planning-seg-btn ${state.planningSort === 'due' ? 'active' : ''}" data-action="planning-sort" data-sort="due">截止日升序</button>
+            <button type="button" class="planning-seg-btn ${state.planningSort === 'recent' ? 'active' : ''}" data-action="planning-sort" data-sort="recent">最近活跃</button>
+          </div>
+          <div class="planning-seg" role="group" aria-label="分组维度">
+            <button type="button" class="planning-seg-btn ${state.planningGroupBy === 'project' ? 'active' : ''}" data-action="planning-group" data-group-by="project">按 Project / Track</button>
+            <button type="button" class="planning-seg-btn ${state.planningGroupBy === 'bot' ? 'active' : ''}" data-action="planning-group" data-group-by="bot">按 Bot</button>
+          </div>
+        </div>
+        <div class="planning-filter-row">
+          <button type="button" aria-pressed="${state.planningFilter === 'all'}" class="capsule ${state.planningFilter === 'all' ? 'active' : ''}" data-action="planning-filter" data-filter="all">
+            <span>全部活跃</span><span class="cap-count">${totalOpen}</span>
+          </button>
+          <button type="button" aria-pressed="${state.planningFilter === 'urgent_high'}" class="capsule cap-urgent ${state.planningFilter === 'urgent_high' ? 'active' : ''}" data-action="planning-filter" data-filter="urgent_high">
+            <span>🔥 临期 / 高优</span><span class="cap-count">${urgentHighCount}</span>
+          </button>
+          <button type="button" aria-pressed="${state.planningFilter === 'blocked'}" class="capsule cap-blocked ${state.planningFilter === 'blocked' ? 'active' : ''}" data-action="planning-filter" data-filter="blocked">
+            <span>⏳ 阻塞项</span><span class="cap-count">${blockedCount}</span>
+          </button>
+        </div>
+      </div>
+    `
+
+    const activeGroups = []
+    const completedOnlyGroups = []
+    for (const g of groups) {
+      if (state.planningFilter !== 'all') {
+        const matchOpen = g.nodes.some(
+          (n) =>
+            n.dagStatus !== 'done' &&
+            n.dagStatus !== 'cancelled' &&
+            matchesPlanningFilter(n, state.planningFilter)
+        )
+        if (matchOpen) activeGroups.push(g)
+      } else if (g.summary.open > 0) {
+        activeGroups.push(g)
+      } else {
+        completedOnlyGroups.push(g)
+      }
+    }
+
+    let groupsBodyHtml = ''
+    if (activeGroups.length > 0) {
+      groupsBodyHtml = `<div class="planning-groups-list">${activeGroups
+        .map((g) => renderPlanningGroupCard(g, { showBot: multiBotVisible }))
+        .join('')}</div>`
+    } else if (state.planningFilter !== 'all') {
+      groupsBodyHtml = `
+        <div class="empty-box">
+          <div>当前筛选条件下暂无匹配任务</div>
+          <div style="margin-top:8px;">
+            <button type="button" class="action-btn" data-action="planning-filter" data-filter="all">查看全部活跃项目 (${totalOpen})</button>
+          </div>
+        </div>
+      `
+    } else if (completedOnlyGroups.length > 0) {
+      groupsBodyHtml = `<div class="planning-groups-list">${completedOnlyGroups
+        .map((g) => renderPlanningGroupCard(g, { showBot: multiBotVisible }))
+        .join('')}</div>`
+    } else {
+      groupsBodyHtml = `<div class="empty-box">当前暂无任务规划数据</div>`
+    }
+
+    const completedVaultHtml =
+      activeGroups.length > 0 && completedOnlyGroups.length > 0 && state.planningFilter === 'all'
+        ? `
+          <section class="done-vault">
+            <button type="button" class="done-vault-header" data-action="planning-toggle-completed-groups">
+              <span>👑 已全部结项的 ${state.planningGroupBy === 'bot' ? 'Bot' : 'Project'}（${completedOnlyGroups.length} 组）</span>
+              <span>${state.planningShowCompletedGroups ? '收起 ▴' : '展开查看 ▾'}</span>
+            </button>
+            ${
+              state.planningShowCompletedGroups
+                ? `<div class="planning-groups-list" style="padding:8px 10px 10px;border-top:1px solid var(--border-subtle);">${completedOnlyGroups
+                    .map((g) => renderPlanningGroupCard(g, { showBot: multiBotVisible }))
+                    .join('')}</div>`
+                : ''
+            }
+          </section>
+        `
+        : ''
+
+    const selectedNode =
+      state.selectedNodeNum != null
+        ? allNodes.find((n) => n.number === state.selectedNodeNum) || null
+        : null
+    const drawerHtml = selectedNode ? renderNodeDrawer(selectedNode, allNodes) : ''
+
+    return `
+      ${state.dagError ? `<div class="notice-bar error"><span>读取规划数据异常：${esc(state.dagError)}</span></div>` : ''}
+      ${state.dagActionError ? `<div class="notice-bar error"><span>${esc(state.dagActionError)}</span><button type="button" class="drawer-close" data-action="dismiss-dag-notice" title="关闭">×</button></div>` : ''}
+      ${state.dagActionNotice && !state.dagActionError ? `<div class="notice-bar success"><span>${esc(state.dagActionNotice)}</span><button type="button" class="drawer-close" data-action="dismiss-dag-notice" title="关闭">×</button></div>` : ''}
+      ${dag.note ? `<div class="notice-bar warning"><span>${esc(dag.note)}</span></div>` : ''}
+      ${summaryBannerHtml}
+      ${controlsHtml}
+      ${groupsBodyHtml}
+      ${completedVaultHtml}
+      ${drawerHtml}
     `
   }
 
@@ -2273,7 +2839,8 @@
     const totalWAll = bots.reduce((s, b) => s + (b.totalWorkerCount || 0), 0)
     const totalChatsAll = bots.reduce((s, b) => s + (b.runningChatCount || 0), 0)
 
-    const showHostSelect = state.view === 'dag' && hosts.length > 1 && remoteHosts.length > 0
+    const isDagBackedView = state.view === 'dag' || state.view === 'planning'
+    const showHostSelect = isDagBackedView && hosts.length > 1 && remoteHosts.length > 0
     const showSingleRemoteBadge = hosts.length === 1 && remoteHosts.length === 1
     const hostControlHtml = showHostSelect
       ? `<select class="bot-select host-select" aria-label="选择主机" data-action="dag-select-host">
@@ -2301,7 +2868,7 @@
       : `<option value="all" selected>全部 Bot</option>`
 
     const isRefreshing = dagInFlight || boardInFlight
-    const updatedAt = state.view === 'dag' ? dag && dag.updatedAt : state.board && state.board.updatedAt
+    const updatedAt = isDagBackedView ? dag && dag.updatedAt : state.board && state.board.updatedAt
 
     let visibleEdgeCount = 0
     if (dag && Array.isArray(dag.nodes) && Array.isArray(dag.edges)) {
@@ -2323,30 +2890,52 @@
       state.board && state.board.chatStats && Number.isFinite(state.board.chatStats.running)
         ? state.board.chatStats.running
         : 0
+
+    let planningSubText = 'Project 进度、优先级与截止日规划'
+    if (state.view === 'planning' && dag) {
+      const pGroups = buildClientPlanningGroups(dag, state.planningGroupBy)
+      const pDone = pGroups.reduce((acc, g) => acc + (g.summary.done || 0), 0)
+      const pTot = pGroups.reduce((acc, g) => acc + (g.summary.total || 0), 0)
+      const pPct = pTot > 0 ? Math.round((pDone / pTot) * 100) : 0
+      const pUrg = Number(dag.stats && dag.stats.overdueOrUrgent) || 0
+      planningSubText = `${pGroups.filter((g) => g.summary.open > 0).length} 活跃组 · ${pDone}/${pTot} 已完成 (${pPct}%)${pUrg > 0 ? ` · 🔥 ${pUrg} 临期` : ''}`
+    }
+
     const subStatus =
       state.view === 'dag' && dag && dag.stats
         ? `<span class="live-dot"></span><span>运行中 ${dag.stats.activeWorkers} / 总 Worker ${dag.stats.totalWorkers ?? dag.stats.activeWorkers} · 💬 ${dagChatCount} 对话 · ${visibleEdgeCount} ${state.showDone ? '总' : '活跃'}依赖边</span>`
-        : state.view === 'board' && state.board
-          ? `<span class="live-dot"></span><span>运行中 ${boardWs ? boardWs.active : 0} / 总 Worker ${boardWs ? boardWs.total : 0} · 💬 ${boardChatCount} 对话 · ${state.board.bots.length} Bot</span>`
-          : `<span class="live-dot"></span><span>Bot 工作区与会话看板</span>`
+        : state.view === 'planning'
+          ? `<span class="live-dot"></span><span>${esc(planningSubText)}</span>`
+          : state.view === 'board' && state.board
+            ? `<span class="live-dot"></span><span>运行中 ${boardWs ? boardWs.active : 0} / 总 Worker ${boardWs ? boardWs.total : 0} · 💬 ${boardChatCount} 对话 · ${state.board.bots.length} Bot</span>`
+            : `<span class="live-dot"></span><span>Bot 工作区与会话看板</span>`
+
+    const brandTitleText =
+      state.view === 'dag'
+        ? '机器人任务拓扑工坊'
+        : state.view === 'planning'
+          ? '项目规划视图'
+          : 'Bot 项目看板'
+    const brandIconText = state.view === 'planning' ? '📅' : '🤖'
 
     root.innerHTML = `
       <header class="cmd-header">
         <div class="brand-group">
-          <div class="brand-icon" aria-hidden="true">🤖</div>
+          <div class="brand-icon" aria-hidden="true">${brandIconText}</div>
           <div class="brand-title-wrap">
-            <div class="brand-title">${state.view === 'dag' ? '机器人任务拓扑工坊' : 'Bot 项目看板'}</div>
+            <div class="brand-title">${brandTitleText}</div>
             <div class="brand-sub">${subStatus}</div>
           </div>
         </div>
         <div class="header-controls">
           <div class="view-switch" role="tablist" aria-label="视图切换">
             <button type="button" role="tab" aria-selected="${state.view === 'dag'}" class="view-btn ${state.view === 'dag' ? 'active' : ''}" data-action="switch-view" data-view="dag">🤖 拓扑工坊</button>
+            <button type="button" role="tab" aria-selected="${state.view === 'planning'}" class="view-btn ${state.view === 'planning' ? 'active' : ''}" data-action="switch-view" data-view="planning">📅 规划视图</button>
             <button type="button" role="tab" aria-selected="${state.view === 'board'}" class="view-btn ${state.view === 'board' ? 'active' : ''}" data-action="switch-view" data-view="board">📋 看板列表</button>
           </div>
           ${hostControlHtml}
           ${
-            state.view === 'dag'
+            isDagBackedView
               ? `<select class="bot-select" aria-label="选择 Bot" data-action="dag-select-bot">${botSelectOptions}</select>`
               : ''
           }
@@ -2356,7 +2945,7 @@
         </div>
       </header>
       <main class="main-body">
-        ${state.view === 'dag' ? renderDagView() : renderBoardView()}
+        ${state.view === 'dag' ? renderDagView() : state.view === 'planning' ? renderPlanningView() : renderBoardView()}
       </main>
       <footer class="cmd-footer">
         <span>Bot DAG Command Deck · ${PANEL_VERSION}</span>
@@ -2375,17 +2964,57 @@
 
     if (action === 'switch-view') {
       const next = target.getAttribute('data-view')
-      if (next === 'dag' || next === 'board') {
+      if (next === 'dag' || next === 'planning' || next === 'board') {
         state.view = next
         render()
         if (next === 'board' && !state.board) void refreshBoard()
-        if (next === 'dag' && !state.dag) void refreshDag(false)
+        if ((next === 'dag' || next === 'planning') && !state.dag) void refreshDag(false)
       }
       return
     }
 
+    if (action === 'planning-sort') {
+      const nextSort = target.getAttribute('data-sort')
+      if (nextSort === 'priority' || nextSort === 'due' || nextSort === 'recent') {
+        state.planningSort = nextSort
+        render()
+      }
+      return
+    }
+
+    if (action === 'planning-group') {
+      const nextGroup = target.getAttribute('data-group-by')
+      if (nextGroup === 'project' || nextGroup === 'bot') {
+        state.planningGroupBy = nextGroup
+        render()
+      }
+      return
+    }
+
+    if (action === 'planning-filter') {
+      const nextFilter = target.getAttribute('data-filter') || 'all'
+      state.planningFilter = state.planningFilter === nextFilter && nextFilter !== 'all' ? 'all' : nextFilter
+      render()
+      return
+    }
+
+    if (action === 'planning-toggle-group-done') {
+      const gKey = target.getAttribute('data-group') || ''
+      if (gKey) {
+        state.planningExpandedDoneGroups[gKey] = !state.planningExpandedDoneGroups[gKey]
+        render()
+      }
+      return
+    }
+
+    if (action === 'planning-toggle-completed-groups') {
+      state.planningShowCompletedGroups = !state.planningShowCompletedGroups
+      render()
+      return
+    }
+
     if (action === 'refresh-all') {
-      if (state.view === 'dag') void refreshDag(true)
+      if (state.view === 'dag' || state.view === 'planning') void refreshDag(true)
       else void refreshBoard(true)
       return
     }
@@ -2807,7 +3436,7 @@
     stopPolling()
     pollTimer = setInterval(() => {
       if (document.hidden) return
-      if (state.view === 'dag') void refreshDag(false)
+      if (state.view === 'dag' || state.view === 'planning') void refreshDag(false)
       else void refreshBoard()
     }, POLL_INTERVAL_MS)
   }
@@ -2856,10 +3485,11 @@
         window.orca.plugin.on('dag.updated', (snap) => {
           const nextKey = snapshotDataSignature(snap)
           state.dag = snap
-          if (state.view === 'dag' && nextKey !== lastDagPayloadKey) {
+          const isDagBacked = state.view === 'dag' || state.view === 'planning'
+          if (isDagBacked && nextKey !== lastDagPayloadKey) {
             lastDagPayloadKey = nextKey
             render()
-          } else if (state.view === 'dag') {
+          } else if (isDagBacked) {
             updateFooterTimestampOnly(snap && snap.updatedAt)
           }
         })
@@ -2870,7 +3500,7 @@
             payload && typeof payload.botName === 'string' && payload.botName.trim()
               ? payload.botName.trim()
               : 'all'
-          if (payload && (payload.view === 'dag' || payload.view === 'board')) {
+          if (payload && (payload.view === 'dag' || payload.view === 'planning' || payload.view === 'board')) {
             state.view = payload.view
           }
           const changed = state.selectedBot !== nextBot
@@ -2902,7 +3532,7 @@
     }
 
     const onVisibility = () => {
-      if (!document.hidden && state.view === 'dag') {
+      if (!document.hidden && (state.view === 'dag' || state.view === 'planning')) {
         void refreshDag(false)
       }
     }
