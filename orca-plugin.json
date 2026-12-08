@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-projects-board",
   "name": "Bot Projects Board",
-  "version": "0.6.0",
-  "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊), Project Planning View (Project 完成率进度条 + Due date 倒计时 + 待拍板快捷入口), Curated & Custom Glassmorphism Wallpapers, bottom Status Bar, & Bot Projects Board.",
+  "version": "0.7.0",
+  "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊), Project Planning View (Project 完成率进度条 + Due date 倒计时 + 待拍板快捷入口), Curated Anime & Minimalist Glassmorphism Wallpapers, bottom Status Bar, & Bot Projects Board.",
   "repository": "https://github.com/aprilvkuo/bot-projects-board",
   "license": "MIT",
   "engines": {
@@ -134,10 +134,39 @@
       {
         "key": "wallpaperPreset",
         "title": "Board wallpaper preset",
-        "description": "Curated offline ambient wallpaper preset for the panel background: aurora, abyss-grid, warm-paper, stardust, topo-geo, cyber-prism, none (clean solid), or custom.",
+        "description": "Offline wallpaper preset for the panel background. Default \"anime-auto\" shows 暮色星轨 in dark mode and 晴空樱雪 in light mode.",
         "type": "string",
-        "default": "aurora",
-        "placeholder": "aurora"
+        "default": "anime-auto",
+        "enum": [
+          "anime-auto",
+          "anime-twilight",
+          "anime-cyber",
+          "anime-sakura",
+          "anime-study",
+          "aurora",
+          "abyss-grid",
+          "warm-paper",
+          "stardust",
+          "topo-geo",
+          "cyber-prism",
+          "none",
+          "custom"
+        ],
+        "enumLabels": [
+          "✨ 二次元 · 随主题（深色暮色星轨 / 浅色晴空樱雪）",
+          "✨ 暮色星轨（深色绝配）",
+          "✨ 霓虹雨夜（深色推荐）",
+          "✨ 晴空樱雪（浅色绝配）",
+          "✨ 午后窗景（浅色推荐）",
+          "🎨 极光微光",
+          "🎨 深海网格",
+          "🎨 晨雾暖纸",
+          "🎨 星尘暮色",
+          "🎨 建筑等高",
+          "🎨 棱镜光幕",
+          "🚫 纯净关闭",
+          "🖼️ 自定义图片"
+        ]
       },
       {
         "key": "wallpaperCustomUrl",
@@ -150,18 +179,18 @@
       {
         "key": "wallpaperOverlayOpacity",
         "title": "Wallpaper overlay scrim opacity (%)",
-        "description": "Scrim opacity percentage (0 to 90, default 46) over the wallpaper to preserve high text contrast across dark and light themes.",
+        "description": "Scrim opacity percentage (0 to 90, default 38) over the wallpaper to balance vivid illustration clarity with high text contrast across dark and light themes.",
         "type": "integer",
-        "default": 46,
+        "default": 38,
         "minimum": 0,
         "maximum": 90
       },
       {
         "key": "wallpaperBlur",
         "title": "Wallpaper background blur (px)",
-        "description": "Gaussian blur radius in pixels (0 to 24, default 6) applied to the wallpaper backdrop layer.",
+        "description": "Gaussian blur radius in pixels (0 to 24, default 2) applied to the wallpaper backdrop layer.",
         "type": "integer",
-        "default": 6,
+        "default": 2,
         "minimum": 0,
         "maximum": 24
       }

@@ -294,21 +294,32 @@ test('v0.6.0 wallpaper & glassmorphism: presets, off mode, custom URL/upload, sl
   vm.runInNewContext(appJs, ui.sandbox)
   await new Promise((r) => setTimeout(r, 25))
 
-  // Default boot: aurora preset active, glassmorphism enabled
-  assert.equal(ui.docDataset.wallpaper, 'aurora')
+  // Default boot (v0.7.0): anime-auto preset active, resolves to anime-twilight in dark mode
+  assert.equal(ui.docDataset.wallpaper, 'anime-auto')
+  assert.equal(ui.docDataset.wallpaperResolved, 'anime-twilight')
   assert.equal(ui.docClassSet.has('has-wallpaper'), true)
-  assert.equal(ui.cssVars.get('--wp-scrim-opacity'), '0.46')
-  assert.equal(ui.cssVars.get('--wp-blur-px'), '6px')
+  assert.equal(ui.docClassSet.has('wallpaper-anime'), true)
+  assert.equal(ui.cssVars.get('--wp-scrim-opacity'), '0.38')
+  assert.equal(ui.cssVars.get('--wp-blur-px'), '2px')
 
-  // Open appearance popover
+  // Open appearance popover: verify 二次元精选 section is above 极简氛围
   await ui.click({ 'data-action': 'toggle-appearance' })
   assert.ok(ui.getHtml().includes('appearance-popover'))
   assert.ok(ui.getHtml().includes('深色主题'))
+  const animeIdx = ui.getHtml().indexOf('✨ 二次元精选')
+  const minimalIdx = ui.getHtml().indexOf('🎨 极简氛围')
+  assert.ok(animeIdx > 0 && minimalIdx > animeIdx, '二次元精选 must appear above 极简氛围')
 
-  // Switch through preset -> stardust
+  // Switch through anime presets -> anime-cyber keeps wallpaper-anime=true
+  await ui.click({ 'data-action': 'wallpaper-preset', 'data-preset': 'anime-cyber', 'data-in-popover': '1' })
+  assert.equal(ui.docDataset.wallpaper, 'anime-cyber')
+  assert.equal(ui.docClassSet.has('wallpaper-anime'), true)
+
+  // Switch through minimalist preset -> stardust clears wallpaper-anime class
   await ui.click({ 'data-action': 'wallpaper-preset', 'data-preset': 'stardust', 'data-in-popover': '1' })
   assert.equal(ui.docDataset.wallpaper, 'stardust')
   assert.equal(ui.docClassSet.has('has-wallpaper'), true)
+  assert.equal(ui.docClassSet.has('wallpaper-anime'), false)
 
   // Turn wallpaper OFF (none)
   await ui.click({ 'data-action': 'wallpaper-preset', 'data-preset': 'none', 'data-in-popover': '1' })
@@ -374,11 +385,57 @@ test('v0.6.0 wallpaper & glassmorphism: presets, off mode, custom URL/upload, sl
   assert.equal(ui.docDataset.wallpaper, 'warm-paper')
   assert.equal(ui.cssVars.get('--wp-scrim-opacity'), '0.34')
 
-  // Reset restores defaults
+  // Reset restores v0.7.0 defaults (anime-auto, light theme resolves to anime-sakura!)
   await ui.click({ 'data-action': 'wallpaper-reset', 'data-in-popover': '1' })
-  assert.equal(ui.docDataset.wallpaper, 'aurora')
-  assert.equal(ui.cssVars.get('--wp-scrim-opacity'), '0.46')
-  assert.equal(ui.cssVars.get('--wp-blur-px'), '6px')
+  assert.equal(ui.docDataset.wallpaper, 'anime-auto')
+  assert.equal(ui.docDataset.wallpaperResolved, 'anime-sakura')
+  assert.equal(ui.docClassSet.has('wallpaper-anime'), true)
+  assert.equal(ui.cssVars.get('--wp-scrim-opacity'), '0.38')
+  assert.equal(ui.cssVars.get('--wp-blur-px'), '2px')
+
+  // Switching theme back to dark automatically flips anime-auto to anime-twilight
+  ui.emitTheme('dark')
+  assert.equal(ui.docDataset.wallpaperResolved, 'anime-twilight')
+})
+
+test('v0.7.0 anime wallpaper assets & manifest integrity: all 4 offline WebP files exist, valid RIFF/WEBP, <500KB total, and manifest enum matches', async () => {
+  const [manifestRaw, css] = await Promise.all([
+    readFile(path.resolve('orca-plugin.json'), 'utf8'),
+    readFile(path.resolve('panel/styles.css'), 'utf8')
+  ])
+  const manifest = JSON.parse(manifestRaw)
+  assert.equal(manifest.version, '0.7.0')
+
+  const presetSetting = manifest.contributes.settings.find((s: any) => s.key === 'wallpaperPreset')
+  assert.ok(presetSetting, 'wallpaperPreset setting must exist')
+  assert.equal(presetSetting.default, 'anime-auto')
+  assert.equal(presetSetting.enum.length, presetSetting.enumLabels.length)
+  for (const id of ['anime-auto', 'anime-twilight', 'anime-cyber', 'anime-sakura', 'anime-study']) {
+    assert.ok(presetSetting.enum.includes(id), `manifest enum missing ${id}`)
+    assert.ok(css.includes(`html[data-wallpaper='${id}']`), `CSS rule missing for ${id}`)
+  }
+  assert.ok(css.includes('html.has-wallpaper.wallpaper-anime'))
+  assert.ok(css.includes('html.light.has-wallpaper.wallpaper-anime'))
+
+  const expectedFiles = [
+    'anime-twilight.webp',
+    'anime-cyber.webp',
+    'anime-sakura.webp',
+    'anime-study.webp'
+  ]
+  let totalBytes = 0
+  for (const fname of expectedFiles) {
+    const buf = await readFile(path.resolve('panel/assets/wallpapers', fname))
+    assert.equal(buf.subarray(0, 4).toString('ascii'), 'RIFF', `${fname} must be valid RIFF WebP`)
+    assert.equal(buf.subarray(8, 12).toString('ascii'), 'WEBP', `${fname} must be valid WEBP`)
+    assert.ok(buf.length > 10_000 && buf.length < 160_000, `${fname} size ${buf.length} out of budget`)
+    totalBytes += buf.length
+    assert.ok(
+      css.includes(`./assets/wallpapers/${fname}`),
+      `styles.css must reference ./assets/wallpapers/${fname}`
+    )
+  }
+  assert.ok(totalBytes < 500_000, `Total anime WebP bundle ${totalBytes} bytes must be < 500 KB`)
 })
 
 test('v0.6.0 needs_you clickability across Planning View, Topbar, DAG View, Detail Drawer fallback & multi-host disambiguation', async () => {

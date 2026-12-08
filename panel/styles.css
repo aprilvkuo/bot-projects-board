@@ -2876,8 +2876,8 @@ html.light .planning-done-sublist {
    ========================================================================= */
 
 :root {
-  --wp-scrim-opacity: 0.46;
-  --wp-blur-px: 6px;
+  --wp-scrim-opacity: 0.38;
+  --wp-blur-px: 2px;
   --wp-custom-image: none;
   --glass-blur: 14px;
   --glass-surface: rgba(13, 20, 36, 0.72);
@@ -3573,4 +3573,171 @@ html.light .planning-task-row.is-needs-you {
   line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-word;
+}
+/* =========================================================================
+   v0.7.0 — Curated Offline Anime Illustration Wallpapers & Anime Glass Polish
+   ========================================================================= */
+
+html[data-wallpaper='anime-twilight'] .wallpaper-image-layer,
+.wp-thumb-anime-twilight {
+  background-color: #091024;
+  background-image: url("./assets/wallpapers/anime-twilight.webp");
+  background-size: cover;
+  background-position: center 35%;
+}
+
+html[data-wallpaper='anime-cyber'] .wallpaper-image-layer,
+.wp-thumb-anime-cyber {
+  background-color: #0a0c1c;
+  background-image: url("./assets/wallpapers/anime-cyber.webp");
+  background-size: cover;
+  background-position: center 38%;
+}
+
+html[data-wallpaper='anime-sakura'] .wallpaper-image-layer,
+.wp-thumb-anime-sakura {
+  background-color: #eef4fc;
+  background-image: url("./assets/wallpapers/anime-sakura.webp");
+  background-size: cover;
+  background-position: center 32%;
+}
+
+html[data-wallpaper='anime-study'] .wallpaper-image-layer,
+.wp-thumb-anime-study {
+  background-color: #f4efe6;
+  background-image: url("./assets/wallpapers/anime-study.webp");
+  background-size: cover;
+  background-position: center 42%;
+}
+
+/* Auto theme-adaptive anime wallpaper: Dark -> 暮色星轨, Light -> 晴空樱雪 */
+html[data-wallpaper='anime-auto'] .wallpaper-image-layer,
+.wp-thumb-anime-auto {
+  background-color: #091024;
+  background-image: url("./assets/wallpapers/anime-twilight.webp");
+  background-size: cover;
+  background-position: center 35%;
+}
+
+html.light[data-wallpaper='anime-auto'] .wallpaper-image-layer,
+html.light .wp-thumb-anime-auto {
+  background-color: #eef4fc;
+  background-image: url("./assets/wallpapers/anime-sakura.webp");
+  background-size: cover;
+  background-position: center 32%;
+}
+
+/* Dedicated Anime Glassmorphism & Vignette Scrim (vivid artwork + crisp readability) */
+html.has-wallpaper.wallpaper-anime {
+  --glass-blur: 15px;
+  --glass-surface: rgba(11, 17, 34, 0.64);
+  --glass-surface-strong: rgba(11, 17, 34, 0.79);
+  --glass-surface-hover: rgba(22, 33, 60, 0.78);
+  --glass-canvas: rgba(9, 14, 28, 0.52);
+  --glass-pill: rgba(18, 28, 52, 0.68);
+  --glass-border: rgba(196, 211, 255, 0.22);
+  --glass-border-strong: rgba(214, 224, 255, 0.34);
+  --glass-highlight: inset 0 1px 0 rgba(235, 242, 255, 0.14);
+  --glass-shadow: 0 10px 30px rgba(3, 7, 24, 0.44), var(--glass-highlight);
+}
+
+html.has-wallpaper.wallpaper-anime[data-wallpaper='anime-cyber'] {
+  --glass-border: rgba(103, 232, 249, 0.24);
+  --glass-border-strong: rgba(192, 132, 252, 0.38);
+}
+
+html.has-wallpaper.wallpaper-anime .wallpaper-scrim-layer {
+  background: linear-gradient(
+    180deg,
+    rgba(6, 10, 24, calc(var(--wp-scrim-opacity, 0.38) * 1.04)) 0%,
+    rgba(8, 13, 28, calc(var(--wp-scrim-opacity, 0.38) * 0.80)) 46%,
+    rgba(6, 10, 24, calc(var(--wp-scrim-opacity, 0.38) * 1.06)) 100%
+  );
+}
+
+html.light.has-wallpaper.wallpaper-anime {
+  --glass-blur: 15px;
+  --glass-surface: rgba(255, 255, 255, 0.70);
+  --glass-surface-strong: rgba(255, 255, 255, 0.84);
+  --glass-surface-hover: rgba(255, 255, 255, 0.88);
+  --glass-canvas: rgba(251, 253, 255, 0.62);
+  --glass-pill: rgba(255, 255, 255, 0.80);
+  --glass-border: rgba(244, 114, 182, 0.22);
+  --glass-border-strong: rgba(14, 165, 233, 0.30);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --glass-shadow: 0 8px 24px rgba(15, 23, 42, 0.10), var(--glass-highlight);
+}
+
+html.light.has-wallpaper.wallpaper-anime[data-wallpaper='anime-study'] {
+  --glass-border: rgba(217, 119, 6, 0.20);
+  --glass-border-strong: rgba(180, 83, 9, 0.30);
+}
+
+html.light.has-wallpaper.wallpaper-anime .wallpaper-scrim-layer {
+  background: linear-gradient(
+    180deg,
+    rgba(248, 250, 255, calc(var(--wp-scrim-opacity, 0.38) * 0.88 + 0.08)) 0%,
+    rgba(252, 248, 252, calc(var(--wp-scrim-opacity, 0.38) * 0.68 + 0.05)) 48%,
+    rgba(246, 250, 255, calc(var(--wp-scrim-opacity, 0.38) * 0.90 + 0.08)) 100%
+  );
+}
+
+html.has-wallpaper.wallpaper-anime .cmd-header,
+html.has-wallpaper.wallpaper-anime .planning-group-card,
+html.has-wallpaper.wallpaper-anime .robot-card,
+html.has-wallpaper.wallpaper-anime .detail-drawer,
+html.has-wallpaper.wallpaper-anime .appearance-popover {
+  backdrop-filter: blur(var(--glass-blur, 15px)) saturate(148%);
+  -webkit-backdrop-filter: blur(var(--glass-blur, 15px)) saturate(148%);
+}
+
+/* Anime Preset Cards in Appearance Popover */
+.appearance-anime-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.appearance-preset-btn.is-anime-card {
+  padding: 3px;
+  gap: 3px;
+}
+
+.appearance-preset-btn.is-anime-card .appearance-swatch {
+  height: 50px;
+  position: relative;
+  overflow: hidden;
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+html.light .appearance-preset-btn.is-anime-card .appearance-swatch {
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+.appearance-swatch-badge {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: rgba(8, 12, 24, 0.74);
+  color: #f8fafc;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+.appearance-preset-btn.is-anime-card.active {
+  border-color: #a78bfa;
+  box-shadow: 0 0 0 1.5px #a78bfa, 0 4px 12px rgba(167, 139, 250, 0.26);
+  background: rgba(139, 92, 246, 0.16);
+}
+
+html.light .appearance-preset-btn.is-anime-card.active {
+  border-color: #ec4899;
+  box-shadow: 0 0 0 1.5px #ec4899, 0 4px 12px rgba(236, 72, 153, 0.18);
+  background: rgba(244, 114, 182, 0.12);
 }

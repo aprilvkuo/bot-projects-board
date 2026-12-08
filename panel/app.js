@@ -3,11 +3,18 @@
 
   const POLL_INTERVAL_MS = 15_000
   const REQUEST_TIMEOUT_MS = 25_000
-  const PANEL_VERSION = 'v0.6.0'
+  const PANEL_VERSION = 'v0.7.0'
   const APPEARANCE_STORAGE_KEY = 'bot-projects-board.appearance.v1'
   const MAX_CUSTOM_DATA_URL_LEN = 360_000
 
-  const WALLPAPER_PRESETS = [
+  const ANIME_WALLPAPER_PRESETS = [
+    { id: 'anime-auto', name: '随主题', badge: '自动', title: '二次元 · 随主题（深色暮色星轨 / 浅色晴空樱雪）', thumbClass: 'wp-thumb-anime-auto' },
+    { id: 'anime-twilight', name: '暮色星轨', badge: '深色', title: '暮色星轨 · 彗星星空海港（深色绝配）', thumbClass: 'wp-thumb-anime-twilight' },
+    { id: 'anime-cyber', name: '霓虹雨夜', badge: '深色', title: '霓虹雨夜 · 赛博天台散景（深色推荐）', thumbClass: 'wp-thumb-anime-cyber' },
+    { id: 'anime-sakura', name: '晴空樱雪', badge: '浅色', title: '晴空樱雪 · 镰仓海岸樱吹雪（浅色绝配）', thumbClass: 'wp-thumb-anime-sakura' },
+    { id: 'anime-study', name: '午后窗景', badge: '浅色', title: '午后窗景 · 温暖白纱窗边（浅色推荐）', thumbClass: 'wp-thumb-anime-study' }
+  ]
+  const MINIMAL_WALLPAPER_PRESETS = [
     { id: 'aurora', name: '极光微光', thumbClass: 'wp-thumb-aurora' },
     { id: 'abyss-grid', name: '深海网格', thumbClass: 'wp-thumb-abyss-grid' },
     { id: 'warm-paper', name: '晨雾暖纸', thumbClass: 'wp-thumb-warm-paper' },
@@ -16,13 +23,15 @@
     { id: 'cyber-prism', name: '棱镜光幕', thumbClass: 'wp-thumb-cyber-prism' },
     { id: 'none', name: '纯净关闭', thumbClass: 'wp-thumb-none' }
   ]
+  const ANIME_PRESET_IDS = new Set(ANIME_WALLPAPER_PRESETS.map((p) => p.id))
+  const WALLPAPER_PRESETS = [...ANIME_WALLPAPER_PRESETS, ...MINIMAL_WALLPAPER_PRESETS]
   const VALID_WALLPAPER_PRESETS = new Set([...WALLPAPER_PRESETS.map((p) => p.id), 'custom'])
 
   const DEFAULT_APPEARANCE = {
-    preset: 'aurora',
+    preset: 'anime-auto',
     customUrl: '',
-    overlayOpacity: 46,
-    blur: 6
+    overlayOpacity: 38,
+    blur: 2
   }
 
   const state = {
@@ -152,18 +161,30 @@
     }
   }
 
+  function resolveEffectiveWallpaperId(preset, isLight) {
+    if (preset === 'anime-auto') {
+      return isLight ? 'anime-sakura' : 'anime-twilight'
+    }
+    return preset
+  }
+
   function applyWallpaperToDom() {
     const docEl = document && document.documentElement
     if (!docEl) return
     const ap = state.appearance || DEFAULT_APPEARANCE
     const active = ap.preset !== 'none' && (ap.preset !== 'custom' || Boolean(ap.customUrl))
+    const isAnime = active && ANIME_PRESET_IDS.has(ap.preset)
+    const resolvedId = active ? resolveEffectiveWallpaperId(ap.preset, isLightThemeActive()) : 'none'
     if (docEl.dataset) {
       docEl.dataset.wallpaper = active ? ap.preset : 'none'
+      docEl.dataset.wallpaperResolved = resolvedId
     } else if (typeof docEl.setAttribute === 'function') {
       docEl.setAttribute('data-wallpaper', active ? ap.preset : 'none')
+      docEl.setAttribute('data-wallpaper-resolved', resolvedId)
     }
     if (docEl.classList && typeof docEl.classList.toggle === 'function') {
       docEl.classList.toggle('has-wallpaper', active)
+      docEl.classList.toggle('wallpaper-anime', isAnime)
     }
     if (docEl.style && typeof docEl.style.setProperty === 'function') {
       const opacityFrac = Math.max(0, Math.min(0.9, (Number(ap.overlayOpacity) || 0) / 100))
@@ -467,11 +488,45 @@
 
         <div class="appearance-section">
           <div class="appearance-section-label">
-            <span>内置精选壁纸（完全离线）</span>
+            <span>✨ 二次元精选（高清离线插画）</span>
+            <span class="section-meta">${
+              ap.preset === 'anime-auto'
+                ? isLight
+                  ? '随主题 · 晴空樱雪'
+                  : '随主题 · 暮色星轨'
+                : ANIME_PRESET_IDS.has(ap.preset)
+                  ? '二次元毛玻璃'
+                  : '点击切换'
+            }</span>
+          </div>
+          <div class="appearance-anime-grid">
+            ${ANIME_WALLPAPER_PRESETS.map(
+              (p) => `
+              <button
+                type="button"
+                class="appearance-preset-btn is-anime-card ${ap.preset === p.id ? 'active' : ''}"
+                data-action="wallpaper-preset"
+                data-preset="${esc(p.id)}"
+                aria-pressed="${ap.preset === p.id}"
+                title="${esc(p.title || p.name)}"
+              >
+                <span class="appearance-swatch ${esc(p.thumbClass)}" aria-hidden="true">
+                  ${p.badge ? `<span class="appearance-swatch-badge">${esc(p.badge)}</span>` : ''}
+                </span>
+                <span class="appearance-preset-name">${esc(p.name)}</span>
+              </button>
+            `
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="appearance-section">
+          <div class="appearance-section-label">
+            <span>🎨 极简氛围（纯离线矢量）</span>
             <span class="section-meta">${ap.preset === 'none' ? '已关闭' : ap.preset === 'custom' ? '自定义图片' : '毛玻璃已开启'}</span>
           </div>
           <div class="appearance-preset-grid">
-            ${WALLPAPER_PRESETS.map(
+            ${MINIMAL_WALLPAPER_PRESETS.map(
               (p) => `
               <button
                 type="button"
@@ -3664,7 +3719,7 @@
     if (action === 'wallpaper-clear-custom') {
       state.appearanceUrlDraft = ''
       state.appearanceError = null
-      state.appearanceNotice = '已清除自定义壁纸，恢复默认极光壁纸'
+      state.appearanceNotice = '已清除自定义壁纸，恢复默认二次元随主题壁纸'
       updateAppearance({ preset: DEFAULT_APPEARANCE.preset, customUrl: '' })
       return
     }
