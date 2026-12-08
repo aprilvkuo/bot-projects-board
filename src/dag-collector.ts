@@ -15,6 +15,11 @@ import {
   type CliBotItemRow,
   type CliBotWorkRow
 } from './dag'
+import {
+  parseAutomationsFromJson,
+  parseAutomationsFromText,
+  type CliAutomationRow
+} from './auto-wake'
 import type { BotWorkerRecord } from './status-bar'
 import type { OrchestrationWorkerRow } from './workers-concurrency'
 
@@ -113,11 +118,23 @@ const ORCHESTRATION_WORKERS_CACHE_TTL_MS = 10_000
 const LOCAL_ORCH_WORKERS_TIMEOUT_MS = 2500
 const REMOTE_ORCH_WORKERS_TIMEOUT_MS = 6500
 
+const AUTOMATIONS_CACHE_TTL_MS = 30_000
+const LOCAL_AUTOMATIONS_TIMEOUT_MS = 3_000
+const REMOTE_AUTOMATIONS_TIMEOUT_MS = 6_000
+
 const orchestrationWorkersCache = new Map<
   string,
   {
     expiresAt: number
     workers: OrchestrationWorkerRow[]
+  }
+>()
+
+const automationsCache = new Map<
+  string,
+  {
+    expiresAt: number
+    automations: CliAutomationRow[]
   }
 >()
 
@@ -131,6 +148,7 @@ export function clearDagCaches(): void {
   hostPairedCache.clear()
   workListCache.clear()
   orchestrationWorkersCache.clear()
+  automationsCache.clear()
   unreachableEnvUntil.clear()
   itemCommentsCache.clear()
 }
@@ -905,6 +923,92 @@ export async function collectAllBotsWorkerStats(opts: {
   }
 }
 
+export async function queryAutomations(
+  orcaBin: string,
+  env: NodeJS.ProcessEnv,
+  runner: DagCliRunner,
+  environment?: string | null,
+  force = false
+): Promise<CliAutomationRow[]> {
+  const envSel = normalizeEnvironmentSelector(environment)
+  const cacheKey = envSel ?? 'local'
+  const now = Date.now()
+  if (!force) {
+    const cached = automationsCache.get(cacheKey)
+    if (cached && cached.expiresAt > now) {
+      return cached.automations
+    }
+  }
+  if (envSel && isEnvironmentInBackoff(envSel, force)) {
+    return []
+  }
+
+  const finalArgs = withEnvironmentArgs(['automations', 'list', '--json'], envSel)
+  const timeout = envSel ? REMOTE_AUTOMATIONS_TIMEOUT_MS : LOCAL_AUTOMATIONS_TIMEOUT_MS
+  try {
+    const { stdout } = await runner(orcaBin, finalArgs, {
+      timeout,
+      maxBuffer: 8 * 1024 * 1024,
+      env
+    })
+    const parsed = parseJsonSafe(stdout)
+    let rows: CliAutomationRow[] = []
+    if (parsed) {
+      if (parsed.ok === false) {
+        rows = []
+      } else {
+        rows = parseAutomationsFromJson(parsed, envSel)
+      }
+    } else if (typeof stdout === 'string' && stdout.trim()) {
+      rows = parseAutomationsFromText(stdout, envSel)
+    }
+    automationsCache.set(cacheKey, {
+      expiresAt: Date.now() + AUTOMATIONS_CACHE_TTL_MS,
+      automations: rows
+    })
+    return rows
+  } catch {
+    // Non-JSON or unsupported CLI fallback: try plain `orca automations list` once if JSON flag failed
+    try {
+      const plainArgs = withEnvironmentArgs(['automations', 'list'], envSel)
+      const { stdout } = await runner(orcaBin, plainArgs, {
+        timeout,
+        maxBuffer: 8 * 1024 * 1024,
+        env
+      })
+      const rows = parseAutomationsFromText(stdout, envSel)
+      automationsCache.set(cacheKey, {
+        expiresAt: Date.now() + AUTOMATIONS_CACHE_TTL_MS,
+        automations: rows
+      })
+      return rows
+    } catch {
+      return []
+    }
+  }
+}
+
+async function queryAutomationsForEntries(
+  orcaBin: string,
+  botEntries: readonly BotListEntry[],
+  env: NodeJS.ProcessEnv,
+  runner: DagCliRunner,
+  force = false
+): Promise<CliAutomationRow[]> {
+  const uniqueEnvs = new Map<string, string | null>()
+  for (const b of botEntries) {
+    const envSel = normalizeEnvironmentSelector(b.environment)
+    const key = envSel ?? 'local'
+    if (!uniqueEnvs.has(key)) uniqueEnvs.set(key, envSel)
+  }
+  const results = await Promise.all(
+    Array.from(uniqueEnvs.values()).map((envSel) =>
+      queryAutomations(orcaBin, env, runner, envSel, force).catch(() => [] as CliAutomationRow[])
+    )
+  )
+  return results.flat()
+}
+
 async function fetchItemComments(
   orcaBin: string,
   botKey: string,
@@ -1070,8 +1174,8 @@ export async function collectDagSnapshotWithWorkers(opts: {
     return { dag: empty, globalDag: empty, allWorkers: [], orchestrationWorkers: [], allItems: [], discoveredBots: [] }
   }
 
-  // Fetch item lists, work lists, and orchestration worker metadata in parallel
-  const [perBotData, orchestrationWorkers] = await Promise.all([
+  // Fetch item lists, work lists, orchestration worker metadata, and automations in parallel
+  const [perBotData, orchestrationWorkers, automations] = await Promise.all([
     Promise.all(
       botEntries.map(async (entry) => {
         const [rawItems, workers] = await Promise.all([
@@ -1111,7 +1215,14 @@ export async function collectDagSnapshotWithWorkers(opts: {
       opts.env,
       opts.runner,
       force
-    ).catch(() => [] as OrchestrationWorkerRow[])
+    ).catch(() => [] as OrchestrationWorkerRow[]),
+    queryAutomationsForEntries(
+      opts.orcaBin,
+      botEntries,
+      opts.env,
+      opts.runner,
+      force
+    ).catch(() => [] as CliAutomationRow[])
   ])
 
   const allBotSummaries: DagBotSummary[] = perBotData.map(({ entry, botName, items, workers }) => {
@@ -1215,6 +1326,7 @@ export async function collectDagSnapshotWithWorkers(opts: {
     bots: hostFilteredSummaries,
     items: combinedItems,
     workers: combinedWorkers,
+    automations,
     note: unreachableNote
   })
 
@@ -1240,6 +1352,7 @@ export async function collectDagSnapshotWithWorkers(opts: {
           bots: allBotSummaries,
           items: allItems,
           workers: allRawWorkers,
+          automations,
           note: unreachableNote
         })
 

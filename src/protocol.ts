@@ -499,6 +499,27 @@ export interface DagDueInfo {
   label: string
 }
 
+export type AutoWakeHorizon = 'imminent' | 'scheduled' | 'none'
+
+export interface DagAutoWakeInfo {
+  /** True when backed by an enabled Orca automation or a verified scheduled wake time. */
+  enabled: boolean
+  /** ISO-8601 timestamp of the next scheduled wake, when known. */
+  nextRunAt?: string
+  /** Epoch milliseconds of next scheduled wake for deterministic sorting. */
+  nextRunAtMs?: number
+  /** Compact Chinese display badge label (e.g. `⏰ 今晚 21:15 自动启动`, `⏰ 12-15 10:30 自动启动`, `⚠️ 未设自动唤醒`). */
+  label: string
+  /** Horizon classification: `imminent` (<=24h), `scheduled` (>24h), `none` (unscheduled/orphan wait). */
+  horizon: AutoWakeHorizon
+  /** Matched Orca automation UUID (when linked to an enabled automation). */
+  automationId?: string
+  /** Matched Orca automation human-readable name. */
+  automationName?: string
+  /** How this auto-wake status was resolved. */
+  source?: 'automation-id' | 'automation-item' | 'note-time' | 'none'
+}
+
 export type PlanningSortMode = 'priority' | 'due' | 'recent'
 export type PlanningGroupBy = 'project' | 'bot'
 export type PlanningProjectSource = 'project' | 'track' | 'bot' | 'ungrouped'
@@ -561,6 +582,8 @@ export interface DagNode {
   chatTitle: string | null
   chatKind: string | null
   waitNote: string | null
+  /** Resolved auto-wake schedule metadata for `waiting` items (omitted for non-waiting items). */
+  autoWake?: DagAutoWakeInfo
   questionText: string | null
   questionGist?: string | null
   questionDecisions?: DagQuestionDecision[]
@@ -609,6 +632,10 @@ export interface DagStats {
   needsYou: number
   globalNeedsYou?: number
   waiting: number
+  /** Waiting items backed by an enabled auto-wake timer (`horizon !== 'none'`). */
+  waitingScheduled?: number
+  /** Waiting items with no active auto-wake timer (`horizon === 'none'`, needs attention). */
+  waitingUnscheduled?: number
   done: number
   cancelled: number
   activeWorkers: number
