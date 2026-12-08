@@ -527,8 +527,8 @@ test('v0.5.8 panel UI: 3-tab view switch, Planning View progress bars, due count
   vm.runInNewContext(appJs, sandbox)
   await new Promise((r) => setTimeout(r, 20))
 
-  // 1) Top 3-way view toggle & v0.5.8 footer; DAG cards show P0 + due countdown; top Linear capsule removed
-  assert.ok(html.includes('v0.5.8'))
+  // 1) Top 3-way view toggle & v0.6.0 footer; DAG cards show P0 + due countdown; top Linear capsule removed
+  assert.ok(html.includes('v0.6.0'))
   assert.ok(html.includes('data-view="dag"'))
   assert.ok(html.includes('data-view="planning"'))
   assert.ok(html.includes('data-view="board"'))

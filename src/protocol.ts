@@ -569,12 +569,15 @@ export interface DagOpenItemOutput {
   ok: boolean
   openedChat: boolean
   openedWorkspace: boolean
+  resolvedChatId?: string | null
+  fallbackUsed?: boolean
   message: string
 }
 
 export interface PanelFocusScopeEvent {
   botName: string
   view?: 'dag' | 'planning' | 'board'
+  focusNeedsYou?: boolean
 }
 
 declare module 'orca' {

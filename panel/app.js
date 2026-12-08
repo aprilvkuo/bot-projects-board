@@ -3,10 +3,36 @@
 
   const POLL_INTERVAL_MS = 15_000
   const REQUEST_TIMEOUT_MS = 25_000
-  const PANEL_VERSION = 'v0.5.8'
+  const PANEL_VERSION = 'v0.6.0'
+  const APPEARANCE_STORAGE_KEY = 'bot-projects-board.appearance.v1'
+  const MAX_CUSTOM_DATA_URL_LEN = 360_000
+
+  const WALLPAPER_PRESETS = [
+    { id: 'aurora', name: '极光微光', thumbClass: 'wp-thumb-aurora' },
+    { id: 'abyss-grid', name: '深海网格', thumbClass: 'wp-thumb-abyss-grid' },
+    { id: 'warm-paper', name: '晨雾暖纸', thumbClass: 'wp-thumb-warm-paper' },
+    { id: 'stardust', name: '星尘暮色', thumbClass: 'wp-thumb-stardust' },
+    { id: 'topo-geo', name: '建筑等高', thumbClass: 'wp-thumb-topo-geo' },
+    { id: 'cyber-prism', name: '棱镜光幕', thumbClass: 'wp-thumb-cyber-prism' },
+    { id: 'none', name: '纯净关闭', thumbClass: 'wp-thumb-none' }
+  ]
+  const VALID_WALLPAPER_PRESETS = new Set([...WALLPAPER_PRESETS.map((p) => p.id), 'custom'])
+
+  const DEFAULT_APPEARANCE = {
+    preset: 'aurora',
+    customUrl: '',
+    overlayOpacity: 46,
+    blur: 6
+  }
 
   const state = {
     view: 'dag', // 'dag' | 'planning' | 'board'
+    // Appearance & Wallpaper state (v0.6.0)
+    appearance: { ...DEFAULT_APPEARANCE },
+    appearanceOpen: false,
+    appearanceUrlDraft: '',
+    appearanceError: null,
+    appearanceNotice: null,
     // DAG state
     dag: null,
     dagLoading: true,
@@ -18,15 +44,18 @@
     layoutDir: 'LR', // 'LR' | 'TB'
     layoutDirManual: false,
     selectedNodeNum: null,
+    selectedNodeBot: null,
     hoveredNodeNum: null,
     dagShowActiveChats: null, // null = auto-expand when running > 0; true/false = manual toggle
     dagActionNotice: null,
     dagActionError: null,
-    decisionPicks: {}, // { "<nodeNum>:<qIdx>": string[] }
-    // Planning View state (v0.5.8)
+    openingItemKey: null,
+    decisionPicks: {}, // { "<bot>:<nodeNum>:<qIdx>": string[] }
+    // Planning View state (v0.5.8 -> v0.6.0)
     planningSort: 'priority', // 'priority' | 'due' | 'recent'
     planningGroupBy: 'project', // 'project' | 'bot'
-    planningFilter: 'all', // 'all' | 'urgent_high' | 'blocked'
+    planningFilter: 'all', // 'all' | 'needs_you' | 'urgent_high' | 'blocked'
+    planningFocusedGroupKey: null,
     planningExpandedDoneGroups: {}, // { "<groupKey>": boolean }
     planningShowCompletedGroups: false,
     // Board list state (100% legacy compatibility)
@@ -73,6 +102,469 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;')
+  }
+
+  function clampInt(val, min, max, fallback) {
+    const n = Number.parseInt(String(val ?? ''), 10)
+    if (!Number.isFinite(n)) return fallback
+    return Math.max(min, Math.min(max, n))
+  }
+
+  function sanitizeCustomWallpaperUrl(raw) {
+    if (typeof raw !== 'string') return ''
+    const trimmed = raw.trim()
+    if (!trimmed) return ''
+    if (/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i.test(trimmed)) {
+      return trimmed.length <= MAX_CUSTOM_DATA_URL_LEN ? trimmed : ''
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      return trimmed.length <= 2048 ? trimmed : ''
+    }
+    return ''
+  }
+
+  function normalizeAppearance(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {}
+    let preset = typeof src.preset === 'string' ? src.preset.trim() : DEFAULT_APPEARANCE.preset
+    if (!VALID_WALLPAPER_PRESETS.has(preset)) preset = DEFAULT_APPEARANCE.preset
+    const customUrl = sanitizeCustomWallpaperUrl(src.customUrl || '')
+    if (preset === 'custom' && !customUrl) {
+      preset = DEFAULT_APPEARANCE.preset
+    }
+    return {
+      preset,
+      customUrl,
+      overlayOpacity: clampInt(src.overlayOpacity, 0, 90, DEFAULT_APPEARANCE.overlayOpacity),
+      blur: clampInt(src.blur, 0, 24, DEFAULT_APPEARANCE.blur)
+    }
+  }
+
+  function isLightThemeActive() {
+    try {
+      return Boolean(
+        document &&
+          document.documentElement &&
+          document.documentElement.classList &&
+          document.documentElement.classList.contains('light')
+      )
+    } catch {
+      return false
+    }
+  }
+
+  function applyWallpaperToDom() {
+    const docEl = document && document.documentElement
+    if (!docEl) return
+    const ap = state.appearance || DEFAULT_APPEARANCE
+    const active = ap.preset !== 'none' && (ap.preset !== 'custom' || Boolean(ap.customUrl))
+    if (docEl.dataset) {
+      docEl.dataset.wallpaper = active ? ap.preset : 'none'
+    } else if (typeof docEl.setAttribute === 'function') {
+      docEl.setAttribute('data-wallpaper', active ? ap.preset : 'none')
+    }
+    if (docEl.classList && typeof docEl.classList.toggle === 'function') {
+      docEl.classList.toggle('has-wallpaper', active)
+    }
+    if (docEl.style && typeof docEl.style.setProperty === 'function') {
+      const opacityFrac = Math.max(0, Math.min(0.9, (Number(ap.overlayOpacity) || 0) / 100))
+      docEl.style.setProperty('--wp-scrim-opacity', opacityFrac.toFixed(2))
+      docEl.style.setProperty('--wp-blur-px', `${clampInt(ap.blur, 0, 24, DEFAULT_APPEARANCE.blur)}px`)
+      if (ap.preset === 'custom' && ap.customUrl) {
+        const safeCssUrl = ap.customUrl.replace(/"/g, '%22').replace(/[\r\n]/g, '')
+        docEl.style.setProperty('--wp-custom-image', `url("${safeCssUrl}")`)
+      } else {
+        docEl.style.setProperty('--wp-custom-image', 'none')
+      }
+    }
+  }
+
+  function persistAppearanceToLocalStorage() {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+        localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(state.appearance))
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  let appearancePersistTimer = null
+  const pendingAppearanceKeys = new Set()
+  function persistAppearanceToOrcaSettings(keysToSave) {
+    if (!window.orca || !window.orca.settings || typeof window.orca.settings.set !== 'function') {
+      return
+    }
+    const keys = keysToSave || ['preset', 'customUrl', 'overlayOpacity', 'blur']
+    for (const k of keys) pendingAppearanceKeys.add(k)
+    const runWrite = () => {
+      const flushKeys = Array.from(pendingAppearanceKeys)
+      pendingAppearanceKeys.clear()
+      const ap = state.appearance
+      const map = {
+        preset: ['wallpaperPreset', ap.preset],
+        customUrl: ['wallpaperCustomUrl', ap.customUrl],
+        overlayOpacity: ['wallpaperOverlayOpacity', ap.overlayOpacity],
+        blur: ['wallpaperBlur', ap.blur]
+      }
+      for (const k of flushKeys) {
+        const pair = map[k]
+        if (!pair) continue
+        try {
+          Promise.resolve(window.orca.settings.set(pair[0], pair[1])).catch(() => {})
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (appearancePersistTimer != null) clearTimeout(appearancePersistTimer)
+    appearancePersistTimer = setTimeout(() => {
+      appearancePersistTimer = null
+      runWrite()
+    }, 120)
+  }
+
+  function updateAppearance(partial, opts) {
+    const merged = normalizeAppearance({ ...state.appearance, ...(partial || {}) })
+    state.appearance = merged
+    if (merged.customUrl && !merged.customUrl.startsWith('data:')) {
+      state.appearanceUrlDraft = merged.customUrl
+    }
+    applyWallpaperToDom()
+    persistAppearanceToLocalStorage()
+    if (!opts || opts.syncSettings !== false) {
+      persistAppearanceToOrcaSettings(Object.keys(partial || {}))
+    }
+    if (!opts || opts.render !== false) {
+      render()
+    }
+  }
+
+  function loadAppearanceFromLocalStorage() {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+        const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY)
+        if (raw) {
+          const parsed = JSON.parse(raw)
+          state.appearance = normalizeAppearance(parsed)
+          if (state.appearance.customUrl && !state.appearance.customUrl.startsWith('data:')) {
+            state.appearanceUrlDraft = state.appearance.customUrl
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt local cache
+    }
+    applyWallpaperToDom()
+  }
+
+  async function hydrateAppearanceFromOrcaSettings() {
+    if (!window.orca || !window.orca.settings || typeof window.orca.settings.get !== 'function') {
+      return
+    }
+    try {
+      const all = await window.orca.settings.get()
+      if (!all || typeof all !== 'object') return
+      const hasSettingsValues =
+        typeof all.wallpaperPreset === 'string' ||
+        typeof all.wallpaperCustomUrl === 'string' ||
+        typeof all.wallpaperOverlayOpacity === 'number' ||
+        typeof all.wallpaperBlur === 'number'
+      if (!hasSettingsValues) return
+      const next = normalizeAppearance({
+        preset: all.wallpaperPreset ?? state.appearance.preset,
+        customUrl: all.wallpaperCustomUrl ?? state.appearance.customUrl,
+        overlayOpacity: all.wallpaperOverlayOpacity ?? state.appearance.overlayOpacity,
+        blur: all.wallpaperBlur ?? state.appearance.blur
+      })
+      state.appearance = next
+      if (next.customUrl && !next.customUrl.startsWith('data:')) {
+        state.appearanceUrlDraft = next.customUrl
+      }
+      applyWallpaperToDom()
+      persistAppearanceToLocalStorage()
+      render()
+    } catch {
+      // ignore if host doesn't expose settings yet
+    }
+  }
+
+  function compressImageDataUrl(rawDataUrl) {
+    return new Promise((resolve) => {
+      if (rawDataUrl.length <= MAX_CUSTOM_DATA_URL_LEN) {
+        resolve({ ok: true, dataUrl: rawDataUrl, compressed: false })
+        return
+      }
+      if (typeof Image === 'undefined' || !document || typeof document.createElement !== 'function') {
+        resolve({
+          ok: false,
+          error: '图片体积超过限制（需 ≤ 260KB），请先压缩图片后再选择'
+        })
+        return
+      }
+      const img = new Image()
+      img.onload = () => {
+        try {
+          const maxDim = 1600
+          let w = img.naturalWidth || img.width || 1280
+          let h = img.naturalHeight || img.height || 720
+          if (w > maxDim || h > maxDim) {
+            const ratio = Math.min(maxDim / w, maxDim / h)
+            w = Math.max(1, Math.round(w * ratio))
+            h = Math.max(1, Math.round(h * ratio))
+          }
+          const canvas = document.createElement('canvas')
+          canvas.width = w
+          canvas.height = h
+          const ctx = canvas.getContext && canvas.getContext('2d')
+          if (!ctx) {
+            resolve({ ok: false, error: '当前环境不支持自动压缩大图，请选择 ≤ 260KB 的图片' })
+            return
+          }
+          ctx.drawImage(img, 0, 0, w, h)
+          for (const q of [0.82, 0.68, 0.54]) {
+            const out = canvas.toDataURL('image/jpeg', q)
+            if (out && out.length <= MAX_CUSTOM_DATA_URL_LEN) {
+              resolve({ ok: true, dataUrl: out, compressed: true })
+              return
+            }
+          }
+          // Second pass at smaller resolution for ultra-high-detail photos
+          const w2 = Math.max(1, Math.round(w * 0.65))
+          const h2 = Math.max(1, Math.round(h * 0.65))
+          canvas.width = w2
+          canvas.height = h2
+          ctx.drawImage(img, 0, 0, w2, h2)
+          const out2 = canvas.toDataURL('image/jpeg', 0.62)
+          if (out2 && out2.length <= MAX_CUSTOM_DATA_URL_LEN) {
+            resolve({ ok: true, dataUrl: out2, compressed: true })
+            return
+          }
+          resolve({ ok: false, error: '图片压缩后仍超过持久化体积上限（~260KB），请换用更小图片或使用图片 URL' })
+        } catch {
+          resolve({ ok: false, error: '本地图片处理失败，请重试或改用图片链接' })
+        }
+      }
+      img.onerror = () => {
+        resolve({ ok: false, error: '无法解析所选图片文件，请确认其为常见图片格式（PNG/JPG/WebP）' })
+      }
+      img.src = rawDataUrl
+    })
+  }
+
+  function probeRemoteImageUrl(url) {
+    return new Promise((resolve) => {
+      if (typeof Image === 'undefined') {
+        resolve(true)
+        return
+      }
+      let settled = false
+      const done = (ok) => {
+        if (settled) return
+        settled = true
+        resolve(ok)
+      }
+      const timer = setTimeout(() => done(true), 4500)
+      const img = new Image()
+      img.onload = () => {
+        clearTimeout(timer)
+        done(true)
+      }
+      img.onerror = () => {
+        clearTimeout(timer)
+        done(false)
+      }
+      img.src = url
+    })
+  }
+
+  async function applyCustomWallpaperUrl(rawUrl) {
+    const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+    state.appearanceError = null
+    state.appearanceNotice = null
+    if (!trimmed) {
+      state.appearanceError = '请输入有效的 https:// 图片链接，或点击下方选择本地图片'
+      render()
+      return
+    }
+    const safeUrl = sanitizeCustomWallpaperUrl(trimmed)
+    if (!safeUrl) {
+      state.appearanceError = '仅支持 http(s):// 图片链接或 ≤ 260KB 的 data:image 图片'
+      render()
+      return
+    }
+    if (/^https?:\/\//i.test(safeUrl)) {
+      const ok = await probeRemoteImageUrl(safeUrl)
+      if (!ok) {
+        state.appearanceError = '图片链接加载失败（可能无法访问或非有效图片），已保留当前壁纸'
+        render()
+        return
+      }
+    }
+    state.appearanceUrlDraft = safeUrl.startsWith('data:') ? '' : safeUrl
+    state.appearanceNotice = '已应用自定义壁纸并同步保存'
+    updateAppearance({ preset: 'custom', customUrl: safeUrl })
+  }
+
+  async function handleWallpaperFileUpload(file) {
+    state.appearanceError = null
+    state.appearanceNotice = null
+    if (!file) return
+    if (file.type && !file.type.startsWith('image/')) {
+      state.appearanceError = '请选择图片文件（PNG / JPG / WebP / GIF）'
+      render()
+      return
+    }
+    if (typeof file.size === 'number' && file.size > 12 * 1024 * 1024) {
+      state.appearanceError = '所选文件超过 12MB，请选择更轻量的壁纸图片'
+      render()
+      return
+    }
+    if (typeof FileReader === 'undefined') {
+      state.appearanceError = '当前环境不支持读取本地图片文件'
+      render()
+      return
+    }
+    const rawDataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+      reader.onerror = () => reject(new Error('读取本地图片失败'))
+      reader.readAsDataURL(file)
+    }).catch(() => '')
+    if (!rawDataUrl) {
+      state.appearanceError = '读取本地图片失败，请重试'
+      render()
+      return
+    }
+    const res = await compressImageDataUrl(rawDataUrl)
+    if (!res.ok) {
+      state.appearanceError = res.error
+      render()
+      return
+    }
+    state.appearanceNotice = res.compressed
+      ? '已自动压缩并应用本地自定义壁纸'
+      : '已应用本地自定义壁纸并同步保存'
+    updateAppearance({ preset: 'custom', customUrl: res.dataUrl })
+  }
+
+  function renderAppearancePopover() {
+    if (!state.appearanceOpen) return ''
+    const ap = state.appearance || DEFAULT_APPEARANCE
+    const isLight = isLightThemeActive()
+    const hasCustom = Boolean(ap.customUrl)
+    const customDisplayUrl =
+      state.appearanceUrlDraft || (hasCustom && !ap.customUrl.startsWith('data:') ? ap.customUrl : '')
+
+    return `
+      <div class="appearance-popover" role="dialog" aria-label="外观与壁纸设置" data-appearance-popover="1">
+        <div class="appearance-popover-head">
+          <div class="appearance-popover-title">
+            <span>🎨 外观与壁纸</span>
+            <span class="mini-chip">${isLight ? '☀️ 浅色主题' : '🌙 深色主题'}</span>
+          </div>
+          <button type="button" class="drawer-close" data-action="close-appearance" title="关闭">×</button>
+        </div>
+
+        <div class="appearance-section">
+          <div class="appearance-section-label">
+            <span>内置精选壁纸（完全离线）</span>
+            <span class="section-meta">${ap.preset === 'none' ? '已关闭' : ap.preset === 'custom' ? '自定义图片' : '毛玻璃已开启'}</span>
+          </div>
+          <div class="appearance-preset-grid">
+            ${WALLPAPER_PRESETS.map(
+              (p) => `
+              <button
+                type="button"
+                class="appearance-preset-btn ${ap.preset === p.id ? 'active' : ''}"
+                data-action="wallpaper-preset"
+                data-preset="${esc(p.id)}"
+                aria-pressed="${ap.preset === p.id}"
+                title="${esc(p.name)}"
+              >
+                <span class="appearance-swatch ${esc(p.thumbClass)}" aria-hidden="true"></span>
+                <span class="appearance-preset-name">${esc(p.name)}</span>
+              </button>
+            `
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="appearance-section">
+          <div class="appearance-section-label">
+            <span>自定义壁纸（图片 URL 或本地选图）</span>
+            ${hasCustom ? `<button type="button" class="plan-done-toggle" data-action="wallpaper-clear-custom">清除自定义</button>` : ''}
+          </div>
+          <div class="appearance-custom-box">
+            <div class="appearance-url-row">
+              <input
+                type="url"
+                class="appearance-url-input"
+                data-action="wallpaper-url-draft"
+                value="${esc(customDisplayUrl)}"
+                placeholder="输入 https:// 图片链接…"
+                aria-label="自定义壁纸图片链接"
+              />
+              <button type="button" class="action-btn primary" data-action="wallpaper-apply-url">应用</button>
+            </div>
+            <div class="appearance-upload-row">
+              <label class="appearance-file-label" title="选择本地图片（大图将自动轻量压缩）">
+                <span>📁 选择本地图片</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  class="appearance-file-input"
+                  data-action="wallpaper-file-input"
+                />
+              </label>
+              <span class="section-meta">${hasCustom && ap.preset === 'custom' ? '✅ 当前使用自定义图片' : '支持 PNG/JPG/WebP'}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="appearance-section">
+          <div class="appearance-slider-row">
+            <div class="appearance-section-label">
+              <span>遮罩浓度（保障文字对比度）</span>
+              <span class="section-meta" data-appearance-readout="opacity">${ap.overlayOpacity}%</span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="90"
+              step="2"
+              value="${ap.overlayOpacity}"
+              class="appearance-slider"
+              data-action="wallpaper-opacity"
+              aria-label="壁纸遮罩透明度"
+            />
+          </div>
+          <div class="appearance-slider-row">
+            <div class="appearance-section-label">
+              <span>背景模糊度</span>
+              <span class="section-meta" data-appearance-readout="blur">${ap.blur}px</span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="24"
+              step="1"
+              value="${ap.blur}"
+              class="appearance-slider"
+              data-action="wallpaper-blur"
+              aria-label="壁纸背景模糊度"
+            />
+          </div>
+        </div>
+
+        ${state.appearanceError ? `<div class="appearance-status-msg is-error">⚠️ ${esc(state.appearanceError)}</div>` : ''}
+        ${state.appearanceNotice && !state.appearanceError ? `<div class="appearance-status-msg is-info">✓ ${esc(state.appearanceNotice)}</div>` : ''}
+
+        <div class="appearance-popover-foot">
+          <span class="section-meta">已与 Orca 插件设置同步持久化</span>
+          <button type="button" class="action-btn" data-action="wallpaper-reset">↺ 恢复默认</button>
+        </div>
+      </div>
+    `
   }
 
   function formatAgo(ts) {
@@ -464,13 +956,44 @@
     return []
   }
 
+  function decisionPickKey(node, qIdx) {
+    return `${(node && node.botName) || ''}:${node ? node.number : ''}:${qIdx}`
+  }
+
   function getDecisionPicksForQuestion(node, qIdx, dec) {
-    const key = `${node.number}:${qIdx}`
-    if (Array.isArray(state.decisionPicks[key])) {
-      return state.decisionPicks[key]
+    const scopedKey = decisionPickKey(node, qIdx)
+    if (Array.isArray(state.decisionPicks[scopedKey])) {
+      return state.decisionPicks[scopedKey]
+    }
+    const legacyKey = `${node.number}:${qIdx}`
+    if (Array.isArray(state.decisionPicks[legacyKey])) {
+      return state.decisionPicks[legacyKey]
     }
     const rec = (dec.replies || []).find((r) => r && r.recommended)
     return rec ? [rec.label] : []
+  }
+
+  function findSelectedNode(allNodes) {
+    if (state.selectedNodeNum == null || !Array.isArray(allNodes)) return null
+    if (state.selectedNodeBot) {
+      const exact = allNodes.find(
+        (n) => n.number === state.selectedNodeNum && n.botName === state.selectedNodeBot
+      )
+      if (exact) return exact
+    }
+    return allNodes.find((n) => n.number === state.selectedNodeNum) || null
+  }
+
+  function scrollElementIntoViewSafe(selector) {
+    try {
+      if (!document || typeof document.querySelector !== 'function') return
+      const el = document.querySelector(selector)
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      }
+    } catch {
+      // ignore in non-DOM test environments
+    }
   }
 
   function buildDecisionReplyText(node) {
@@ -514,7 +1037,15 @@
   }
 
   async function openItemInOrca(botName, chatId, itemNumber, copiedText, extra) {
-    if (!botName && !(extra && extra.workspaceId)) return
+    if (!botName && !(extra && extra.workspaceId)) {
+      const errMsg = '缺少目标 Bot 或工作区信息，无法自动跳转'
+      state.dagActionError = errMsg
+      state.boardError = errMsg
+      render()
+      return
+    }
+    const itemKey = `${botName || ''}:${itemNumber != null ? itemNumber : chatId || ''}`
+    state.openingItemKey = itemKey
     state.dagActionError = null
     state.boardError = null
     let copied = false
@@ -530,7 +1061,7 @@
         workspaceId: (extra && extra.workspaceId) || null,
         terminalId: (extra && extra.terminalId) || null
       })
-      const prefix = copied ? '已复制所选答复 · ' : ''
+      const prefix = copied ? '已复制所选答复 · ' : copiedText ? '未能自动写入剪贴板 · ' : ''
       if (res && res.ok) {
         const msg = `${prefix}${res.message || `已跳转至 Bot「${botName}」`}`
         state.dagActionNotice = msg
@@ -544,6 +1075,8 @@
       const msg = err && err.message ? err.message : String(err)
       state.dagActionError = `跳转失败：${msg}`
       state.boardError = `跳转失败：${msg}`
+    } finally {
+      if (state.openingItemKey === itemKey) state.openingItemKey = null
     }
     render()
   }
@@ -994,6 +1527,7 @@
         class="robot-card status-${esc(node.dagStatus)} ${selectedCls} ${dimmed}"
         data-action="select-node"
         data-node="${node.number}"
+        data-bot="${esc(node.botName || '')}"
       >
         ${portsHtml}
         <div class="card-top">
@@ -1445,10 +1979,7 @@
         : ''
 
     // 4) Node Detail Drawer
-    const selectedNode =
-      state.selectedNodeNum != null
-        ? allNodes.find((n) => n.number === state.selectedNodeNum) || null
-        : null
+    const selectedNode = findSelectedNode(allNodes)
     const drawerHtml = selectedNode ? renderNodeDrawer(selectedNode, allNodes) : ''
 
     return `
@@ -1471,7 +2002,10 @@
   function renderDecisionPanel(node) {
     const decisions = Array.isArray(node.questionDecisions) ? node.questionDecisions : []
     const isNeeds = node.dagStatus === 'needs_you'
-    if (!decisions.length && !node.questionText) return ''
+    if (!decisions.length && !node.questionText && !isNeeds) return ''
+
+    const itemKey = `${node.botName || ''}:${node.number}`
+    const isOpening = state.openingItemKey === itemKey
 
     if (decisions.length > 0) {
       const blocksHtml = decisions
@@ -1485,6 +2019,7 @@
                   type="button"
                   class="decision-opt-btn ${isSelected ? 'selected' : ''} ${rep.recommended ? 'is-recommended' : ''}"
                   data-action="pick-decision"
+                  data-bot="${esc(node.botName || '')}"
                   data-node="${node.number}"
                   data-qidx="${qIdx}"
                   data-opt="${esc(rep.label)}"
@@ -1508,11 +2043,14 @@
         })
         .join('')
 
+      const previewText = buildDecisionReplyText(node)
+
       return `
         <div class="drawer-block decision-panel">
           <div class="drawer-block-label" style="color:var(--neon-needs);">🟡 需要你拍板（点击预选方案，一键复制并跳转对话拍板）</div>
           ${node.questionGist ? `<div class="drawer-text">${esc(node.questionGist)}</div>` : ''}
           <div class="decision-list">${blocksHtml}</div>
+          ${previewText ? `<div class="decision-selection-preview">${esc(previewText)}</div>` : ''}
           <div class="drawer-actions">
             <button
               type="button"
@@ -1522,7 +2060,15 @@
               data-env="${esc(node.environment || '')}"
               data-chat="${esc(node.chatId || '')}"
               data-node="${node.number}"
-            >📋 复制所选并前往对话拍板</button>
+              ${isOpening ? 'disabled' : ''}
+            >${isOpening ? '⏳ 正在跳转…' : '📋 复制所选并前往对话拍板'}</button>
+            <button
+              type="button"
+              class="action-btn"
+              data-action="copy-decision-only"
+              data-bot="${esc(node.botName)}"
+              data-node="${node.number}"
+            >📄 仅复制答复</button>
             <button
               type="button"
               class="action-btn"
@@ -1531,17 +2077,24 @@
               data-env="${esc(node.environment || '')}"
               data-chat="${esc(node.chatId || '')}"
               data-node="${node.number}"
+              ${isOpening ? 'disabled' : ''}
             >💬 直接打开对话窗口</button>
           </div>
-          <div class="section-meta">注：Orca 仅允许你在原生对话/Item 卡片中提交拍板；点击上方按钮将直接切到对应 Bot 对话。</div>
+          <div class="section-meta">注：当前 Orca 插件 API 仅允许你在原生对话 / Item 卡片中以主人身份提交拍板；点击上方按钮将自动复制所选方案并直达对应 Bot 对话。</div>
         </div>
       `
     }
 
+    const fallbackPrompt =
+      node.questionText ||
+      node.questionGist ||
+      node.description ||
+      '该事项正等待你的确认或拍板，请点击下方按钮直达对应 Bot 对话 / Item 卡片完成答复。'
+
     return `
       <div class="drawer-block ${isNeeds ? 'decision-panel' : ''}">
         <div class="drawer-block-label" style="color:var(--neon-needs);">🟡 待你确认 / 拍板说明</div>
-        <div class="drawer-text" style="color:var(--neon-needs);">${esc(node.questionText)}</div>
+        <div class="drawer-text" style="color:var(--neon-needs);">${esc(fallbackPrompt)}</div>
         <div class="drawer-actions">
           <button
             type="button"
@@ -1551,7 +2104,8 @@
             data-env="${esc(node.environment || '')}"
             data-chat="${esc(node.chatId || '')}"
             data-node="${node.number}"
-          >💬 前往 Bot 对话拍板</button>
+            ${isOpening ? 'disabled' : ''}
+          >${isOpening ? '⏳ 正在跳转…' : '💬 前往 Bot 对话拍板'}</button>
         </div>
       </div>
     `
@@ -1861,6 +2415,9 @@
   // Rendering: Planning View (📅 规划视图 — Project Progress + Due Countdown + Sorting)
   // ---------------------------------------------------------------------------
   function matchesPlanningFilter(node, filter) {
+    if (filter === 'needs_you') {
+      return node.dagStatus === 'needs_you'
+    }
     if (filter === 'urgent_high') {
       const isUrgentDue = Boolean(node.due && typeof node.due.daysRemaining === 'number' && node.due.daysRemaining <= 7)
       return node.priority === 'P0' || isUrgentDue || node.dagStatus === 'needs_you'
@@ -1903,8 +2460,11 @@
   }
 
   function renderPlanningTaskRow(node, opts) {
-    const isSelected = state.selectedNodeNum === node.number
+    const isSelected =
+      state.selectedNodeNum === node.number &&
+      (!state.selectedNodeBot || state.selectedNodeBot === node.botName)
     const isDone = node.dagStatus === 'done' || node.dagStatus === 'cancelled'
+    const isNeeds = node.dagStatus === 'needs_you'
     const prioHtml = renderPriorityBadge(node.priority)
     const dueHtml = isDone ? '' : renderDueBadge(node.due)
     const linearHtml = renderLinearBadge(node.linearIssue)
@@ -1913,9 +2473,10 @@
       <div
         role="button"
         tabindex="0"
-        class="planning-task-row ${isSelected ? 'selected' : ''} ${isDone ? 'is-done' : ''}"
+        class="planning-task-row ${isSelected ? 'selected' : ''} ${isDone ? 'is-done' : ''} ${isNeeds ? 'is-needs-you' : ''}"
         data-action="select-node"
         data-node="${node.number}"
+        data-bot="${esc(node.botName || '')}"
       >
         <div class="planning-row-main">
           <span class="planning-row-id">#${node.number}</span>
@@ -1924,6 +2485,20 @@
           <span class="planning-row-title" title="${esc(node.title)}">${esc(node.shortTitle || node.title)}</span>
         </div>
         <div class="planning-row-meta">
+          ${
+            isNeeds
+              ? `<button
+                  type="button"
+                  class="action-btn needs-cta planning-row-needs-btn"
+                  data-action="open-item-chat"
+                  data-bot="${esc(node.botName || '')}"
+                  data-env="${esc(node.environment || '')}"
+                  data-chat="${esc(node.chatId || '')}"
+                  data-node="${node.number}"
+                  title="直接前往对应 Bot 对话拍板"
+                >💬 去拍板</button>`
+              : ''
+          }
           ${dueHtml}
           ${linearHtml}
           ${showBot ? `<span class="mini-chip planning-bot-tag">${esc(node.botName)}</span>` : ''}
@@ -1964,14 +2539,26 @@
             ? 'tone-active'
             : 'tone-neutral'
 
+    const isNeedsGroupFocused =
+      state.planningFocusedGroupKey === s.key && state.planningFilter === 'needs_you'
     const statusPills = []
     if (s.inProgress > 0) statusPills.push(`<span class="plan-meta-pill pm-working">🟢 ${s.inProgress} 运行中</span>`)
-    if (s.needsYou > 0) statusPills.push(`<span class="plan-meta-pill pm-needs">🟡 ${s.needsYou} 待拍板</span>`)
-    if (s.blocked > 0) statusPills.push(`<span class="plan-meta-pill pm-blocked">🔒 ${s.blocked} 阻塞</span>`)
+    if (s.needsYou > 0) {
+      statusPills.push(
+        `<button type="button" class="plan-meta-pill pm-needs is-clickable ${isNeedsGroupFocused ? 'is-active' : ''}" data-action="planning-focus-group-needs" data-group="${esc(s.key)}" aria-pressed="${isNeedsGroupFocused}" title="点击聚焦「${esc(s.label)}」的 ${s.needsYou} 项待拍板并打开拍板面板">🟡 ${s.needsYou} 待拍板 ▸</button>`
+      )
+    }
+    if (s.blocked > 0) {
+      statusPills.push(
+        `<button type="button" class="plan-meta-pill pm-blocked is-clickable" data-action="planning-filter" data-filter="blocked" title="点击筛选阻塞项">🔒 ${s.blocked} 阻塞</button>`
+      )
+    }
     if (s.ready > 0) statusPills.push(`<span class="plan-meta-pill pm-ready">⚡ ${s.ready} Ready</span>`)
     if (s.waiting > 0) statusPills.push(`<span class="plan-meta-pill pm-waiting">🕒 ${s.waiting} 等待</span>`)
     if (s.overdueOrUrgent > 0) {
-      statusPills.push(`<span class="plan-meta-pill pm-urgent">🔥 ${s.overdueOrUrgent} 临期</span>`)
+      statusPills.push(
+        `<button type="button" class="plan-meta-pill pm-urgent is-clickable" data-action="planning-filter" data-filter="urgent_high" title="点击筛选临期与高优事项">🔥 ${s.overdueOrUrgent} 临期</button>`
+      )
     }
 
     const doneToggleHtml =
@@ -1987,7 +2574,7 @@
         : ''
 
     return `
-      <section class="planning-group-card ${s.open === 0 ? 'is-completed-group' : ''}" data-project-key="${esc(s.key)}">
+      <section class="planning-group-card ${s.open === 0 ? 'is-completed-group' : ''} ${isNeedsGroupFocused ? 'is-needs-focused' : ''}" data-project-key="${esc(s.key)}">
         <div class="planning-group-head">
           <div class="planning-group-title-row">
             <div class="planning-group-name-wrap">
@@ -2067,6 +2654,12 @@
     const totalCount = groups.reduce((acc, g) => acc + (g.summary.total || 0), 0)
     const totalOpen = groups.reduce((acc, g) => acc + (g.summary.open || 0), 0)
     const overallPct = totalCount > 0 ? Math.round((totalDone / totalCount) * 100) : 0
+    const needsYouCount = allNodes.filter(
+      (n) =>
+        n.dagStatus !== 'done' &&
+        n.dagStatus !== 'cancelled' &&
+        matchesPlanningFilter(n, 'needs_you')
+    ).length
     const urgentHighCount = allNodes.filter(
       (n) =>
         n.dagStatus !== 'done' &&
@@ -2079,6 +2672,11 @@
         n.dagStatus !== 'cancelled' &&
         matchesPlanningFilter(n, 'blocked')
     ).length
+    const globalNeedsYou = getGlobalNeedsYouItems()
+    const otherBotNeedsYou =
+      dag.selectedBot === 'all'
+        ? []
+        : globalNeedsYou.filter((n) => n.botName !== dag.selectedBot)
 
     const multiBotVisible =
       state.planningGroupBy === 'project' &&
@@ -2092,6 +2690,11 @@
           <div class="planning-summary-title">
             <span>📅 整体完成进度</span>
             <span class="section-meta">${groups.length} 个${state.planningGroupBy === 'bot' ? 'Bot' : 'Project'} · ${totalOpen} 活跃</span>
+            ${
+              needsYouCount > 0
+                ? `<button type="button" class="plan-meta-pill pm-needs is-clickable planning-summary-needs-btn ${state.planningFilter === 'needs_you' ? 'is-active' : ''}" data-action="planning-filter" data-filter="needs_you" aria-pressed="${state.planningFilter === 'needs_you'}" title="点击筛选全部待拍板事项并打开拍板面板">🟡 ${needsYouCount} 待拍板 ▸</button>`
+                : ''
+            }
           </div>
           <div class="planning-progress-wrap is-lg">
             <div class="planning-progress-track" role="progressbar" aria-valuenow="${overallPct}" aria-valuemin="0" aria-valuemax="100">
@@ -2119,6 +2722,13 @@
         <div class="planning-filter-row">
           <button type="button" aria-pressed="${state.planningFilter === 'all'}" class="capsule ${state.planningFilter === 'all' ? 'active' : ''}" data-action="planning-filter" data-filter="all">
             <span>全部活跃</span><span class="cap-count">${totalOpen}</span>
+          </button>
+          <button type="button" aria-pressed="${state.planningFilter === 'needs_you'}" class="capsule cap-needs ${state.planningFilter === 'needs_you' ? 'active' : ''}" data-action="planning-filter" data-filter="needs_you" title="筛选全部需要你拍板的事项">
+            <span>🟡 待拍板</span><span class="cap-count">${needsYouCount}</span>${
+              needsYouCount === 0 && otherBotNeedsYou.length > 0
+                ? `<span class="cap-sub-hint">+${otherBotNeedsYou.length}其他</span>`
+                : ''
+            }
           </button>
           <button type="button" aria-pressed="${state.planningFilter === 'urgent_high'}" class="capsule cap-urgent ${state.planningFilter === 'urgent_high' ? 'active' : ''}" data-action="planning-filter" data-filter="urgent_high">
             <span>🔥 临期 / 高优</span><span class="cap-count">${urgentHighCount}</span>
@@ -2154,9 +2764,36 @@
         .map((g) => renderPlanningGroupCard(g, { showBot: multiBotVisible }))
         .join('')}</div>`
     } else if (state.planningFilter !== 'all') {
+      const otherBotHintsHtml =
+        state.planningFilter === 'needs_you' && otherBotNeedsYou.length > 0
+          ? `
+            <div class="filter-empty-links">
+              <div class="section-meta">其他 Bot 当前有 ${otherBotNeedsYou.length} 项待你拍板，点击直达：</div>
+              <div class="needs-spotlight-chips" style="justify-content:center;">
+                ${otherBotNeedsYou
+                  .map(
+                    (item) => `
+                  <button
+                    type="button"
+                    class="needs-spotlight-chip"
+                    data-action="jump-to-dag-node"
+                    data-bot="${esc(item.botName)}"
+                    data-node="${item.number}"
+                  >
+                    <span>🟡 ${esc(item.botName)} · #${item.number} ${esc((item.shortTitle || item.title).slice(0, 26))}</span>
+                    <span aria-hidden="true">→</span>
+                  </button>
+                `
+                  )
+                  .join('')}
+              </div>
+            </div>
+          `
+          : ''
       groupsBodyHtml = `
         <div class="empty-box">
-          <div>当前筛选条件下暂无匹配任务</div>
+          <div>${state.planningFilter === 'needs_you' ? '当前视角暂无「待拍板」任务' : '当前筛选条件下暂无匹配任务'}</div>
+          ${otherBotHintsHtml}
           <div style="margin-top:8px;">
             <button type="button" class="action-btn" data-action="planning-filter" data-filter="all">查看全部活跃项目 (${totalOpen})</button>
           </div>
@@ -2189,10 +2826,7 @@
         `
         : ''
 
-    const selectedNode =
-      state.selectedNodeNum != null
-        ? allNodes.find((n) => n.number === state.selectedNodeNum) || null
-        : null
+    const selectedNode = findSelectedNode(allNodes)
     const drawerHtml = selectedNode ? renderNodeDrawer(selectedNode, allNodes) : ''
 
     return `
@@ -2398,8 +3032,8 @@
     }
 
     return `
-      ${state.boardError ? `<div class="notice-bar error"><span>${esc(state.boardError)}</span></div>` : ''}
-      ${state.boardNotice && !state.boardError ? `<div class="notice-bar success"><span>${esc(state.boardNotice)}</span></div>` : ''}
+      ${state.boardError ? `<div class="notice-bar error"><span>${esc(state.boardError)}</span><button type="button" class="drawer-close" data-action="dismiss-board-notice" title="关闭">×</button></div>` : ''}
+      ${state.boardNotice && !state.boardError ? `<div class="notice-bar success"><span>${esc(state.boardNotice)}</span><button type="button" class="drawer-close" data-action="dismiss-board-notice" title="关闭">×</button></div>` : ''}
       ${data.note ? `<div class="notice-bar warning"><span>${esc(data.note)}</span></div>` : ''}
       ${boardWorkerOverviewHtml}
       ${subtabsHtml}
@@ -2939,11 +3573,25 @@
               ? `<select class="bot-select" aria-label="选择 Bot" data-action="dag-select-bot">${botSelectOptions}</select>`
               : ''
           }
+          ${
+            totalNeedsAll > 0
+              ? `<button type="button" class="header-needs-pill" data-action="global-focus-needs" title="快速定位全部待你拍板的任务（共 ${totalNeedsAll} 项）">🟡 ${totalNeedsAll} 待拍板</button>`
+              : ''
+          }
+          <button
+            type="button"
+            class="icon-btn appearance-trigger-btn ${state.appearanceOpen ? 'active' : ''}"
+            data-action="toggle-appearance"
+            aria-expanded="${state.appearanceOpen}"
+            aria-haspopup="dialog"
+            title="外观与壁纸设置"
+          >🎨</button>
           <button type="button" class="icon-btn ${isRefreshing ? 'spinning' : ''}" ${isRefreshing ? 'disabled' : ''} data-action="refresh-all" title="立即刷新">
             <span class="spin-glyph">↻</span>
           </button>
         </div>
       </header>
+      ${renderAppearancePopover()}
       <main class="main-body">
         ${state.view === 'dag' ? renderDagView() : state.view === 'planning' ? renderPlanningView() : renderBoardView()}
       </main>
@@ -2958,9 +3606,131 @@
   // Event Handling (Single Delegated Listener — Zero Leaks)
   // ---------------------------------------------------------------------------
   async function handleClick(ev) {
-    const target = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null
+    const rawTarget = ev.target
+    if (
+      state.appearanceOpen &&
+      rawTarget &&
+      rawTarget.closest &&
+      !rawTarget.closest('[data-appearance-popover]') &&
+      !rawTarget.closest('[data-action="toggle-appearance"]')
+    ) {
+      state.appearanceOpen = false
+      const actionEl = rawTarget.closest('[data-action]')
+      if (!actionEl) {
+        render()
+        return
+      }
+    }
+
+    const target = rawTarget && rawTarget.closest ? rawTarget.closest('[data-action]') : null
     if (!target) return
     const action = target.getAttribute('data-action')
+
+    if (action === 'toggle-appearance') {
+      state.appearanceOpen = !state.appearanceOpen
+      if (state.appearanceOpen) {
+        state.appearanceError = null
+        state.appearanceNotice = null
+      }
+      render()
+      return
+    }
+
+    if (action === 'close-appearance') {
+      state.appearanceOpen = false
+      render()
+      return
+    }
+
+    if (action === 'wallpaper-preset') {
+      const preset = target.getAttribute('data-preset') || 'aurora'
+      state.appearanceError = null
+      state.appearanceNotice =
+        preset === 'none' ? '已切换至纯净无壁纸模式' : '已切换壁纸并同步保存'
+      updateAppearance({ preset })
+      return
+    }
+
+    if (action === 'wallpaper-apply-url') {
+      let urlVal = state.appearanceUrlDraft
+      if (document && typeof document.querySelector === 'function') {
+        const inp = document.querySelector('[data-action="wallpaper-url-draft"]')
+        if (inp && typeof inp.value === 'string') urlVal = inp.value
+      }
+      await applyCustomWallpaperUrl(urlVal)
+      return
+    }
+
+    if (action === 'wallpaper-clear-custom') {
+      state.appearanceUrlDraft = ''
+      state.appearanceError = null
+      state.appearanceNotice = '已清除自定义壁纸，恢复默认极光壁纸'
+      updateAppearance({ preset: DEFAULT_APPEARANCE.preset, customUrl: '' })
+      return
+    }
+
+    if (action === 'wallpaper-reset') {
+      state.appearanceUrlDraft = ''
+      state.appearanceError = null
+      state.appearanceNotice = '已恢复默认外观设置'
+      updateAppearance({ ...DEFAULT_APPEARANCE })
+      return
+    }
+
+    if (action === 'global-focus-needs') {
+      const globalNeeds = getGlobalNeedsYouItems()
+      if (state.view === 'board') {
+        state.boardShowNeedsYou = true
+        if (globalNeeds.length > 0 && !state.boardExpandedNeedsItemKey) {
+          state.boardExpandedNeedsItemKey = `${globalNeeds[0].botName}:${globalNeeds[0].number}`
+        }
+        render()
+        scrollElementIntoViewSafe('.board-needs-panel')
+        return
+      }
+      const curNodes = (state.dag && Array.isArray(state.dag.nodes) && state.dag.nodes) || []
+      const curNeeds = curNodes.filter((n) => n.dagStatus === 'needs_you')
+      if (state.view === 'planning') {
+        state.planningFilter = 'needs_you'
+        state.planningFocusedGroupKey = null
+        if (curNeeds.length > 0) {
+          state.selectedNodeNum = curNeeds[0].number
+          state.selectedNodeBot = curNeeds[0].botName || null
+          render()
+          scrollElementIntoViewSafe('.detail-drawer')
+          return
+        }
+        if (globalNeeds.length > 0 && state.selectedBot !== 'all') {
+          state.selectedBot = 'all'
+          state.selectedNodeNum = globalNeeds[0].number
+          state.selectedNodeBot = globalNeeds[0].botName || null
+          render()
+          void refreshDag(true)
+          return
+        }
+        render()
+        return
+      }
+      // DAG view
+      state.statusFilter = 'needs_you'
+      if (curNeeds.length > 0) {
+        state.selectedNodeNum = curNeeds[0].number
+        state.selectedNodeBot = curNeeds[0].botName || null
+        render()
+        scrollElementIntoViewSafe('.detail-drawer')
+        return
+      }
+      if (globalNeeds.length > 0 && state.selectedBot !== 'all') {
+        state.selectedBot = 'all'
+        state.selectedNodeNum = globalNeeds[0].number
+        state.selectedNodeBot = globalNeeds[0].botName || null
+        render()
+        void refreshDag(true)
+        return
+      }
+      render()
+      return
+    }
 
     if (action === 'switch-view') {
       const next = target.getAttribute('data-view')
@@ -2993,8 +3763,51 @@
 
     if (action === 'planning-filter') {
       const nextFilter = target.getAttribute('data-filter') || 'all'
-      state.planningFilter = state.planningFilter === nextFilter && nextFilter !== 'all' ? 'all' : nextFilter
+      const toggled = state.planningFilter === nextFilter && nextFilter !== 'all' ? 'all' : nextFilter
+      state.planningFilter = toggled
+      if (toggled !== 'needs_you') {
+        state.planningFocusedGroupKey = null
+      } else if (state.dag && Array.isArray(state.dag.nodes)) {
+        const firstNeeds = state.dag.nodes.find((n) => n.dagStatus === 'needs_you')
+        if (firstNeeds) {
+          state.selectedNodeNum = firstNeeds.number
+          state.selectedNodeBot = firstNeeds.botName || null
+        }
+      }
       render()
+      if (toggled === 'needs_you' && state.selectedNodeNum != null) {
+        scrollElementIntoViewSafe('.detail-drawer')
+      }
+      return
+    }
+
+    if (action === 'planning-focus-group-needs') {
+      const gKey = target.getAttribute('data-group') || ''
+      if (!gKey) return
+      const alreadyFocused =
+        state.planningFocusedGroupKey === gKey && state.planningFilter === 'needs_you'
+      if (alreadyFocused) {
+        state.planningFocusedGroupKey = null
+        state.planningFilter = 'all'
+        render()
+        return
+      }
+      state.planningFocusedGroupKey = gKey
+      state.planningFilter = 'needs_you'
+      if (state.dag) {
+        const groups = buildClientPlanningGroups(state.dag, state.planningGroupBy)
+        const targetGroup = groups.find((g) => g.summary && g.summary.key === gKey)
+        const needsList = targetGroup
+          ? targetGroup.nodes.filter((n) => n.dagStatus === 'needs_you')
+          : []
+        const sortedNeeds = sortPlanningNodesClient(needsList, state.planningSort)
+        if (sortedNeeds.length > 0) {
+          state.selectedNodeNum = sortedNeeds[0].number
+          state.selectedNodeBot = sortedNeeds[0].botName || null
+        }
+      }
+      render()
+      scrollElementIntoViewSafe('.detail-drawer')
       return
     }
 
@@ -3026,10 +3839,24 @@
 
     if (action === 'filter-status') {
       const st = target.getAttribute('data-status') || 'all'
-      state.statusFilter = state.statusFilter === st && st !== 'all' ? 'all' : st
+      const nextStatus = state.statusFilter === st && st !== 'all' ? 'all' : st
+      state.statusFilter = nextStatus
       state.dagActionNotice = null
       state.dagActionError = null
+      if (nextStatus === 'needs_you' && state.dag && Array.isArray(state.dag.nodes)) {
+        const curSel = findSelectedNode(state.dag.nodes)
+        if (!curSel || curSel.dagStatus !== 'needs_you') {
+          const firstNeeds = state.dag.nodes.find((n) => n.dagStatus === 'needs_you')
+          if (firstNeeds) {
+            state.selectedNodeNum = firstNeeds.number
+            state.selectedNodeBot = firstNeeds.botName || null
+          }
+        }
+      }
       render()
+      if (nextStatus === 'needs_you' && state.selectedNodeNum != null) {
+        scrollElementIntoViewSafe('.detail-drawer')
+      }
       return
     }
 
@@ -3053,11 +3880,17 @@
       state.dagActionError = null
       if (Number.isInteger(num)) {
         state.selectedNodeNum = num
+        state.selectedNodeBot = targetBot || null
       }
       if (state.statusFilter !== 'all' && state.statusFilter !== 'needs_you') {
         state.statusFilter = 'needs_you'
       }
-      if (targetBot && targetBot !== state.selectedBot) {
+      const alreadyInAllDag =
+        state.selectedBot === 'all' &&
+        state.dag &&
+        Array.isArray(state.dag.nodes) &&
+        state.dag.nodes.some((n) => n.number === num && (!targetBot || n.botName === targetBot))
+      if (targetBot && targetBot !== state.selectedBot && !alreadyInAllDag) {
         state.selectedBot = targetBot
         state.statusFilter = 'needs_you'
         render()
@@ -3065,6 +3898,7 @@
       } else {
         render()
         if (!state.dag) void refreshDag(false)
+        scrollElementIntoViewSafe('.detail-drawer')
       }
       return
     }
@@ -3079,17 +3913,21 @@
     }
 
     if (action === 'pick-decision') {
+      const botName = target.getAttribute('data-bot') || ''
       const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
       const qIdx = Number.parseInt(target.getAttribute('data-qidx') || '', 10)
       const opt = target.getAttribute('data-opt') || ''
       const isMulti = target.getAttribute('data-multi') === '1'
       if (!Number.isInteger(num) || !Number.isInteger(qIdx) || !opt) return
-      const key = `${num}:${qIdx}`
       const allPool = [
         ...((state.dag && state.dag.nodes) || []),
         ...getGlobalNeedsYouItems()
       ]
-      const node = allPool.find((n) => n.number === num)
+      const node =
+        (botName && allPool.find((n) => n.number === num && n.botName === botName)) ||
+        allPool.find((n) => n.number === num)
+      const resolvedBot = (node && node.botName) || botName || ''
+      const key = `${resolvedBot}:${num}:${qIdx}`
       const dec = node && Array.isArray(node.questionDecisions) ? node.questionDecisions[qIdx] : null
       const current = Array.isArray(state.decisionPicks[key])
         ? [...state.decisionPicks[key]]
@@ -3108,6 +3946,36 @@
       return
     }
 
+    if (action === 'copy-decision-only') {
+      const botName = target.getAttribute('data-bot') || ''
+      const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
+      const allPool = [
+        ...((state.dag && state.dag.nodes) || []),
+        ...getGlobalNeedsYouItems()
+      ]
+      const node =
+        (botName && allPool.find((n) => n.number === num && n.botName === botName)) ||
+        allPool.find((n) => n.number === num)
+      const replyText = node ? buildDecisionReplyText(node) : ''
+      if (!replyText) {
+        state.dagActionError = '请先点选至少一个拍板选项后再复制'
+        state.boardError = state.dagActionError
+      } else {
+        const ok = await copyTextSafe(replyText)
+        if (ok) {
+          state.dagActionError = null
+          state.boardError = null
+          state.dagActionNotice = `已复制 Item #${num} 所选拍板答复，可直接粘贴至对话`
+          state.boardNotice = state.dagActionNotice
+        } else {
+          state.dagActionError = '剪贴板写入受限，请直接前往 Bot 对话点选拍板'
+          state.boardError = state.dagActionError
+        }
+      }
+      render()
+      return
+    }
+
     if (action === 'copy-and-open-item') {
       const botName = target.getAttribute('data-bot') || ''
       const environment = target.getAttribute('data-env') || null
@@ -3117,7 +3985,9 @@
         ...((state.dag && state.dag.nodes) || []),
         ...getGlobalNeedsYouItems()
       ]
-      const node = allPool.find((n) => n.number === num)
+      const node =
+        (botName && allPool.find((n) => n.number === num && n.botName === botName)) ||
+        allPool.find((n) => n.number === num)
       const replyText = node ? buildDecisionReplyText(node) : ''
       await openItemInOrca(botName, chatId, num, replyText, { environment })
       return
@@ -3126,6 +3996,13 @@
     if (action === 'dismiss-dag-notice') {
       state.dagActionNotice = null
       state.dagActionError = null
+      render()
+      return
+    }
+
+    if (action === 'dismiss-board-notice') {
+      state.boardNotice = null
+      state.boardError = null
       render()
       return
     }
@@ -3211,8 +4088,17 @@
 
     if (action === 'select-node') {
       const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
+      const botName = target.getAttribute('data-bot') || null
       if (Number.isInteger(num)) {
-        state.selectedNodeNum = state.selectedNodeNum === num ? null : num
+        const sameSelection =
+          state.selectedNodeNum === num && (!botName || !state.selectedNodeBot || state.selectedNodeBot === botName)
+        if (sameSelection) {
+          state.selectedNodeNum = null
+          state.selectedNodeBot = null
+        } else {
+          state.selectedNodeNum = num
+          state.selectedNodeBot = botName
+        }
         render()
       }
       return
@@ -3220,6 +4106,7 @@
 
     if (action === 'close-drawer') {
       state.selectedNodeNum = null
+      state.selectedNodeBot = null
       render()
       return
     }
@@ -3427,6 +4314,34 @@
       render()
       return
     }
+    if (action === 'wallpaper-url-draft') {
+      state.appearanceUrlDraft = target.value || ''
+      return
+    }
+    if (action === 'wallpaper-file-input') {
+      if (ev.type === 'change' && target.files && target.files[0]) {
+        void handleWallpaperFileUpload(target.files[0])
+      }
+      return
+    }
+    if (action === 'wallpaper-opacity') {
+      const nextVal = clampInt(target.value, 0, 90, DEFAULT_APPEARANCE.overlayOpacity)
+      updateAppearance({ overlayOpacity: nextVal }, { render: false })
+      if (document && typeof document.querySelector === 'function') {
+        const readout = document.querySelector('[data-appearance-readout="opacity"]')
+        if (readout) readout.textContent = `${nextVal}%`
+      }
+      return
+    }
+    if (action === 'wallpaper-blur') {
+      const nextVal = clampInt(target.value, 0, 24, DEFAULT_APPEARANCE.blur)
+      updateAppearance({ blur: nextVal }, { render: false })
+      if (document && typeof document.querySelector === 'function') {
+        const readout = document.querySelector('[data-appearance-readout="blur"]')
+        if (readout) readout.textContent = `${nextVal}px`
+      }
+      return
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -3449,6 +4364,11 @@
   }
 
   function handleKeyDown(ev) {
+    if (ev.key === 'Escape' && state.appearanceOpen) {
+      state.appearanceOpen = false
+      render()
+      return
+    }
     if (ev.key !== 'Enter' && ev.key !== ' ') return
     if (ev.target && ev.target.closest && ev.target.closest('button, a, input, select, textarea')) {
       return
@@ -3506,8 +4426,20 @@
           const changed = state.selectedBot !== nextBot
           state.selectedBot = nextBot
           state.selectedNodeNum = null
+          state.selectedNodeBot = null
           state.dagShowActiveChats = null
           state.boardShowActiveChats = null
+          if (payload && payload.focusNeedsYou === true) {
+            state.statusFilter = 'needs_you'
+            const curNeeds =
+              state.dag && Array.isArray(state.dag.nodes)
+                ? state.dag.nodes.find((n) => n.dagStatus === 'needs_you')
+                : null
+            if (curNeeds) {
+              state.selectedNodeNum = curNeeds.number
+              state.selectedNodeBot = curNeeds.botName || null
+            }
+          }
           if (state.view === 'board') {
             state.boardTab = 'all'
             render()
@@ -3523,10 +4455,29 @@
       )
     }
 
+    loadAppearanceFromLocalStorage()
+    void hydrateAppearanceFromOrcaSettings()
+
+    if (
+      window.orca &&
+      window.orca.settings &&
+      typeof window.orca.settings.onDidChange === 'function'
+    ) {
+      disposables.push(
+        window.orca.settings.onDidChange((change) => {
+          if (change && typeof change.key === 'string' && change.key.startsWith('wallpaper')) {
+            void hydrateAppearanceFromOrcaSettings()
+          }
+        })
+      )
+    }
+
     if (window.orca && typeof window.orca.on === 'function') {
       disposables.push(
         window.orca.on('theme', () => {
           // CSS variables + html.light/dark already updated by Orca shell
+          applyWallpaperToDom()
+          if (state.appearanceOpen) render()
         })
       )
     }
@@ -3551,6 +4502,7 @@
     window.addEventListener('beforeunload', () => {
       stopPolling()
       if (resizeRaf != null) cancelAnimationFrame(resizeRaf)
+      if (appearancePersistTimer != null) clearTimeout(appearancePersistTimer)
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('resize', onResize)
       for (const d of disposables) {

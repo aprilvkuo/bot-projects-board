@@ -539,7 +539,7 @@ test('worker lifecycle: startup pushes valid statusBar.update, openPanel command
   )
   const focusPosts = worker.posts.filter((p) => p.event === 'panel.focusScope')
   assert.ok(focusPosts.length >= 1, 'openPanel should emit panel.focusScope event')
-  assert.deepEqual(focusPosts.at(-1)?.payload, { botName: 'all', view: 'dag' })
+  assert.deepEqual(focusPosts.at(-1)?.payload, { botName: 'all', view: 'dag', focusNeedsYou: true })
 
   // Fallback when CLI plugin open fails -> calls built-in commands.run('sidebar.right.toggle') and still emits panel.focusScope
   failOpenCli = true

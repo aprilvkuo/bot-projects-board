@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-projects-board",
   "name": "Bot Projects Board",
-  "version": "0.5.8",
-  "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊), Project Planning View (Project 完成率进度条 + Due date 倒计时 + 优先级/截止日排序), bottom Status Bar, & Bot Projects Board.",
+  "version": "0.6.0",
+  "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊), Project Planning View (Project 完成率进度条 + Due date 倒计时 + 待拍板快捷入口), Curated & Custom Glassmorphism Wallpapers, bottom Status Bar, & Bot Projects Board.",
   "repository": "https://github.com/aprilvkuo/bot-projects-board",
   "license": "MIT",
   "engines": {
@@ -130,6 +130,40 @@
         "default": 15,
         "minimum": 10,
         "maximum": 300
+      },
+      {
+        "key": "wallpaperPreset",
+        "title": "Board wallpaper preset",
+        "description": "Curated offline ambient wallpaper preset for the panel background: aurora, abyss-grid, warm-paper, stardust, topo-geo, cyber-prism, none (clean solid), or custom.",
+        "type": "string",
+        "default": "aurora",
+        "placeholder": "aurora"
+      },
+      {
+        "key": "wallpaperCustomUrl",
+        "title": "Custom wallpaper image URL or data URI",
+        "description": "Image URL (https://...) or compressed local image data URI used when wallpaperPreset is set to custom.",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://example.com/wallpaper.jpg"
+      },
+      {
+        "key": "wallpaperOverlayOpacity",
+        "title": "Wallpaper overlay scrim opacity (%)",
+        "description": "Scrim opacity percentage (0 to 90, default 46) over the wallpaper to preserve high text contrast across dark and light themes.",
+        "type": "integer",
+        "default": 46,
+        "minimum": 0,
+        "maximum": 90
+      },
+      {
+        "key": "wallpaperBlur",
+        "title": "Wallpaper background blur (px)",
+        "description": "Gaussian blur radius in pixels (0 to 24, default 6) applied to the wallpaper backdrop layer.",
+        "type": "integer",
+        "default": 6,
+        "minimum": 0,
+        "maximum": 24
       }
     ]
   },

@@ -2871,3 +2871,706 @@ html.light .planning-done-sublist {
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
+/* =========================================================================
+   v0.6.0 — Curated Offline Wallpapers, Custom Backdrop & Frosted Glassmorphism
+   ========================================================================= */
+
+:root {
+  --wp-scrim-opacity: 0.46;
+  --wp-blur-px: 6px;
+  --wp-custom-image: none;
+  --glass-blur: 14px;
+  --glass-surface: rgba(13, 20, 36, 0.72);
+  --glass-surface-strong: rgba(12, 18, 34, 0.84);
+  --glass-surface-hover: rgba(24, 36, 58, 0.82);
+  --glass-canvas: rgba(8, 13, 25, 0.60);
+  --glass-pill: rgba(20, 31, 52, 0.72);
+  --glass-border: rgba(203, 213, 225, 0.16);
+  --glass-border-strong: rgba(226, 232, 240, 0.28);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --glass-shadow: 0 10px 30px rgba(2, 6, 23, 0.46), var(--glass-highlight);
+}
+
+html.light {
+  --glass-surface: rgba(255, 255, 255, 0.76);
+  --glass-surface-strong: rgba(255, 255, 255, 0.88);
+  --glass-surface-hover: rgba(255, 255, 255, 0.92);
+  --glass-canvas: rgba(248, 251, 255, 0.68);
+  --glass-pill: rgba(255, 255, 255, 0.82);
+  --glass-border: rgba(15, 23, 42, 0.12);
+  --glass-border-strong: rgba(15, 23, 42, 0.24);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --glass-shadow: 0 8px 24px rgba(15, 23, 42, 0.09), var(--glass-highlight);
+}
+
+/* Fixed non-interactive wallpaper backdrop outside #app (never flickers on re-render) */
+.wallpaper-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  display: none;
+}
+
+html.has-wallpaper .wallpaper-backdrop {
+  display: block;
+}
+
+.wallpaper-image-layer {
+  position: absolute;
+  inset: -16px;
+  background-color: var(--bg-base);
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: cover;
+  filter: blur(var(--wp-blur-px, 6px));
+  transform: scale(1.04);
+  transition: background-image 0.35s ease, filter 0.16s ease, opacity 0.28s ease;
+  will-change: filter, transform;
+}
+
+.wallpaper-scrim-layer {
+  position: absolute;
+  inset: 0;
+  background: rgba(6, 10, 20, var(--wp-scrim-opacity, 0.46));
+  transition: background-color 0.16s ease;
+}
+
+html.light .wallpaper-scrim-layer {
+  background: rgba(245, 249, 254, calc(var(--wp-scrim-opacity, 0.46) * 0.92 + 0.06));
+}
+
+.app-shell {
+  position: relative;
+  z-index: 1;
+}
+
+html.has-wallpaper .app-shell,
+html.light.has-wallpaper .app-shell {
+  background: transparent;
+}
+
+/* -------------------------------------------------------------------------
+   6 Curated Offline Wallpaper Presets (Dark & Light Tuned) + Custom
+   ------------------------------------------------------------------------- */
+
+/* 1. Aurora Mist (极光微光) */
+html[data-wallpaper='aurora'] .wallpaper-image-layer,
+.wp-thumb-aurora {
+  background-color: #070d1b;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1200 800'%3E%3Cdefs%3E%3ClinearGradient id='a1' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%2306b6d4' stop-opacity='0.44'/%3E%3Cstop offset='50%25' stop-color='%2310b981' stop-opacity='0.28'/%3E%3Cstop offset='100%25' stop-color='%236366f1' stop-opacity='0.42'/%3E%3C/linearGradient%3E%3ClinearGradient id='a2' x1='100%25' y1='0%25' x2='0%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%2338bdf8' stop-opacity='0.32'/%3E%3Cstop offset='100%25' stop-color='%23a855f7' stop-opacity='0.22'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M-80 260 C220 90 520 390 860 180 C1020 80 1160 150 1280 220 L1280 480 C980 340 660 560 320 420 C120 340 -20 430 -80 460 Z' fill='url(%23a1)'/%3E%3Cpath d='M-60 540 C260 400 580 650 920 450 C1080 360 1180 420 1280 480 L1280 820 L-60 820 Z' fill='url(%23a2)' opacity='0.7'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 75% 55% at 14% 12%, rgba(16, 185, 129, 0.34), transparent 68%),
+    radial-gradient(ellipse 68% 52% at 86% 18%, rgba(99, 102, 241, 0.36), transparent 66%),
+    radial-gradient(ellipse 65% 48% at 52% 92%, rgba(6, 182, 212, 0.28), transparent 70%),
+    linear-gradient(155deg, #070d1c 0%, #0c172b 52%, #0a1024 100%);
+  background-size: cover, cover, cover, cover, cover;
+}
+
+html.light[data-wallpaper='aurora'] .wallpaper-image-layer,
+html.light .wp-thumb-aurora {
+  background-color: #eaf3fb;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1200 800'%3E%3Cdefs%3E%3ClinearGradient id='la1' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%2314b8a6' stop-opacity='0.26'/%3E%3Cstop offset='50%25' stop-color='%2338bdf8' stop-opacity='0.22'/%3E%3Cstop offset='100%25' stop-color='%23818cf8' stop-opacity='0.26'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M-80 250 C240 80 540 380 880 170 C1040 70 1160 150 1280 210 L1280 500 C960 360 660 560 310 430 C110 350 -20 430 -80 460 Z' fill='url(%23la1)'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 72% 52% at 12% 10%, rgba(45, 212, 191, 0.32), transparent 68%),
+    radial-gradient(ellipse 66% 50% at 88% 16%, rgba(129, 140, 248, 0.28), transparent 68%),
+    radial-gradient(ellipse 62% 45% at 50% 92%, rgba(56, 189, 248, 0.24), transparent 72%),
+    linear-gradient(155deg, #ecf5fd 0%, #f4f8fc 52%, #edf1fb 100%);
+}
+
+/* 2. Abyss Blueprint Grid (深海静谧网格) */
+html[data-wallpaper='abyss-grid'] .wallpaper-image-layer,
+.wp-thumb-abyss-grid {
+  background-color: #050b16;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Cpath d='M64 0H0V64' fill='none' stroke='%2338bdf8' stroke-opacity='0.14' stroke-width='1'/%3E%3Cpath d='M32 0V64M0 32H64' fill='none' stroke='%2338bdf8' stroke-opacity='0.06' stroke-width='0.7'/%3E%3Ccircle cx='0' cy='0' r='1.6' fill='%2338bdf8' fill-opacity='0.34'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 70% 55% at 20% 8%, rgba(14, 165, 233, 0.28), transparent 65%),
+    radial-gradient(ellipse 64% 52% at 84% 86%, rgba(30, 64, 175, 0.34), transparent 68%),
+    linear-gradient(160deg, #040914 0%, #091529 55%, #060e1f 100%);
+  background-size: 64px 64px, cover, cover, cover;
+  background-repeat: repeat, no-repeat, no-repeat, no-repeat;
+}
+
+html.light[data-wallpaper='abyss-grid'] .wallpaper-image-layer,
+html.light .wp-thumb-abyss-grid {
+  background-color: #ebf2f8;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Cpath d='M64 0H0V64' fill='none' stroke='%230284c7' stroke-opacity='0.13' stroke-width='1'/%3E%3Cpath d='M32 0V64M0 32H64' fill='none' stroke='%230284c7' stroke-opacity='0.05' stroke-width='0.7'/%3E%3Ccircle cx='0' cy='0' r='1.6' fill='%230284c7' fill-opacity='0.28'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 70% 55% at 18% 8%, rgba(56, 189, 248, 0.24), transparent 65%),
+    radial-gradient(ellipse 62% 52% at 84% 88%, rgba(99, 102, 241, 0.18), transparent 68%),
+    linear-gradient(160deg, #edf4fb 0%, #f5f9fd 55%, #e8f0f9 100%);
+  background-size: 64px 64px, cover, cover, cover;
+  background-repeat: repeat, no-repeat, no-repeat, no-repeat;
+}
+
+/* 3. Warm Paper & Morning Mist (晨雾暖纸) */
+html[data-wallpaper='warm-paper'] .wallpaper-image-layer,
+.wp-thumb-warm-paper {
+  background-color: #141110;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 48 48'%3E%3Cpath d='M0 24H48M24 0V48' stroke='%23f59e0b' stroke-opacity='0.05' stroke-width='1'/%3E%3Ccircle cx='12' cy='12' r='0.9' fill='%23fde68a' fill-opacity='0.10'/%3E%3Ccircle cx='36' cy='36' r='0.9' fill='%23fda4af' fill-opacity='0.08'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 72% 54% at 16% 12%, rgba(217, 119, 6, 0.28), transparent 68%),
+    radial-gradient(ellipse 66% 52% at 84% 82%, rgba(190, 24, 93, 0.20), transparent 70%),
+    radial-gradient(ellipse 58% 46% at 74% 18%, rgba(245, 158, 11, 0.16), transparent 68%),
+    linear-gradient(155deg, #161211 0%, #1d1715 52%, #131114 100%);
+  background-size: 48px 48px, cover, cover, cover, cover;
+  background-repeat: repeat, no-repeat, no-repeat, no-repeat, no-repeat;
+}
+
+html.light[data-wallpaper='warm-paper'] .wallpaper-image-layer,
+html.light .wp-thumb-warm-paper {
+  background-color: #f6f1e8;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 48 48'%3E%3Cpath d='M0 24H48M24 0V48' stroke='%23b45309' stroke-opacity='0.06' stroke-width='1'/%3E%3Ccircle cx='12' cy='12' r='1' fill='%23d97706' fill-opacity='0.09'/%3E%3Ccircle cx='36' cy='36' r='1' fill='%239a3412' fill-opacity='0.07'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 70% 54% at 14% 12%, rgba(251, 191, 36, 0.26), transparent 68%),
+    radial-gradient(ellipse 64% 50% at 86% 84%, rgba(251, 146, 60, 0.20), transparent 70%),
+    linear-gradient(155deg, #f9f4eb 0%, #f5efe4 52%, #efe7db 100%);
+  background-size: 48px 48px, cover, cover, cover;
+  background-repeat: repeat, no-repeat, no-repeat, no-repeat;
+}
+
+/* 4. Stardust Dusk (星尘暮色) */
+html[data-wallpaper='stardust'] .wallpaper-image-layer,
+.wp-thumb-stardust {
+  background-color: #0b0918;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cg fill='%23e2e8f0'%3E%3Ccircle cx='28' cy='34' r='1.2' opacity='0.55'/%3E%3Ccircle cx='112' cy='18' r='0.9' opacity='0.38'/%3E%3Ccircle cx='186' cy='54' r='1.5' opacity='0.60'/%3E%3Ccircle cx='66' cy='102' r='0.8' opacity='0.35'/%3E%3Ccircle cx='148' cy='128' r='1.3' opacity='0.48'/%3E%3Ccircle cx='36' cy='182' r='1.1' opacity='0.45'/%3E%3Ccircle cx='194' cy='188' r='0.9' opacity='0.40'/%3E%3Ccircle cx='96' cy='196' r='1.4' opacity='0.50'/%3E%3C/g%3E%3Cpath d='M28 34L112 18L186 54' stroke='%23a5b4fc' stroke-opacity='0.10' stroke-width='0.7' fill='none'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 68% 52% at 22% 16%, rgba(124, 58, 237, 0.34), transparent 66%),
+    radial-gradient(ellipse 66% 52% at 84% 78%, rgba(56, 189, 248, 0.28), transparent 68%),
+    radial-gradient(ellipse 52% 42% at 78% 18%, rgba(236, 72, 153, 0.22), transparent 66%),
+    linear-gradient(155deg, #0b0919 0%, #14102c 52%, #0a0f21 100%);
+  background-size: 220px 220px, cover, cover, cover, cover;
+  background-repeat: repeat, no-repeat, no-repeat, no-repeat, no-repeat;
+}
+
+html.light[data-wallpaper='stardust'] .wallpaper-image-layer,
+html.light .wp-thumb-stardust {
+  background-color: #f1eefb;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cg fill='%236366f1'%3E%3Ccircle cx='28' cy='34' r='1.3' opacity='0.28'/%3E%3Ccircle cx='112' cy='18' r='1' opacity='0.20'/%3E%3Ccircle cx='186' cy='54' r='1.5' opacity='0.26'/%3E%3Ccircle cx='66' cy='102' r='0.9' opacity='0.20'/%3E%3Ccircle cx='148' cy='128' r='1.3' opacity='0.24'/%3E%3Ccircle cx='36' cy='182' r='1.1' opacity='0.22'/%3E%3Ccircle cx='194' cy='188' r='1' opacity='0.18'/%3E%3C/g%3E%3Cpath d='M28 34L112 18L186 54' stroke='%236366f1' stroke-opacity='0.10' stroke-width='0.7' fill='none'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 68% 52% at 20% 14%, rgba(167, 139, 250, 0.28), transparent 66%),
+    radial-gradient(ellipse 64% 52% at 84% 80%, rgba(125, 211, 252, 0.26), transparent 68%),
+    radial-gradient(ellipse 52% 42% at 80% 18%, rgba(244, 114, 182, 0.16), transparent 66%),
+    linear-gradient(155deg, #f3f0fc 0%, #f6f4fb 52%, #edf3fc 100%);
+  background-size: 220px 220px, cover, cover, cover, cover;
+  background-repeat: repeat, no-repeat, no-repeat, no-repeat, no-repeat;
+}
+
+/* 5. Architectural Topo Contours (建筑等高线) */
+html[data-wallpaper='topo-geo'] .wallpaper-image-layer,
+.wp-thumb-topo-geo {
+  background-color: #0b1117;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 600'%3E%3Cg fill='none' stroke='%2394a3b8' stroke-opacity='0.18' stroke-width='1.2'%3E%3Cpath d='M-40 120 C140 40 310 190 520 90 C660 20 760 80 840 130'/%3E%3Cpath d='M-40 175 C150 95 320 245 530 145 C670 75 760 135 840 185'/%3E%3Cpath d='M-40 230 C160 150 330 300 540 200 C680 130 760 190 840 240'/%3E%3Cpath d='M-40 360 C180 280 350 430 560 330 C700 260 770 310 840 360'/%3E%3Cpath d='M-40 420 C190 340 360 490 570 390 C710 320 770 370 840 420'/%3E%3Cpath d='M-40 480 C200 400 370 550 580 450 C720 380 770 430 840 480'/%3E%3C/g%3E%3C/svg%3E"),
+    radial-gradient(ellipse 68% 52% at 15% 20%, rgba(56, 189, 248, 0.22), transparent 68%),
+    radial-gradient(ellipse 64% 52% at 86% 80%, rgba(16, 185, 129, 0.20), transparent 70%),
+    linear-gradient(155deg, #0a1016 0%, #111b24 54%, #0c141c 100%);
+  background-size: cover, cover, cover, cover;
+}
+
+html.light[data-wallpaper='topo-geo'] .wallpaper-image-layer,
+html.light .wp-thumb-topo-geo {
+  background-color: #edf2f5;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 600'%3E%3Cg fill='none' stroke='%23475569' stroke-opacity='0.14' stroke-width='1.2'%3E%3Cpath d='M-40 120 C140 40 310 190 520 90 C660 20 760 80 840 130'/%3E%3Cpath d='M-40 175 C150 95 320 245 530 145 C670 75 760 135 840 185'/%3E%3Cpath d='M-40 230 C160 150 330 300 540 200 C680 130 760 190 840 240'/%3E%3Cpath d='M-40 360 C180 280 350 430 560 330 C700 260 770 310 840 360'/%3E%3Cpath d='M-40 420 C190 340 360 490 570 390 C710 320 770 370 840 420'/%3E%3Cpath d='M-40 480 C200 400 370 550 580 450 C720 380 770 430 840 480'/%3E%3C/g%3E%3C/svg%3E"),
+    radial-gradient(ellipse 68% 52% at 15% 18%, rgba(14, 165, 233, 0.16), transparent 68%),
+    radial-gradient(ellipse 64% 52% at 86% 82%, rgba(16, 185, 129, 0.15), transparent 70%),
+    linear-gradient(155deg, #eef3f6 0%, #f4f7f9 54%, #e9f0f2 100%);
+}
+
+/* 6. Prism Glass Beams (棱镜光幕) */
+html[data-wallpaper='cyber-prism'] .wallpaper-image-layer,
+.wp-thumb-cyber-prism {
+  background-color: #080c17;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 800'%3E%3Cdefs%3E%3ClinearGradient id='p1' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%2322d3ee' stop-opacity='0.28'/%3E%3Cstop offset='100%25' stop-color='%2322d3ee' stop-opacity='0'/%3E%3C/linearGradient%3E%3ClinearGradient id='p2' x1='100%25' y1='0%25' x2='0%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23a855f7' stop-opacity='0.26'/%3E%3Cstop offset='100%25' stop-color='%2310b981' stop-opacity='0.06'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpolygon points='0,0 440,0 180,800 0,800' fill='url(%23p1)'/%3E%3Cpolygon points='580,0 1000,0 1000,620 340,800' fill='url(%23p2)'/%3E%3Cline x1='440' y1='0' x2='180' y2='800' stroke='%2338bdf8' stroke-opacity='0.22' stroke-width='1'/%3E%3Cline x1='580' y1='0' x2='340' y2='800' stroke='%23c084fc' stroke-opacity='0.18' stroke-width='1'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 65% 50% at 80% 15%, rgba(168, 85, 247, 0.28), transparent 65%),
+    radial-gradient(ellipse 65% 50% at 15% 85%, rgba(6, 182, 212, 0.26), transparent 65%),
+    linear-gradient(145deg, #070b15 0%, #0f162a 50%, #090e1b 100%);
+  background-size: cover, cover, cover, cover;
+}
+
+html.light[data-wallpaper='cyber-prism'] .wallpaper-image-layer,
+html.light .wp-thumb-cyber-prism {
+  background-color: #eef4fa;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 800'%3E%3Cdefs%3E%3ClinearGradient id='lp1' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%230ea5e9' stop-opacity='0.22'/%3E%3Cstop offset='100%25' stop-color='%230ea5e9' stop-opacity='0'/%3E%3C/linearGradient%3E%3ClinearGradient id='lp2' x1='100%25' y1='0%25' x2='0%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%238b5cf6' stop-opacity='0.18'/%3E%3Cstop offset='100%25' stop-color='%2310b981' stop-opacity='0.05'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpolygon points='0,0 440,0 180,800 0,800' fill='url(%23lp1)'/%3E%3Cpolygon points='580,0 1000,0 1000,620 340,800' fill='url(%23lp2)'/%3E%3Cline x1='440' y1='0' x2='180' y2='800' stroke='%230284c7' stroke-opacity='0.18' stroke-width='1'/%3E%3Cline x1='580' y1='0' x2='340' y2='800' stroke='%237c3aed' stroke-opacity='0.14' stroke-width='1'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 65% 50% at 80% 15%, rgba(167, 139, 250, 0.20), transparent 65%),
+    radial-gradient(ellipse 65% 50% at 15% 85%, rgba(56, 189, 248, 0.20), transparent 65%),
+    linear-gradient(145deg, #eef5fc 0%, #f7fafe 50%, #edf2fa 100%);
+}
+
+/* Custom User Image Wallpaper */
+html[data-wallpaper='custom'] .wallpaper-image-layer {
+  background-image: var(--wp-custom-image, none);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+.wp-thumb-none {
+  background: var(--bg-base);
+  position: relative;
+}
+
+.wp-thumb-none::after {
+  content: '纯净';
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+/* -------------------------------------------------------------------------
+   Glassmorphism & High-Contrast Surface Elevation when Wallpaper is Active
+   ------------------------------------------------------------------------- */
+html.has-wallpaper {
+  --bg-surface: var(--glass-surface);
+  --bg-surface-strong: var(--glass-surface-strong);
+  --bg-surface-hover: var(--glass-surface-hover);
+  --bg-canvas: var(--glass-canvas);
+  --bg-pill: var(--glass-pill);
+  --border-subtle: var(--glass-border);
+  --border-strong: var(--glass-border-strong);
+  --text-primary: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --shadow-card: var(--glass-shadow);
+}
+
+html.light.has-wallpaper {
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #475569;
+  --neon-needs: #c2410c;
+  --neon-needs-bg: rgba(234, 88, 12, 0.14);
+  --neon-working: #047857;
+  --neon-working-bg: rgba(5, 150, 105, 0.13);
+  --neon-blocked: #b45309;
+  --neon-blocked-bg: rgba(217, 119, 6, 0.14);
+  --neon-waiting: #4338ca;
+  --neon-waiting-bg: rgba(79, 70, 229, 0.13);
+  --neon-linear: #3730a3;
+  --neon-linear-bg: rgba(94, 106, 210, 0.14);
+}
+
+html.has-wallpaper .cmd-header,
+html.has-wallpaper .worker-overview-strip,
+html.has-wallpaper .needs-spotlight-bar,
+html.has-wallpaper .dag-canvas-shell,
+html.has-wallpaper .robot-card,
+html.has-wallpaper .standalone-section,
+html.has-wallpaper .done-vault,
+html.has-wallpaper .planning-summary-banner,
+html.has-wallpaper .planning-controls,
+html.has-wallpaper .planning-group-card,
+html.has-wallpaper .board-card,
+html.has-wallpaper .board-needs-panel,
+html.has-wallpaper .detail-drawer,
+html.has-wallpaper .decision-panel,
+html.has-wallpaper .cmd-footer,
+html.has-wallpaper .empty-box {
+  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(135%);
+  -webkit-backdrop-filter: blur(var(--glass-blur, 14px)) saturate(135%);
+}
+
+html.has-wallpaper .cmd-header {
+  border-bottom-color: var(--glass-border);
+  box-shadow: 0 4px 20px rgba(2, 6, 23, 0.22);
+}
+
+html.light.has-wallpaper .cmd-header {
+  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.07);
+}
+
+html.has-wallpaper .detail-drawer {
+  background: var(--glass-surface-strong);
+  border-color: var(--glass-border-strong);
+}
+
+html.has-wallpaper .decision-panel {
+  background: linear-gradient(180deg, rgba(251, 191, 36, 0.14), rgba(15, 23, 42, 0.78));
+  border-color: rgba(251, 191, 36, 0.52);
+}
+
+html.light.has-wallpaper .decision-panel {
+  background: linear-gradient(180deg, rgba(251, 146, 60, 0.14), rgba(255, 255, 255, 0.88));
+  border-color: rgba(234, 88, 12, 0.44);
+}
+
+html.has-wallpaper .dag-canvas-shell {
+  background:
+    radial-gradient(circle, var(--grid-dot) 1px, transparent 1px),
+    var(--glass-canvas);
+  background-size: 20px 20px, auto;
+}
+
+html.has-wallpaper .cmd-footer {
+  background: var(--glass-surface-strong);
+  border-top-color: var(--glass-border);
+}
+
+/* -------------------------------------------------------------------------
+   Topbar Global Needs-You Alert Pill & Appearance Trigger
+   ------------------------------------------------------------------------- */
+.header-needs-pill {
+  appearance: none;
+  border: 1px solid rgba(251, 191, 36, 0.58);
+  background: rgba(251, 191, 36, 0.18);
+  color: var(--neon-needs);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: all 0.16s ease;
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.18);
+}
+
+.header-needs-pill:hover,
+.header-needs-pill:focus-visible {
+  background: rgba(251, 191, 36, 0.28);
+  border-color: var(--neon-needs);
+  transform: translateY(-1px);
+  outline: none;
+}
+
+html.light .header-needs-pill {
+  border-color: rgba(234, 88, 12, 0.45);
+  background: rgba(234, 88, 12, 0.13);
+  color: #c2410c;
+  box-shadow: 0 2px 8px rgba(234, 88, 12, 0.12);
+}
+
+html.light .header-needs-pill:hover,
+html.light .header-needs-pill:focus-visible {
+  background: rgba(234, 88, 12, 0.21);
+}
+
+.appearance-trigger-btn.active {
+  border-color: var(--neon-accent);
+  background: var(--neon-accent-bg);
+  color: var(--neon-accent);
+}
+
+/* -------------------------------------------------------------------------
+   Appearance & Wallpaper Popover
+   ------------------------------------------------------------------------- */
+.appearance-popover {
+  position: fixed;
+  top: 52px;
+  right: 12px;
+  z-index: 60;
+  width: min(360px, calc(100vw - 24px));
+  max-height: calc(100vh - 76px);
+  overflow-y: auto;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-strong);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  box-shadow: 0 18px 48px rgba(2, 6, 23, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  animation: fadeSlideUp 0.16s ease-out;
+}
+
+html.light .appearance-popover {
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.appearance-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.appearance-popover-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.appearance-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.appearance-section-label {
+  font-size: 10.8px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.appearance-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.appearance-preset-btn {
+  appearance: none;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  border-radius: 9px;
+  padding: 4px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  transition: all 0.15s ease;
+}
+
+.appearance-preset-btn:hover,
+.appearance-preset-btn:focus-visible {
+  border-color: var(--neon-accent);
+  transform: translateY(-1px);
+  outline: none;
+}
+
+.appearance-preset-btn.active {
+  border-color: var(--neon-accent);
+  box-shadow: 0 0 0 1.5px var(--neon-accent);
+  background: var(--neon-accent-bg);
+}
+
+.appearance-swatch {
+  width: 100%;
+  height: 34px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background-size: cover;
+  background-position: center;
+  display: block;
+}
+
+.appearance-preset-name {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.appearance-custom-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.appearance-url-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.appearance-url-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-size: 11px;
+  outline: none;
+}
+
+.appearance-url-input:focus {
+  border-color: var(--neon-accent);
+}
+
+.appearance-upload-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.appearance-file-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.appearance-file-label:hover {
+  border-color: var(--neon-accent);
+  color: var(--neon-accent);
+}
+
+.appearance-file-input {
+  display: none;
+}
+
+.appearance-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.appearance-slider {
+  width: 100%;
+  accent-color: var(--neon-accent);
+  cursor: pointer;
+  margin: 0;
+}
+
+.appearance-status-msg {
+  font-size: 10.5px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  line-height: 1.4;
+}
+
+.appearance-status-msg.is-error {
+  color: var(--neon-danger);
+  background: var(--neon-danger-bg);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+}
+
+.appearance-status-msg.is-info {
+  color: var(--neon-working);
+  background: var(--neon-working-bg);
+  border: 1px solid rgba(16, 185, 129, 0.32);
+}
+
+.appearance-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* -------------------------------------------------------------------------
+   Interactive Planning Group Pills, Needs-You Focus & Decision Preview
+   ------------------------------------------------------------------------- */
+button.plan-meta-pill {
+  appearance: none;
+  font-family: inherit;
+  cursor: pointer;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+}
+
+button.plan-meta-pill.is-clickable:hover,
+button.plan-meta-pill.is-clickable:focus-visible {
+  transform: translateY(-1px);
+  outline: none;
+}
+
+button.plan-meta-pill.pm-needs.is-clickable:hover,
+button.plan-meta-pill.pm-needs.is-clickable:focus-visible,
+button.plan-meta-pill.pm-needs.is-active {
+  background: rgba(251, 191, 36, 0.28);
+  border-color: var(--neon-needs);
+  box-shadow: 0 0 0 1.5px rgba(251, 191, 36, 0.45), 0 3px 10px rgba(251, 191, 36, 0.20);
+}
+
+html.light button.plan-meta-pill.pm-needs.is-clickable:hover,
+html.light button.plan-meta-pill.pm-needs.is-clickable:focus-visible,
+html.light button.plan-meta-pill.pm-needs.is-active {
+  background: rgba(234, 88, 12, 0.20);
+  border-color: #ea580c;
+  color: #9a3412;
+  box-shadow: 0 0 0 1.5px rgba(234, 88, 12, 0.35);
+}
+
+button.plan-meta-pill.pm-blocked.is-clickable:hover,
+button.plan-meta-pill.pm-blocked.is-clickable:focus-visible {
+  border-color: var(--neon-blocked);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35);
+}
+
+button.plan-meta-pill.pm-urgent.is-clickable:hover,
+button.plan-meta-pill.pm-urgent.is-clickable:focus-visible {
+  border-color: #f97316;
+  box-shadow: 0 0 0 1px rgba(249, 115, 22, 0.35);
+}
+
+.planning-group-card.is-needs-focused {
+  border-color: rgba(251, 191, 36, 0.65);
+  box-shadow: 0 0 0 1.5px rgba(251, 191, 36, 0.28), var(--shadow-card);
+}
+
+html.light .planning-group-card.is-needs-focused {
+  border-color: rgba(234, 88, 12, 0.55);
+  box-shadow: 0 0 0 1.5px rgba(234, 88, 12, 0.22), var(--shadow-card);
+}
+
+.planning-task-row.is-needs-you {
+  background: rgba(251, 191, 36, 0.06);
+  box-shadow: inset 2px 0 0 rgba(251, 191, 36, 0.72);
+}
+
+html.light .planning-task-row.is-needs-you {
+  background: rgba(234, 88, 12, 0.05);
+  box-shadow: inset 2px 0 0 rgba(234, 88, 12, 0.65);
+}
+
+.planning-task-row.is-needs-you:hover {
+  background: rgba(251, 191, 36, 0.12);
+}
+
+.planning-task-row.is-needs-you.selected {
+  background: rgba(251, 191, 36, 0.16);
+  box-shadow: inset 3px 0 0 var(--neon-needs);
+}
+
+.planning-row-needs-btn {
+  padding: 2px 7px;
+  font-size: 10.2px;
+  border-radius: 6px;
+}
+
+.planning-summary-needs-btn {
+  margin-left: 4px;
+}
+
+.decision-selection-preview {
+  font-size: 10.8px;
+  color: var(--text-secondary);
+  background: rgba(148, 163, 184, 0.09);
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  padding: 5px 8px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

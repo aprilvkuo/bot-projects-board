@@ -3726,24 +3726,48 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     'dag.openItem',
     async (input: DagOpenItemInput): Promise<DagOpenItemOutput> => {
       const botName = typeof input?.botName === 'string' ? input.botName.trim() : ''
-      const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
+      const initialChatId = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
       const workspaceIdHint =
         typeof input?.workspaceId === 'string' ? input.workspaceId.trim() : ''
-      const terminalId = typeof input?.terminalId === 'string' ? input.terminalId.trim() : ''
+      let terminalId = typeof input?.terminalId === 'string' ? input.terminalId.trim() : ''
       const itemNumber = typeof input?.itemNumber === 'number' ? input.itemNumber : null
       let openedWorkspace = false
       let openedChat = false
+      let fallbackUsed = false
+      let resolvedChatId: string | null = initialChatId || null
+      let chatOpenFailureReason = ''
 
       try {
         const settings = await readSettings(orca)
         const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
+        const cliEnv = buildCliEnv()
+        const routed = latestBotRouting.get(botName)
+        const rawBotName =
+          routed?.rawName ||
+          (botName.includes('@') ? botName.slice(0, botName.indexOf('@')).trim() || botName : botName)
+        const singleSettingEnv = settings.environment.includes(',')
+          ? null
+          : normalizeEnvironmentSelector(settings.environment)
+        const cachedBotMatch =
+          cachedSnapshot?.bots.find((b) => b.name === botName) ??
+          cachedSnapshot?.bots.find((b) => b.name === rawBotName) ??
+          null
+        const dagBotMatch =
+          latestGlobalDag?.bots.find((b) => b.name === botName) ??
+          latestGlobalDag?.bots.find((b) => b.rawName === rawBotName || b.name === rawBotName) ??
+          null
+        const botEnv =
+          normalizeEnvironmentSelector(input?.environment) ??
+          normalizeEnvironmentSelector(routed?.environment) ??
+          normalizeEnvironmentSelector(cachedBotMatch?.environment) ??
+          normalizeEnvironmentSelector(dagBotMatch?.environment) ??
+          singleSettingEnv
+        const cliTimeoutMs = botEnv ? 8000 : 4000
 
         // 1) Resolve and open the owning Bot home workspace first so its chats/items come into view
         let botWorkspaceId: string | null =
-          workspaceIdHint ||
-          cachedSnapshot?.bots.find((b) => b.name === botName)?.workspaceId ||
-          null
-        if (!botWorkspaceId && botName) {
+          workspaceIdHint || cachedBotMatch?.workspaceId || null
+        if (!botWorkspaceId && (botName || rawBotName)) {
           const [hostWorkspaces, focusedContext] = await Promise.all([
             loadHostWorkspaces(orca),
             loadFocusedContext(orca)
@@ -3755,7 +3779,24 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
             {},
             ''
           )
-          botWorkspaceId = hostSnap.bots.find((b) => b.name === botName)?.workspaceId ?? null
+          const hostBot =
+            hostSnap.bots.find((b) => b.name === botName) ??
+            hostSnap.bots.find((b) => b.name === rawBotName) ??
+            null
+          if (hostBot?.workspaceId) {
+            botWorkspaceId = hostBot.workspaceId
+          } else if (rawBotName) {
+            const pathSuffixPosix = `/.orca/bots/${rawBotName}`
+            const pathSuffixWin = `\\.orca\\bots\\${rawBotName}`
+            const byPath = hostWorkspaces.find(
+              (w) =>
+                w.kind === 'folder' &&
+                (w.path.endsWith(pathSuffixPosix) ||
+                  w.path.endsWith(pathSuffixWin) ||
+                  w.name === rawBotName)
+            )
+            botWorkspaceId = byPath?.id ?? null
+          }
         }
 
         if (botWorkspaceId && typeof orca.host?.call === 'function') {
@@ -3763,77 +3804,183 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
             await orca.host.call('workspace.open', { workspaceId: botWorkspaceId })
             openedWorkspace = true
           } catch (err) {
-            log(`dag.openItem workspace.open failed for ${botName}: ${err instanceof Error ? err.message : String(err)}`)
+            log(
+              `dag.openItem workspace.open failed for ${botName}: ${err instanceof Error ? err.message : String(err)}`
+            )
           }
         }
 
-        // 2) Focus the specific item / active chat tab inside the bot when chatId is known
-        if (chatId && botName) {
-          const routed = latestBotRouting.get(botName)
-          const rawBotName = routed?.rawName || botName
-          const singleSettingEnv = settings.environment.includes(',')
-            ? null
-            : normalizeEnvironmentSelector(settings.environment)
-          const botEnv =
-            normalizeEnvironmentSelector(input?.environment) ??
-            normalizeEnvironmentSelector(routed?.environment) ??
-            normalizeEnvironmentSelector(
-              cachedSnapshot?.bots.find((b) => b.name === botName)?.environment
-            ) ??
-            singleSettingEnv
+        // 1.5) If chatId is missing for a specific item, try looking it up from live `bot item show`
+        if (!resolvedChatId && itemNumber != null && Number.isInteger(itemNumber) && rawBotName) {
+          try {
+            const showArgs = withEnvironmentArgs(
+              ['bot', 'item', 'show', String(itemNumber), '--json'],
+              botEnv
+            )
+            const { stdout } = await runner(orcaBin, showArgs, {
+              timeout: cliTimeoutMs,
+              maxBuffer: 2 * 1024 * 1024,
+              env: cliEnv
+            })
+            const parsed = parseJsonSafe(stdout) as {
+              ok?: boolean
+              result?: { item?: { chat?: { id?: string } }; chat?: { id?: string } }
+            } | null
+            const liveChatId =
+              parsed?.result?.item?.chat?.id ?? parsed?.result?.chat?.id ?? null
+            if (typeof liveChatId === 'string' && liveChatId.trim()) {
+              resolvedChatId = liveChatId.trim()
+            }
+          } catch (err) {
+            log(
+              `dag.openItem item show chat lookup failed for #${itemNumber}: ${err instanceof Error ? err.message : String(err)}`
+            )
+          }
+        }
+
+        const tryOpenChatId = async (targetChatId: string): Promise<boolean> => {
           try {
             const openArgs = withEnvironmentArgs(
-              ['bot', 'chats', 'open', chatId, '--bot', rawBotName, '--focus', '--json'],
+              ['bot', 'chats', 'open', targetChatId, '--bot', rawBotName, '--focus', '--json'],
               botEnv
             )
             const { stdout } = await runner(orcaBin, openArgs, {
-              timeout: botEnv ? 8000 : 4000,
+              timeout: cliTimeoutMs,
               maxBuffer: 2 * 1024 * 1024,
-              env: buildCliEnv()
+              env: cliEnv
             })
-            const parsed = parseJsonSafe(stdout)
+            const parsed = parseJsonSafe(stdout) as {
+              ok?: boolean
+              error?: string | { message?: string }
+            } | null
             if (parsed && parsed.ok !== false) {
-              openedChat = true
+              return true
+            }
+            const errField = parsed?.error
+            if (typeof errField === 'string' && errField.trim()) {
+              chatOpenFailureReason = errField.trim()
+            } else if (errField && typeof errField === 'object' && typeof errField.message === 'string') {
+              chatOpenFailureReason = errField.message.trim()
             }
           } catch (err) {
-            log(`dag.openItem bot chats open failed for ${botName}/${chatId}: ${err instanceof Error ? err.message : String(err)}`)
+            const msg = err instanceof Error ? err.message : String(err)
+            chatOpenFailureReason = msg
+            log(`dag.openItem bot chats open failed for ${botName}/${targetChatId}: ${msg}`)
+          }
+          return false
+        }
+
+        // 2) Focus the specific item / active chat tab inside the bot when chatId is known
+        if (resolvedChatId && rawBotName) {
+          openedChat = await tryOpenChatId(resolvedChatId)
+        }
+
+        // 2.5) Fallback: if exact item chat was missing or closed, try focusing the bot's active/home open chat
+        if (!openedChat && rawBotName && (itemNumber != null || !initialChatId)) {
+          try {
+            const listArgs = withEnvironmentArgs(
+              ['bot', 'chats', '--bot', rawBotName, '--json'],
+              botEnv
+            )
+            const { stdout } = await runner(orcaBin, listArgs, {
+              timeout: cliTimeoutMs,
+              maxBuffer: 2 * 1024 * 1024,
+              env: cliEnv
+            })
+            const parsed = parseJsonSafe(stdout) as {
+              ok?: boolean
+              result?: { chats?: Array<{ id?: string; kind?: string; closed?: boolean }> }
+            } | null
+            const chats = Array.isArray(parsed?.result?.chats) ? parsed!.result!.chats! : []
+            const candidate =
+              chats.find((c) => c?.id && !c.closed && c.id !== resolvedChatId && c.kind === 'home') ??
+              chats.find((c) => c?.id && !c.closed && c.id !== resolvedChatId) ??
+              null
+            if (candidate?.id) {
+              const okFallback = await tryOpenChatId(candidate.id)
+              if (okFallback) {
+                openedChat = true
+                fallbackUsed = true
+                resolvedChatId = candidate.id
+              }
+            }
+          } catch (err) {
+            log(
+              `dag.openItem bot chats fallback list failed for ${botName}: ${err instanceof Error ? err.message : String(err)}`
+            )
           }
         }
 
-        // 3) Fallback to terminal.focus when a terminalId / paneKey is provided and bot chat tab open didn't succeed
-        if (!openedChat && terminalId && typeof orca.host?.call === 'function' && (!orca.host.has || orca.host.has('terminal.focus'))) {
+        // 3) Fallback to terminal.focus when a terminalId / paneKey is provided (or matched from live chats)
+        if (!openedChat && !terminalId && latestGlobalChatStats) {
+          const liveMatch = (latestGlobalChatStats.globalItems || []).find(
+            (c) =>
+              (c.botId === botName || c.botId === rawBotName) &&
+              ((resolvedChatId && c.sessionId === resolvedChatId) || !resolvedChatId) &&
+              c.terminalId
+          )
+          if (liveMatch?.terminalId) {
+            terminalId = liveMatch.terminalId
+          }
+        }
+        if (
+          !openedChat &&
+          terminalId &&
+          typeof orca.host?.call === 'function' &&
+          (!orca.host.has || orca.host.has('terminal.focus'))
+        ) {
           try {
-            const res = (await orca.host.call('terminal.focus', { terminalId })) as { focused?: boolean } | null
+            const res = (await orca.host.call('terminal.focus', { terminalId })) as {
+              focused?: boolean
+            } | null
             if (res?.focused) {
               openedChat = true
+              if (initialChatId && !fallbackUsed) fallbackUsed = true
             }
           } catch (err) {
-            log(`dag.openItem terminal.focus failed for ${terminalId}: ${err instanceof Error ? err.message : String(err)}`)
+            log(
+              `dag.openItem terminal.focus failed for ${terminalId}: ${err instanceof Error ? err.message : String(err)}`
+            )
           }
         }
 
-        const itemTag = itemNumber ? ` #${itemNumber}` : ''
+        const itemTag = itemNumber != null ? ` #${itemNumber}` : ''
+        const hostHint = botEnv ? `（配对主机 ${botEnv}）` : ''
         if (openedChat) {
+          const detailMsg = fallbackUsed
+            ? `原任务对话已关闭或未绑定，已为您打开 Bot「${botName}」活跃主对话${hostHint}${itemTag}（请在右侧/顶部 Items 中定位 ${itemTag || '该事项'} 拍板）`
+            : `已跳转至 Bot「${botName}」对应对话窗口${hostHint}${itemTag}`
           return {
             ok: true,
             openedChat,
             openedWorkspace,
-            message: `已跳转至 Bot「${botName}」对应对话窗口${itemTag}`
+            resolvedChatId,
+            fallbackUsed,
+            message: detailMsg
           }
         }
         if (openedWorkspace) {
+          const reasonHint = chatOpenFailureReason
+            ? '关联对话未处于打开状态，'
+            : !resolvedChatId
+              ? '该事项暂未绑定独立对话，'
+              : ''
           return {
             ok: true,
             openedChat,
             openedWorkspace,
-            message: `已打开 Bot「${botName}」工作区${itemTag}（可在左侧 Items / 对话中直接拍板）`
+            resolvedChatId,
+            fallbackUsed: true,
+            message: `${reasonHint}已打开 Bot「${botName}」工作区${hostHint}${itemTag}（请点击左侧 Items 卡片直接拍板或粘贴已复制答复）`
           }
         }
         return {
           ok: false,
           openedChat: false,
           openedWorkspace: false,
-          message: `未能自动打开 Bot「${botName || '未知'}」工作区或对话，请在 Orca 左侧切换到该 Bot 查看${itemTag}`
+          resolvedChatId,
+          fallbackUsed: false,
+          message: `未能自动定位 Bot「${botName || '未知'}」工作区或对话${hostHint}，请在 Orca 左侧手动切换到该 Bot 查看${itemTag}`
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -3842,6 +3989,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
           ok: false,
           openedChat,
           openedWorkspace,
+          resolvedChatId,
+          fallbackUsed,
           message: `跳转失败：${msg}`
         }
       }
@@ -4114,7 +4263,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   orca.commands?.register(OPEN_PANEL_COMMAND_ID, async () => {
     const notifyFocusAll = () => {
       try {
-        orca.panels?.post?.('panel.focusScope', { botName: 'all', view: 'dag' })
+        const hasPendingNeeds = Boolean(
+          latestGlobalDag &&
+            ((latestGlobalDag.globalNeedsYouItems && latestGlobalDag.globalNeedsYouItems.length > 0) ||
+              (latestGlobalDag.stats && latestGlobalDag.stats.needsYou > 0))
+        )
+        orca.panels?.post?.('panel.focusScope', {
+          botName: 'all',
+          view: 'dag',
+          ...(hasPendingNeeds ? { focusNeedsYou: true } : {})
+        })
       } catch {
         // Non-fatal if no panel is currently mounted
       }
@@ -4161,7 +4319,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   orca.events.on('workspace.created', onWorkspaceChanged)
   orca.events.on('workspace.removed', onWorkspaceChanged)
   orca.events.on('workspace.changed', onWorkspaceChanged)
-  orca.settings.onDidChange(() => {
+  orca.settings.onDidChange((change) => {
+    if (change && typeof change.key === 'string' && change.key.startsWith('wallpaper')) {
+      return
+    }
     scheduleBroadcast()
     void refreshStatusBar(false)
   })
