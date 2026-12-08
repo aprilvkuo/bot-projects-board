@@ -30,6 +30,8 @@ export interface StatusBarSummary {
   workingWorkers: number
   totalWorkers: number
   runningChats: ActiveChatSummary[]
+  totalConcurrency: number
+  dedupedOverlapCount: number
   inProgressItems: number
   readyItems: number
   needsYouItems: DagNode[]
@@ -170,7 +172,28 @@ export function summarizeStatusBar(input: {
         ? effectiveChatStats.items
         : []
     : []
-  const runningChats = rawChats.filter((c) => c && c.state === 'working')
+  // Collect active worker IDs so status bar never double-counts a session that is also a live Worker
+  const activeWorkerIdSet = new Set<string>()
+  for (const rec of allWorkers) {
+    const w = rec?.worker as (CliBotWorkRow & { terminalId?: string | null; taskId?: string | null }) | undefined
+    if (!w || !isActiveWorkerState(w.state)) continue
+    for (const rawId of [w.dispatchId, w.id, w.terminalId, w.taskId]) {
+      if (typeof rawId === 'string' && rawId.trim()) {
+        activeWorkerIdSet.add(rawId.trim().toLowerCase())
+      }
+    }
+  }
+  let dedupedOverlapCount = 0
+  const runningChats = rawChats.filter((c) => {
+    if (!c || c.state !== 'working') return false
+    const sid = typeof c.sessionId === 'string' ? c.sessionId.trim().toLowerCase() : ''
+    const tid = typeof c.terminalId === 'string' ? c.terminalId.trim().toLowerCase() : ''
+    if ((sid && activeWorkerIdSet.has(sid)) || (tid && activeWorkerIdSet.has(tid))) {
+      dedupedOverlapCount += 1
+      return false
+    }
+    return true
+  })
 
   const needsYouItems: DagNode[] = []
   const blockedItems: DagNode[] = []
@@ -223,10 +246,14 @@ export function summarizeStatusBar(input: {
     workingWorkers
   )
 
+  const totalConcurrency = workingWorkers + runningChats.length
+
   return {
     workingWorkers,
     totalWorkers,
     runningChats,
+    totalConcurrency,
+    dedupedOverlapCount,
     inProgressItems: runningItems.length,
     readyItems,
     needsYouItems,
@@ -254,8 +281,9 @@ function buildCompactText(summary: StatusBarSummary): {
   const hasRunning = nWorkers > 0 || nChats > 0 || summary.inProgressItems > 0
 
   let runLabel = ''
+  const nTotal = summary.totalConcurrency ?? nWorkers + nChats
   if (nWorkers > 0 && nChats > 0) {
-    runLabel = `运行 ${nWorkers}W + ${nChats}对话`
+    runLabel = `并发 ${nTotal} (${nWorkers}W+${nChats}对话)`
   } else if (nWorkers > 0) {
     runLabel = `运行 ${nWorkers}W`
   } else if (nChats > 0) {
@@ -338,9 +366,14 @@ function formatChatEntry(chat: ActiveChatSummary, titleMax: number): string {
 }
 
 function formatBotHeader(summary: StatusBarSummary): string {
+  const nTotal = summary.totalConcurrency ?? summary.workingWorkers + summary.runningChats.length
+  const concPrefix =
+    nTotal > 0 && summary.runningChats.length > 0
+      ? `并发${nTotal}(${summary.workingWorkers}W+${summary.runningChats.length}对话) · `
+      : ''
   if (summary.perBot.length === 0) {
     const chatPart = summary.runningChats.length > 0 ? ` · ${summary.runningChats.length}对话` : ''
-    return `总计: ${summary.workingWorkers}/${summary.totalWorkers}W${chatPart} · 可并发${summary.readyItems}`
+    return `${concPrefix}总计: ${summary.workingWorkers}/${summary.totalWorkers}W${chatPart} · 可并发${summary.readyItems}`
   }
   const activeOrOpen = summary.perBot.filter(
     (b) =>
@@ -354,7 +387,7 @@ function formatBotHeader(summary: StatusBarSummary): string {
     .slice(0, 3)
     .map((b) => `${b.name}: ${b.activeWorkerCount}/${b.totalWorkerCount}W`)
   if (list.length > 3) botChunks.push(`+${list.length - 3}`)
-  return botChunks.join(' | ')
+  return `${concPrefix}${botChunks.join(' | ')}`
 }
 
 /**

@@ -15,6 +15,7 @@ import type {
   BoardAgentSession,
   BoardSnapshot,
   BoardTone,
+  BoardWorkerItem,
   BoardWorktree,
   BotBoardConfig,
   BotBoardItem,
@@ -22,6 +23,7 @@ import type {
   BotBoardSection,
   BotGroup,
   ChatStats,
+  ConcurrencySummary,
   DagGetInput,
   DagHostInfo,
   DagNode,
@@ -40,6 +42,8 @@ import type {
   TakeoverSessionOutput,
   TakeoverWorktreeInput,
   TakeoverWorktreeOutput,
+  WorkerOpenInput,
+  WorkerOpenOutput,
   WorkerStats,
   WorkspaceState
 } from './protocol'
@@ -51,6 +55,13 @@ import {
   type HostApiForActiveChats
 } from './active-chats'
 import { buildDagSnapshot, emptyWorkerStats } from './dag'
+import {
+  buildBoardWorkers,
+  buildLiveExecutionTopology,
+  computeConcurrencySummary,
+  enrichBotWorkerRecordsWithOrchestration,
+  type OrchestrationWorkerRow
+} from './workers-concurrency'
 import {
   clearDagCaches,
   collectAllBotsWorkerStats,
@@ -2919,6 +2930,7 @@ export async function collectBoardSnapshot(
           total: emptyWorkerStats(),
           byBot: {} as Record<string, WorkerStats>,
           allWorkers: [] as BotWorkerRecord[],
+          orchestrationWorkers: [] as OrchestrationWorkerRow[],
           discoveredBots: [] as BotListEntry[]
         })),
         WORKER_STATS_TIMEOUT_MS,
@@ -2926,6 +2938,7 @@ export async function collectBoardSnapshot(
           total: emptyWorkerStats(),
           byBot: {} as Record<string, WorkerStats>,
           allWorkers: [] as BotWorkerRecord[],
+          orchestrationWorkers: [] as OrchestrationWorkerRow[],
           discoveredBots: [] as BotListEntry[]
         }
       )
@@ -3057,11 +3070,17 @@ export async function collectBoardSnapshot(
     if (db.hostLabel) botHostLabelMap.set(db.name, db.hostLabel)
   }
 
+  const enrichedAllWorkers = enrichBotWorkerRecordsWithOrchestration(
+    workerStatsAgg.allWorkers,
+    workerStatsAgg.orchestrationWorkers ?? [],
+    workspaceBotMap
+  )
+
   const chatStats = await collectActiveChats({
     host: orca.host as unknown as HostApiForActiveChats,
     hostWorkspaces: hostRows,
     cliWorktrees: 'rows' in cliResult ? cliResult.rows : undefined,
-    allWorkers: workerStatsAgg.allWorkers,
+    allWorkers: enrichedAllWorkers,
     knownBotNames: snapshot.bots.map((b) => b.name),
     workspaceBotMap,
     botEnvironmentMap,
@@ -3072,12 +3091,46 @@ export async function collectBoardSnapshot(
     runner
   }).catch(() => emptyChatStats())
 
+  const boardWorkers = buildBoardWorkers({
+    allWorkers: enrichedAllWorkers,
+    orchestrationWorkers: workerStatsAgg.orchestrationWorkers ?? [],
+    botsMeta: workerStatsAgg.discoveredBots,
+    hostWorkspaces: hostRows,
+    cliWorktrees: 'rows' in cliResult ? cliResult.rows : undefined,
+    workspaceBotMap
+  })
+  const boardConcurrency = computeConcurrencySummary({
+    workers: boardWorkers,
+    globalWorkers: boardWorkers,
+    chatStats,
+    selectedBot: 'all'
+  })
+
   for (const bot of snapshot.bots) {
-    bot.workerStats = workerStatsAgg.byBot[bot.name] ?? emptyWorkerStats()
+    const baseWs = workerStatsAgg.byBot[bot.name] ?? emptyWorkerStats()
+    const botConc = boardConcurrency.byBot[bot.name] ?? {
+      runningWorkers: baseWs.active,
+      waitingWorkers: 0,
+      activeChats: chatStats.byBot?.[bot.name]?.running ?? 0,
+      totalConcurrency: baseWs.active + (chatStats.byBot?.[bot.name]?.running ?? 0),
+      dedupedOverlapCount: 0
+    }
+    bot.workerStats = {
+      ...baseWs,
+      active: Math.max(baseWs.active, botConc.runningWorkers),
+      ...(botConc.waitingWorkers > 0 ? { waiting: botConc.waitingWorkers } : {})
+    }
     bot.chatStats = chatStats.byBot?.[bot.name] ?? emptyBotChatStats()
+    bot.concurrency = botConc
   }
-  snapshot.workerStats = workerStatsAgg.total
+  snapshot.workerStats = {
+    ...workerStatsAgg.total,
+    active: Math.max(workerStatsAgg.total.active, boardConcurrency.runningWorkers),
+    ...(boardConcurrency.waitingWorkers > 0 ? { waiting: boardConcurrency.waitingWorkers } : {})
+  }
+  snapshot.workers = boardWorkers
   snapshot.chatStats = chatStats
+  snapshot.concurrency = boardConcurrency
 
   await enrichLocalBotConfigs(snapshot.bots)
   return enrichSnapshotWithExternalAndClassification(
@@ -3221,6 +3274,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
   let latestGlobalDag: DagSnapshot | null = null
   let latestGlobalChatStats: ChatStats | null = null
+  let latestGlobalWorkers: BoardWorkerItem[] = []
+  let latestGlobalConcurrency: ConcurrencySummary | null = null
   let cachedCliWorktrees: {
     rows: CliWorktreeRow[]
     pairedEnvironments: PairedEnvironmentRef[]
@@ -3327,6 +3382,64 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     return dag
   }
 
+  const applyWorkersAndConcurrencyToDag = (opts: {
+    dag: DagSnapshot
+    globalWorkers: BoardWorkerItem[]
+    globalChatStats: ChatStats
+  }): DagSnapshot => {
+    const { dag, globalWorkers, globalChatStats } = opts
+    let scopedWorkers = globalWorkers
+    if (dag.selectedHost && dag.selectedHost !== 'all') {
+      scopedWorkers = scopedWorkers.filter((w) => (w.environment ?? 'local') === dag.selectedHost)
+    }
+    if (dag.selectedBot && dag.selectedBot !== 'all') {
+      scopedWorkers = scopedWorkers.filter((w) => w.botName === dag.selectedBot)
+    }
+    const concurrency = computeConcurrencySummary({
+      workers: scopedWorkers,
+      globalWorkers,
+      chatStats: globalChatStats,
+      selectedBot: dag.selectedBot
+    })
+    dag.workers = scopedWorkers
+    dag.concurrency = concurrency
+    dag.stats.activeWorkers = Math.max(dag.stats.activeWorkers, concurrency.runningWorkers)
+    dag.stats.waitingWorkers = concurrency.waitingWorkers
+    dag.stats.globalActiveWorkers = Math.max(
+      dag.stats.globalActiveWorkers,
+      concurrency.globalRunningWorkers ?? concurrency.runningWorkers
+    )
+    dag.stats.globalWaitingWorkers =
+      concurrency.globalWaitingWorkers ?? concurrency.waitingWorkers
+    dag.stats.runningChats = concurrency.activeChats
+    dag.stats.globalRunningChats = concurrency.globalActiveChats ?? concurrency.activeChats
+    dag.stats.totalConcurrency = concurrency.totalConcurrency
+    dag.stats.globalTotalConcurrency =
+      concurrency.globalTotalConcurrency ?? concurrency.totalConcurrency
+
+    for (const bot of dag.bots) {
+      const bc = concurrency.byBot[bot.name]
+      if (bc) {
+        bot.activeWorkerCount = Math.max(bot.activeWorkerCount, bc.runningWorkers)
+        bot.waitingWorkerCount = bc.waitingWorkers
+        bot.runningChatCount = bc.activeChats
+        bot.concurrencyCount = bc.totalConcurrency
+      } else {
+        bot.waitingWorkerCount = bot.waitingWorkerCount ?? 0
+        bot.concurrencyCount = (bot.activeWorkerCount || 0) + (bot.runningChatCount || 0)
+      }
+    }
+
+    dag.liveTopology = buildLiveExecutionTopology({
+      nodes: dag.nodes,
+      edges: dag.edges,
+      workers: scopedWorkers,
+      activeChats: dag.chatStats?.items ?? [],
+      concurrency
+    })
+    return dag
+  }
+
   const attachNeedsYouToBoard = (snapshot: BoardSnapshot): BoardSnapshot => {
     const needsItems: DagNode[] = (
       latestGlobalDag?.globalNeedsYouItems ??
@@ -3341,19 +3454,42 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       byBot.set(item.botName, (byBot.get(item.botName) ?? 0) + 1)
     }
     const effectiveChatStats = latestGlobalChatStats ?? snapshot.chatStats ?? emptyChatStats()
+    const effectiveWorkers =
+      latestGlobalWorkers.length > 0 ? latestGlobalWorkers : (snapshot.workers ?? [])
+    const effectiveConcurrency =
+      latestGlobalConcurrency ??
+      snapshot.concurrency ??
+      computeConcurrencySummary({
+        workers: effectiveWorkers,
+        globalWorkers: effectiveWorkers,
+        chatStats: effectiveChatStats,
+        selectedBot: 'all'
+      })
     return {
       ...snapshot,
       needsYouItems: needsItems,
+      workers: effectiveWorkers,
       chatStats: effectiveChatStats,
+      concurrency: effectiveConcurrency,
       bots: snapshot.bots.map((b) => ({
         ...b,
         needsYouCount: byBot.get(b.name) ?? 0,
-        chatStats: effectiveChatStats.byBot?.[b.name] ?? b.chatStats ?? emptyBotChatStats()
+        chatStats: effectiveChatStats.byBot?.[b.name] ?? b.chatStats ?? emptyBotChatStats(),
+        concurrency:
+          effectiveConcurrency.byBot[b.name] ??
+          b.concurrency ?? {
+            runningWorkers: b.workerStats?.active ?? 0,
+            waitingWorkers: b.workerStats?.waiting ?? 0,
+            activeChats: effectiveChatStats.byBot?.[b.name]?.running ?? 0,
+            totalConcurrency:
+              (b.workerStats?.active ?? 0) + (effectiveChatStats.byBot?.[b.name]?.running ?? 0),
+            dedupedOverlapCount: 0
+          }
       }))
     }
   }
 
-  log('worker activated (v0.5.8)')
+  log('worker activated (v0.8.0)')
 
   const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
     if (disposed) return
@@ -3479,11 +3615,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         const { botEnvironmentMap, botRawNameMap, botHostLabelMap } = buildBotRoutingMaps(
           collected.discoveredBots
         )
+        const enrichedWorkers = enrichBotWorkerRecordsWithOrchestration(
+          collected.allWorkers,
+          collected.orchestrationWorkers ?? [],
+          workspaceBotMap
+        )
         const chatStats = await collectActiveChats({
           host: orca.host as unknown as HostApiForActiveChats,
           hostWorkspaces,
           cliWorktrees: cliRows,
-          allWorkers: collected.allWorkers,
+          allWorkers: enrichedWorkers,
           knownBotNames: collected.dag.bots.map((b) => b.name),
           workspaceBotMap,
           botEnvironmentMap,
@@ -3494,8 +3635,28 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
           runner,
           force
         }).catch(() => emptyChatStats())
+        const globalBoardWorkers = buildBoardWorkers({
+          allWorkers: enrichedWorkers,
+          orchestrationWorkers: collected.orchestrationWorkers ?? [],
+          items: collected.allItems ?? [],
+          dagNodes: collected.dag.nodes,
+          botsMeta: collected.discoveredBots,
+          hostWorkspaces,
+          cliWorktrees: cliRows,
+          workspaceBotMap
+        })
         applyChatStatsToDag(collected.dag, chatStats)
-        await syncStatusBarFromCollected({ ...collected, chatStats }, true)
+        applyWorkersAndConcurrencyToDag({
+          dag: collected.dag,
+          globalWorkers: globalBoardWorkers,
+          globalChatStats: chatStats
+        })
+        latestGlobalWorkers = globalBoardWorkers
+        latestGlobalConcurrency = collected.dag.concurrency ?? null
+        await syncStatusBarFromCollected(
+          { ...collected, allWorkers: enrichedWorkers, chatStats },
+          true
+        )
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         log(`statusBar refresh failed: ${msg}`)
@@ -3673,11 +3834,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       const { botEnvironmentMap, botRawNameMap, botHostLabelMap } = buildBotRoutingMaps(
         collected.discoveredBots
       )
+      const enrichedWorkers = enrichBotWorkerRecordsWithOrchestration(
+        collected.allWorkers,
+        collected.orchestrationWorkers ?? [],
+        workspaceBotMap
+      )
       const chatStats = await collectActiveChats({
         host: orca.host as unknown as HostApiForActiveChats,
         hostWorkspaces,
         cliWorktrees: cliRows,
-        allWorkers: collected.allWorkers,
+        allWorkers: enrichedWorkers,
         knownBotNames: collected.globalDag.bots.map((b) => b.name),
         workspaceBotMap,
         botEnvironmentMap,
@@ -3688,17 +3854,39 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         runner,
         force: Boolean(input?.force)
       }).catch(() => emptyChatStats())
+      const globalBoardWorkers = buildBoardWorkers({
+        allWorkers: enrichedWorkers,
+        orchestrationWorkers: collected.orchestrationWorkers ?? [],
+        items: collected.allItems ?? [],
+        dagNodes: collected.globalDag.nodes,
+        botsMeta: collected.discoveredBots,
+        hostWorkspaces,
+        cliWorktrees: cliRows,
+        workspaceBotMap
+      })
       applyChatStatsToDag(collected.dag, chatStats)
+      applyWorkersAndConcurrencyToDag({
+        dag: collected.dag,
+        globalWorkers: globalBoardWorkers,
+        globalChatStats: chatStats
+      })
       if (collected.globalDag !== collected.dag) {
         applyChatStatsToDag(collected.globalDag, chatStats)
+        applyWorkersAndConcurrencyToDag({
+          dag: collected.globalDag,
+          globalWorkers: globalBoardWorkers,
+          globalChatStats: chatStats
+        })
       }
+      latestGlobalWorkers = globalBoardWorkers
+      latestGlobalConcurrency = collected.globalDag.concurrency ?? collected.dag.concurrency ?? null
       const dag = collected.dag
       void syncStatusBarFromCollected(
-        { dag: collected.globalDag, allWorkers: collected.allWorkers, chatStats },
+        { dag: collected.globalDag, allWorkers: enrichedWorkers, chatStats },
         settings.statusBar
       )
       log(
-        `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, projects=${dag.projects?.length ?? 0}, urgent=${dag.stats.overdueOrUrgent ?? 0}, workers=${dag.stats.activeWorkers}/${dag.stats.totalWorkers}, chats=${dag.stats.runningChats ?? 0}/${dag.stats.globalRunningChats ?? 0}, edges=${dag.stats.edgeCount})`
+        `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, projects=${dag.projects?.length ?? 0}, urgent=${dag.stats.overdueOrUrgent ?? 0}, workers=${dag.stats.activeWorkers}/${dag.stats.totalWorkers}, chats=${dag.stats.runningChats ?? 0}/${dag.stats.globalRunningChats ?? 0}, conc=${dag.stats.totalConcurrency ?? 0}, topo=${dag.liveTopology?.nodes.length ?? 0}, edges=${dag.stats.edgeCount})`
       )
       return toStrictJsonValue(dag)
     } catch (err) {
@@ -3992,6 +4180,212 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
           resolvedChatId,
           fallbackUsed,
           message: `跳转失败：${msg}`
+        }
+      }
+    }
+  )
+
+  orca.panels.handle(
+    'worker.open',
+    async (input: WorkerOpenInput): Promise<WorkerOpenOutput> => {
+      const dispatchId = typeof input?.dispatchId === 'string' ? input.dispatchId.trim() : ''
+      const cachedMatch = dispatchId
+        ? latestGlobalWorkers.find((w) => w.dispatchId === dispatchId || w.id === dispatchId)
+        : undefined
+      const botName =
+        (typeof input?.botName === 'string' && input.botName.trim()) || cachedMatch?.botName || ''
+      const terminalId =
+        (typeof input?.terminalId === 'string' && input.terminalId.trim()) ||
+        cachedMatch?.terminalId ||
+        ''
+      const workspaceIdHint =
+        (typeof input?.workspaceId === 'string' && input.workspaceId.trim()) ||
+        cachedMatch?.workspaceId ||
+        ''
+      const itemNumber =
+        typeof input?.itemNumber === 'number' && Number.isInteger(input.itemNumber)
+          ? input.itemNumber
+          : (cachedMatch?.itemNumber ?? null)
+      const chatIdHint =
+        (typeof input?.chatId === 'string' && input.chatId.trim()) || cachedMatch?.chatId || ''
+
+      let focusedTerminal = false
+      let openedWorkspace = false
+      let openedChat = false
+      let fallbackUsed = false
+
+      try {
+        const settings = await readSettings(orca)
+        const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
+        const cliEnv = buildCliEnv()
+        const routed = botName ? latestBotRouting.get(botName) : undefined
+        const rawBotName =
+          routed?.rawName ||
+          cachedMatch?.rawBotName ||
+          (botName.includes('@') ? botName.slice(0, botName.indexOf('@')).trim() || botName : botName)
+        const singleSettingEnv = settings.environment.includes(',')
+          ? null
+          : normalizeEnvironmentSelector(settings.environment)
+        const botEnv =
+          normalizeEnvironmentSelector(input?.environment) ??
+          normalizeEnvironmentSelector(cachedMatch?.environment) ??
+          normalizeEnvironmentSelector(routed?.environment) ??
+          singleSettingEnv
+        const cliTimeoutMs = botEnv ? 6000 : 3000
+
+        // 1) Try focusing the live Worker terminal directly
+        if (
+          terminalId &&
+          typeof orca.host?.call === 'function' &&
+          (!orca.host.has || orca.host.has('terminal.focus'))
+        ) {
+          try {
+            const res = (await orca.host.call('terminal.focus', { terminalId })) as {
+              focused?: boolean
+            } | null
+            if (res?.focused) {
+              focusedTerminal = true
+              return {
+                ok: true,
+                focusedTerminal: true,
+                openedChat: false,
+                openedWorkspace: false,
+                fallbackUsed: false,
+                message: `已直达 Worker 实时终端（${dispatchId || terminalId}）`
+              }
+            }
+          } catch (err) {
+            log(
+              `worker.open terminal.focus failed for ${terminalId}: ${err instanceof Error ? err.message : String(err)}`
+            )
+          }
+        }
+
+        // 2) Open workspace (explicit worker workspace or owning Bot workspace)
+        let targetWorkspaceId = workspaceIdHint
+        if (!targetWorkspaceId && botName) {
+          const cachedBot = cachedSnapshot?.bots.find(
+            (b) => b.name === botName || b.name === rawBotName
+          )
+          targetWorkspaceId = cachedBot?.workspaceId || ''
+        }
+        if (!targetWorkspaceId && botName) {
+          const hostWorkspaces = await loadHostWorkspaces(orca)
+          const matched = hostWorkspaces.find(
+            (w) =>
+              w.kind === 'folder' &&
+              (w.name === botName || w.name === rawBotName) &&
+              (w.project === 'Bots' ||
+                w.path.includes('/.orca/bots/') ||
+                w.path.includes('\\.orca\\bots\\'))
+          )
+          targetWorkspaceId = matched?.id || ''
+        }
+
+        if (targetWorkspaceId && typeof orca.host?.call === 'function') {
+          try {
+            await orca.host.call('workspace.open', { workspaceId: targetWorkspaceId })
+            openedWorkspace = true
+            // Retry terminal focus once workspace is open
+            if (
+              terminalId &&
+              (!orca.host.has || orca.host.has('terminal.focus'))
+            ) {
+              try {
+                const retry = (await orca.host.call('terminal.focus', { terminalId })) as {
+                  focused?: boolean
+                } | null
+                if (retry?.focused) {
+                  return {
+                    ok: true,
+                    focusedTerminal: true,
+                    openedChat: false,
+                    openedWorkspace: true,
+                    fallbackUsed: false,
+                    message: `已打开工作区并定位至 Worker 实时终端（${dispatchId || terminalId}）`
+                  }
+                }
+              } catch {
+                // fall through to chat/workspace fallback
+              }
+            }
+          } catch (err) {
+            log(
+              `worker.open workspace.open failed for ${targetWorkspaceId}: ${err instanceof Error ? err.message : String(err)}`
+            )
+          }
+        }
+
+        // 3) Fall back to opening the linked Item / Bot chat window
+        if (chatIdHint && rawBotName) {
+          try {
+            const openArgs = withEnvironmentArgs(
+              ['bot', 'chats', 'open', chatIdHint, '--bot', rawBotName, '--focus', '--json'],
+              botEnv
+            )
+            const { stdout } = await runner(orcaBin, openArgs, {
+              timeout: cliTimeoutMs,
+              maxBuffer: 2 * 1024 * 1024,
+              env: cliEnv
+            })
+            const parsed = parseJsonSafe(stdout) as { ok?: boolean } | null
+            if (parsed && parsed.ok !== false) {
+              openedChat = true
+              fallbackUsed = true
+            }
+          } catch (err) {
+            log(
+              `worker.open bot chats open failed for ${botName}/${chatIdHint}: ${err instanceof Error ? err.message : String(err)}`
+            )
+          }
+        }
+
+        const itemTag = itemNumber != null ? `（关联 #${itemNumber}）` : ''
+        const termNote =
+          cachedMatch?.terminalState === 'released' || cachedMatch?.liveness === 'exited'
+            ? '该历史 Worker 终端已释放，'
+            : terminalId
+              ? '未能直达 Worker 独立终端，'
+              : '该 Worker 无独立活跃终端句柄，'
+
+        if (openedChat) {
+          return {
+            ok: true,
+            focusedTerminal: false,
+            openedChat: true,
+            openedWorkspace,
+            fallbackUsed: true,
+            message: `${termNote}已为您跳转至 Bot「${botName || rawBotName}」关联对话${itemTag}`
+          }
+        }
+        if (openedWorkspace) {
+          return {
+            ok: true,
+            focusedTerminal: false,
+            openedChat: false,
+            openedWorkspace: true,
+            fallbackUsed: true,
+            message: `${termNote}已为您打开对应工作区${botName ? `（${botName}）` : ''}${itemTag}`
+          }
+        }
+        return {
+          ok: false,
+          focusedTerminal: false,
+          openedChat: false,
+          openedWorkspace: false,
+          fallbackUsed: false,
+          message: `${termNote}且未匹配到可打开的工作区或对话（${dispatchId || '未知 Worker'}）`
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        log(`worker.open failed: ${msg}`)
+        return {
+          ok: false,
+          focusedTerminal,
+          openedChat,
+          openedWorkspace,
+          fallbackUsed,
+          message: `定位 Worker 失败：${msg}`
         }
       }
     }

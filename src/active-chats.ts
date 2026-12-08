@@ -328,22 +328,16 @@ function buildWorkerMatchIndex(allWorkers: readonly BotWorkerRecord[]): WorkerMa
       byBot.get(botKey)!.push(w)
     }
     const active = isActiveWorkerState(w.state)
-    const id = typeof w.id === 'string' ? w.id.trim() : ''
-    const dispatchId = typeof w.dispatchId === 'string' ? w.dispatchId.trim() : ''
-    if (id) {
-      allIds.add(id)
-      allIds.add(id.toLowerCase())
+    const wExtra = w as CliBotWorkRow & { terminalId?: string | null; taskId?: string | null }
+    const candidateIds = [w.id, w.dispatchId, wExtra.terminalId, wExtra.taskId]
+    for (const rawVal of candidateIds) {
+      const val = typeof rawVal === 'string' ? rawVal.trim() : ''
+      if (!val) continue
+      allIds.add(val)
+      allIds.add(val.toLowerCase())
       if (active) {
-        activeIds.add(id)
-        activeIds.add(id.toLowerCase())
-      }
-    }
-    if (dispatchId) {
-      allIds.add(dispatchId)
-      allIds.add(dispatchId.toLowerCase())
-      if (active) {
-        activeIds.add(dispatchId)
-        activeIds.add(dispatchId.toLowerCase())
+        activeIds.add(val)
+        activeIds.add(val.toLowerCase())
       }
     }
   }

@@ -3741,3 +3741,773 @@ html.light .appearance-preset-btn.is-anime-card.active {
   box-shadow: 0 0 0 1.5px #ec4899, 0 4px 12px rgba(236, 72, 153, 0.18);
   background: rgba(244, 114, 182, 0.12);
 }
+
+/* =========================================================================
+   v0.8.0 — Worker Concurrency Dimension & Live Execution Topology Graph
+   ========================================================================= */
+
+.view-btn-workers {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tab-live-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  background: rgba(148, 163, 184, 0.22);
+  color: var(--text-secondary);
+}
+
+.tab-live-badge.is-live {
+  background: linear-gradient(135deg, var(--neon-working), var(--neon-working-2));
+  color: #ffffff;
+  box-shadow: 0 0 10px var(--neon-working-glow);
+}
+
+.concurrency-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.concurrency-pill.is-live {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(6, 182, 212, 0.18));
+  color: var(--text-primary);
+  box-shadow: 0 0 14px rgba(16, 185, 129, 0.24);
+}
+
+.concurrency-pill:hover {
+  transform: translateY(-1px);
+  border-color: var(--neon-working);
+}
+
+html.light .concurrency-pill.is-live {
+  background: linear-gradient(135deg, rgba(5, 150, 105, 0.16), rgba(8, 145, 178, 0.14));
+  border-color: rgba(5, 150, 105, 0.45);
+  color: #065f46;
+}
+
+.worker-metric-pill.is-clickable,
+.mini-chip.is-clickable {
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.worker-metric-pill.is-clickable:hover,
+.mini-chip.is-clickable:hover {
+  transform: translateY(-1px);
+  border-color: var(--neon-working);
+}
+
+.capsule.cap-conc.is-live {
+  border-color: rgba(16, 185, 129, 0.52);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.18), rgba(6, 182, 212, 0.14));
+  color: var(--text-primary);
+}
+
+html.light .capsule.cap-conc.is-live {
+  border-color: rgba(5, 150, 105, 0.45);
+  background: linear-gradient(135deg, rgba(5, 150, 105, 0.14), rgba(8, 145, 178, 0.11));
+  color: #065f46;
+}
+
+/* --- Real Concurrency Hero KPI Grid (Workers View) --- */
+.concurrency-hero {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+@media (max-width: 620px) {
+  .concurrency-hero {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.conc-kpi-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--shadow-card);
+  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.conc-kpi-card:hover {
+  transform: translateY(-1px);
+  border-color: var(--border-strong);
+}
+
+.conc-kpi-card.kpi-total.is-hot {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: linear-gradient(145deg, rgba(16, 185, 129, 0.22), rgba(15, 23, 42, 0.84));
+}
+
+html.light .conc-kpi-card.kpi-total.is-hot {
+  border-color: rgba(5, 150, 105, 0.48);
+  background: linear-gradient(145deg, rgba(16, 185, 129, 0.18), rgba(255, 255, 255, 0.94));
+}
+
+.conc-kpi-card.kpi-workers.is-live {
+  border-color: rgba(34, 197, 94, 0.45);
+}
+
+.conc-kpi-card.kpi-chats.is-live {
+  border-color: rgba(6, 182, 212, 0.50);
+}
+
+.conc-kpi-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.conc-kpi-val {
+  font-size: 22px;
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.conc-kpi-slash {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-left: 2px;
+}
+
+.conc-kpi-sub {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.concurrency-formula-bar {
+  display: flex;
+  align-items: center;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+/* --- Per-Bot Concurrency Distribution Strip --- */
+.bot-concurrency-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.bot-conc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.bot-conc-chip.is-live {
+  color: var(--text-primary);
+  border-color: rgba(16, 185, 129, 0.42);
+}
+
+.bot-conc-chip.active {
+  border-color: var(--neon-accent);
+  background: var(--neon-accent-bg);
+  color: var(--text-primary);
+}
+
+.bcc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-muted);
+}
+
+.bot-conc-chip.is-live .bcc-dot {
+  background: var(--neon-working);
+  box-shadow: 0 0 8px var(--neon-working-glow);
+}
+
+.bcc-num {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--bg-pill);
+  color: var(--text-primary);
+}
+
+/* --- Workers Toolbar & Cards --- */
+.workers-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.workers-search-wrap {
+  flex: 1 1 200px;
+  max-width: 320px;
+}
+
+.workers-search-wrap .search-input {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-strong);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.workers-search-wrap .search-input:focus {
+  border-color: var(--neon-accent);
+}
+
+.workers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 10px;
+}
+
+.worker-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.16s ease, transform 0.14s ease;
+}
+
+.worker-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.worker-card.ws-running {
+  border-left: 3px solid var(--neon-working);
+  box-shadow: var(--shadow-card), 0 0 18px rgba(16, 185, 129, 0.14);
+}
+
+.worker-card.ws-waiting {
+  border-left: 3px solid var(--neon-blocked);
+}
+
+.worker-card.ws-completed {
+  border-left: 3px solid var(--neon-done);
+}
+
+.worker-card.ws-failed {
+  border-left: 3px solid var(--neon-danger);
+}
+
+.worker-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.worker-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.worker-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.worker-status-badge.ws-running {
+  background: var(--neon-working-bg);
+  color: var(--neon-working);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+}
+
+.worker-status-badge.ws-waiting {
+  background: var(--neon-blocked-bg);
+  color: var(--neon-blocked);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+.worker-status-badge.ws-completed {
+  background: var(--neon-done-bg);
+  color: var(--neon-done);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+}
+
+.worker-status-badge.ws-failed {
+  background: var(--neon-danger-bg);
+  color: var(--neon-danger);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+}
+
+.worker-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--neon-working);
+  box-shadow: 0 0 8px var(--neon-working-glow);
+  animation: pulseDot 1.6s ease-in-out infinite;
+}
+
+.worker-bot-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.worker-bot-pill:hover {
+  border-color: var(--neon-accent);
+}
+
+.worker-agent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--neon-accent-bg);
+  color: var(--neon-accent);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.worker-model-tag {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.18);
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+}
+
+.worker-duration {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.worker-duration.is-live {
+  color: var(--neon-working);
+  font-weight: 700;
+}
+
+.worker-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.38;
+  word-break: break-word;
+}
+
+.worker-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.worker-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-pill);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worker-meta-chip.chip-item {
+  color: var(--neon-accent);
+  border-color: rgba(56, 189, 248, 0.35);
+  cursor: pointer;
+}
+
+.worker-meta-chip.chip-item:hover {
+  background: var(--neon-accent-bg);
+}
+
+.worker-meta-chip.chip-dispatch {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+}
+
+.worker-meta-chip.chip-pr {
+  color: var(--neon-linear);
+  border-color: var(--neon-linear-border);
+  cursor: pointer;
+}
+
+.worker-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+/* --- Live Running Execution Topology Canvas (⚡ 实时运行并发拓扑图) --- */
+.topo-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-pill);
+  border: 1px solid var(--border-subtle);
+}
+
+.topo-mode-btn {
+  padding: 3px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.topo-mode-btn.active {
+  background: var(--neon-working-bg);
+  color: var(--neon-working);
+}
+
+.live-topo-shell {
+  min-height: 170px;
+}
+
+.live-topo-tier-head {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: var(--bg-pill);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  z-index: 2;
+}
+
+.lt-tier-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  color: var(--text-primary);
+  font-size: 10px;
+}
+
+.live-topo-node-wrap {
+  position: absolute;
+  z-index: 3;
+}
+
+.live-topo-node {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-strong);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--shadow-card);
+  transition: transform 0.14s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  overflow: hidden;
+}
+
+.live-topo-node:hover {
+  transform: translateY(-2px);
+  border-color: var(--neon-accent);
+}
+
+.live-topo-node.kind-bot {
+  border-left: 3px solid var(--neon-accent);
+}
+
+.live-topo-node.kind-item {
+  border-left: 3px solid var(--neon-working);
+}
+
+.live-topo-node.kind-worker.is-running {
+  border-left: 3px solid var(--neon-working);
+  box-shadow: var(--shadow-card), 0 0 14px rgba(16, 185, 129, 0.22);
+}
+
+.live-topo-node.kind-worker.is-waiting {
+  border-left: 3px solid var(--neon-blocked);
+}
+
+.live-topo-node.kind-chat {
+  border-left: 3px solid var(--neon-working-2);
+  box-shadow: var(--shadow-card), 0 0 12px rgba(6, 182, 212, 0.18);
+}
+
+.live-topo-node.is-focused {
+  outline: 2px solid var(--neon-accent);
+  outline-offset: 1px;
+}
+
+.lt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.lt-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.lt-kind-pill.pill-bot {
+  background: var(--neon-accent-bg);
+  color: var(--neon-accent);
+}
+
+.lt-kind-pill.pill-item {
+  background: var(--neon-working-bg);
+  color: var(--neon-working);
+}
+
+.lt-kind-pill.pill-worker {
+  background: var(--neon-working-bg);
+  color: var(--neon-working);
+}
+
+.lt-kind-pill.pill-waiting {
+  background: var(--neon-blocked-bg);
+  color: var(--neon-blocked);
+}
+
+.lt-kind-pill.pill-chat {
+  background: rgba(6, 182, 212, 0.16);
+  color: var(--neon-working-2);
+}
+
+.lt-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--neon-working);
+  animation: pulseDot 1.6s ease-in-out infinite;
+}
+
+.lt-live-dot.dot-waiting {
+  background: var(--neon-blocked);
+}
+
+.lt-live-dot.dot-chat {
+  background: var(--neon-working-2);
+}
+
+.lt-badge,
+.lt-elapsed {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.lt-badge.badge-conc {
+  color: var(--neon-working);
+}
+
+.lt-elapsed {
+  color: var(--neon-working);
+  font-variant-numeric: tabular-nums;
+}
+
+.lt-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lt-host-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.lt-sub {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lt-edge {
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.lt-edge-owns {
+  stroke: rgba(56, 189, 248, 0.72);
+}
+
+.lt-edge-executes {
+  stroke: #10b981;
+  stroke-dasharray: 6 4;
+  animation: dashFlow 1.6s linear infinite;
+}
+
+.lt-edge-chat {
+  stroke: #06b6d4;
+  stroke-dasharray: 5 4;
+  animation: dashFlow 1.8s linear infinite;
+}
+
+.lt-edge-depends {
+  stroke: #f59e0b;
+  stroke-width: 2.2;
+}
+
+@keyframes dashFlow {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+.notice-bar.subtle-topo-hint {
+  margin-top: -2px;
+  margin-bottom: 10px;
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+/* --- Light Theme & Anime Glass High-Contrast Refinements --- */
+html.light .live-topo-node {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+html.light .worker-card {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html.light .conc-kpi-card,
+html.light .concurrency-formula-bar,
+html.light .bot-conc-chip {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(15, 23, 42, 0.13);
+}
+
+html.light .lt-edge-owns {
+  stroke: rgba(2, 132, 199, 0.75);
+}
+
+html.light .lt-edge-executes {
+  stroke: #059669;
+}
+
+html.light .lt-edge-chat {
+  stroke: #0891b2;
+}
+
+html.light .lt-edge-depends {
+  stroke: #d97706;
+}
+
+html.has-wallpaper .conc-kpi-card,
+html.has-wallpaper .worker-card,
+html.has-wallpaper .live-topo-node,
+html.has-wallpaper .concurrency-formula-bar {
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+}

@@ -173,8 +173,116 @@ export interface BoardWorktree {
 
 export interface WorkerStats {
   active: number
+  waiting?: number
   finished: number
   total: number
+}
+
+export type WorkerLifecycleBucket = 'running' | 'waiting' | 'completed' | 'failed'
+
+export interface BoardWorkerItem {
+  id: string
+  dispatchId: string
+  taskId: string | null
+  botName: string
+  rawBotName: string
+  environment?: string | null
+  hostLabel?: string | null
+  title: string
+  shortTitle: string
+  rawState: string
+  status: WorkerLifecycleBucket
+  agent: string | null
+  model: string | null
+  agentDisplay: string | null
+  itemNumber: number | null
+  itemTitle: string | null
+  itemStatus: DagNodeStatus | null
+  chatId: string | null
+  sourceTitle: string | null
+  terminalId: string | null
+  terminalState: string | null
+  liveness: string | null
+  workspaceId: string | null
+  workspaceName: string | null
+  repo: string | null
+  branch: string | null
+  pr: string | null
+  startedAt: number | null
+  endedAt: number | null
+  reportSubject: string | null
+}
+
+export interface BotConcurrencySummary {
+  runningWorkers: number
+  waitingWorkers: number
+  activeChats: number
+  totalConcurrency: number
+  dedupedOverlapCount: number
+}
+
+export interface ConcurrencySummary {
+  runningWorkers: number
+  waitingWorkers: number
+  completedWorkers: number
+  failedWorkers: number
+  totalWorkers: number
+  activeChats: number
+  totalConcurrency: number
+  dedupedOverlapCount: number
+  formula: string
+  byBot: Record<string, BotConcurrencySummary>
+  globalRunningWorkers?: number
+  globalWaitingWorkers?: number
+  globalActiveChats?: number
+  globalTotalConcurrency?: number
+}
+
+export type LiveTopologyNodeKind = 'bot' | 'item' | 'worker' | 'chat'
+
+export interface LiveTopologyNode {
+  id: string
+  kind: LiveTopologyNodeKind
+  column: 0 | 1 | 2
+  botName: string
+  hostLabel?: string | null
+  title: string
+  subtitle?: string | null
+  status: string
+  badge?: string | null
+  priority?: ItemPriority | null
+  itemNumber?: number | null
+  dispatchId?: string | null
+  terminalId?: string | null
+  workspaceId?: string | null
+  chatId?: string | null
+  agentDisplay?: string | null
+  startedAt?: number | null
+  runningWorkers?: number
+  activeChats?: number
+  totalConcurrency?: number
+}
+
+export interface LiveTopologyEdge {
+  id: string
+  from: string
+  to: string
+  kind: 'owns' | 'depends' | 'executes' | 'chat'
+  label?: string | null
+}
+
+export interface LiveExecutionTopology {
+  nodes: LiveTopologyNode[]
+  edges: LiveTopologyEdge[]
+  summary: {
+    activeBots: number
+    runningItems: number
+    runningWorkers: number
+    waitingWorkers: number
+    activeChats: number
+    totalConcurrency: number
+    itemDependencyEdges: number
+  }
 }
 
 export type ActiveChatState = 'working' | 'blocked' | 'waiting'
@@ -219,6 +327,7 @@ export interface BotGroup {
   sessionStats: SessionStats
   workerStats?: WorkerStats
   chatStats?: BotChatStats
+  concurrency?: BotConcurrencySummary
   needsYouCount?: number
   config: BotBoardConfig | null
 }
@@ -229,7 +338,9 @@ export interface BoardSnapshot {
   sessions: BoardAgentSession[]
   sessionStats: SessionStats
   workerStats?: WorkerStats
+  workers?: BoardWorkerItem[]
   chatStats?: ChatStats
+  concurrency?: ConcurrencySummary
   needsYouItems?: DagNode[]
   hosts?: DagHostInfo[]
   categories: SessionCategoryDef[]
@@ -501,13 +612,17 @@ export interface DagStats {
   done: number
   cancelled: number
   activeWorkers: number
+  waitingWorkers?: number
   finishedWorkers: number
   totalWorkers: number
   globalActiveWorkers: number
+  globalWaitingWorkers?: number
   globalFinishedWorkers: number
   globalTotalWorkers: number
   runningChats?: number
   globalRunningChats?: number
+  totalConcurrency?: number
+  globalTotalConcurrency?: number
   linearLinkedCount?: number
   overdueOrUrgent?: number
   p0Count?: number
@@ -526,9 +641,11 @@ export interface DagBotSummary {
   workingCount: number
   needsYouCount?: number
   activeWorkerCount: number
+  waitingWorkerCount?: number
   finishedWorkerCount: number
   totalWorkerCount: number
   runningChatCount?: number
+  concurrencyCount?: number
 }
 
 export interface DagSnapshot {
@@ -544,7 +661,10 @@ export interface DagSnapshot {
   /** Pre-computed Bot progress summaries (including Done items in completion rate). */
   botProjects?: PlanningProjectSummary[]
   globalNeedsYouItems?: DagNode[]
+  workers?: BoardWorkerItem[]
   chatStats?: ChatStats
+  concurrency?: ConcurrencySummary
+  liveTopology?: LiveExecutionTopology
   stats: DagStats
   note: string | null
   updatedAt: number
@@ -574,9 +694,28 @@ export interface DagOpenItemOutput {
   message: string
 }
 
+export interface WorkerOpenInput {
+  dispatchId: string
+  botName?: string | null
+  environment?: string | null
+  terminalId?: string | null
+  workspaceId?: string | null
+  itemNumber?: number | null
+  chatId?: string | null
+}
+
+export interface WorkerOpenOutput {
+  ok: boolean
+  focusedTerminal: boolean
+  openedChat: boolean
+  openedWorkspace: boolean
+  fallbackUsed: boolean
+  message: string
+}
+
 export interface PanelFocusScopeEvent {
   botName: string
-  view?: 'dag' | 'planning' | 'board'
+  view?: 'dag' | 'workers' | 'planning' | 'board'
   focusNeedsYou?: boolean
 }
 
@@ -588,6 +727,8 @@ declare module 'orca' {
     'dag.get': { input?: DagGetInput; output: DagSnapshot }
     /** Opens the owning Bot workspace and focuses the item's chat tab in Orca. */
     'dag.openItem': { input: DagOpenItemInput; output: DagOpenItemOutput }
+    /** Focuses a live Worker terminal/session or falls back to its owning Bot item/chat/workspace. */
+    'worker.open': { input: WorkerOpenInput; output: WorkerOpenOutput }
     /** Focuses or opens a workspace/worktree in Orca. */
     'board.open': { input: { workspaceId: string }; output: { ok: boolean } }
     /** Focuses a specific agent session terminal when supported, falling back to opening its workspace. */

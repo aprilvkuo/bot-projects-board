@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-projects-board",
   "name": "Bot Projects Board",
-  "version": "0.7.0",
-  "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊), Project Planning View (Project 完成率进度条 + Due date 倒计时 + 待拍板快捷入口), Curated Anime & Minimalist Glassmorphism Wallpapers, bottom Status Bar, & Bot Projects Board.",
+  "version": "0.8.0",
+  "description": "Right-sidebar Bot DAG Command Deck (机器人任务拓扑工坊 + 实时运行并发拓扑图), Worker Concurrency Monitor (⚙ Worker 维度与真实去重并发监控), Project Planning View, Curated Anime & Minimalist Glassmorphism Wallpapers, bottom Status Bar, & Bot Projects Board.",
   "repository": "https://github.com/aprilvkuo/bot-projects-board",
   "license": "MIT",
   "engines": {
