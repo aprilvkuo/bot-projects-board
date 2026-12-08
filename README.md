@@ -2,7 +2,15 @@
 
 Orca 右边侧栏常驻插件：**机器人任务拓扑工坊（Bot DAG Command Deck）** + **Bot 项目与会话看板**双视图一键切换。默认打开「🤖 拓扑工坊」，将实时 Orca Items 与活跃 Workers 渲染为动态 SVG 赛博小机器人与带电流脉冲连线的自动分层 DAG 拓扑图；一键切回「📋 看板列表」可无损使用原有 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 agy / claude / codex）** 接管、分类与 JSON 导出功能。
 
-## 功能（v0.5.6）
+## 功能（v0.5.7）
+
+### v0.5.7 更新要点
+
+- **完整支持跨配对主机（Paired Orca Server，如 MacBook 配对查看 Mac mini）**：
+  - **修复客户端无本地 `~/.orca/bots` 时看板为空的根因**：解析 `orca bot list --json` 返回的 `server: { name, on }` 归属信息，并结合 `orca host list --json`、`orca environment list --json` 与 `orca worktree ps` 的 `hostScope.omittedHostSelectors` 自动发现已配对远端主机；对全部远端 Bot 的 `bot item list`、`bot work list`、`bot item show`、`bot chats`、`bot chats open` 与 `worktree ps` 自动透传 `--environment <selector>`，不再误查客户端本机运行时。
+  - **容错与离线主机隔离**：为远端配对调用提升超时阈值并增加 30s 离线主机退避（手动刷新立即穿透），单台离线配对主机不会拖慢或阻塞在线主机与本机的状态栏/面板刷新；同主机隔离依赖解析，消除跨主机相同 Item 编号误连边；不同主机同名 Bot 自动消歧为 `<name> (<host>)`。
+  - **极简自适应主机标识 UI**：仅本机单主机时保持界面零变动；客户端连接单台配对主机时在顶栏显示紧凑的 `🔗 <主机名>` 来源胶囊；多主机并存时自动出现主机切换下拉（`全部主机 / 本机 / 🔗 远端主机`）并在看板列表与详情抽屉标注远端来源。
+  - **补齐回归测试**：新增 `src/paired-hosts.test.ts` 覆盖 MacBook（0 本地 Bot）配对 Mac mini、离线主机隔离、同名 Bot 消歧与面板 UI 切换。
 
 ### v0.5.6 更新要点
 

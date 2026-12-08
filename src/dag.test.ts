@@ -936,7 +936,7 @@ test('v0.5.3 regression: clicking Needs You in both DAG view and Board List view
   // 1) Initial DAG view on rsi-kaggle (0 needs_you) shows cross-bot spotlight for egg #125
   assert.ok(html.includes('needs-spotlight-bar'))
   assert.ok(html.includes('egg · #125'))
-  assert.ok(html.includes('v0.5.6'))
+  assert.ok(html.includes('v0.5.7'))
 
   // Background poll with identical data must NOT wipe root.innerHTML (prevents click swallowing)
   const rendersBeforePoll = renderCount
@@ -1362,7 +1362,7 @@ test('v0.5.6 panel UI: renders EGG-xx Linear badges on DAG cards, Detail Drawer,
   await new Promise((r) => setTimeout(r, 20))
 
   // 1) DAG cards render compact EGG-7 / EGG-9 badges, top Linear capsule with count 2, and v0.5.6 footer
-  assert.ok(html.includes('v0.5.6'))
+  assert.ok(html.includes('v0.5.7'))
   assert.ok(html.includes('EGG-7'))
   assert.ok(html.includes('EGG-9'))
   assert.ok(html.includes('title="在 Linear 打开 EGG-7"'))

@@ -2,8 +2,8 @@
   'use strict'
 
   const POLL_INTERVAL_MS = 15_000
-  const REQUEST_TIMEOUT_MS = 12_000
-  const PANEL_VERSION = 'v0.5.6'
+  const REQUEST_TIMEOUT_MS = 25_000
+  const PANEL_VERSION = 'v0.5.7'
 
   const state = {
     view: 'dag', // 'dag' | 'board'
@@ -11,6 +11,7 @@
     dag: null,
     dagLoading: true,
     dagError: null,
+    selectedHost: 'all', // 'all' | 'local' | '<paired-env-selector>'
     selectedBot: 'all', // default to 'all' (全部 Bot) to match bottom status bar
     statusFilter: 'all', // 'all' | 'working' | 'ready' | 'blocked' | 'needs_you' | 'linear' | 'done'
     showDone: false,
@@ -517,6 +518,7 @@
     try {
       const res = await requestWorker('dag.openItem', {
         botName: botName || '',
+        environment: (extra && extra.environment) || null,
         chatId: chatId || null,
         itemNumber: Number.isInteger(itemNumber) ? itemNumber : null,
         workspaceId: (extra && extra.workspaceId) || null,
@@ -614,11 +616,17 @@
     try {
       const input = { force: Boolean(force) }
       if (state.selectedBot) input.botName = state.selectedBot
+      if (state.selectedHost && state.selectedHost !== 'all') {
+        input.environment = state.selectedHost
+      }
       const snap = await requestWorker('dag.get', input)
       const nextKey = snapshotDataSignature(snap)
       const prevBot = state.selectedBot
       state.dag = snap
       state.dagError = null
+      if (snap && typeof snap.selectedHost === 'string' && snap.selectedHost) {
+        state.selectedHost = snap.selectedHost
+      }
       if (!state.selectedBot && snap && snap.selectedBot) {
         state.selectedBot = snap.selectedBot
       }
@@ -1300,6 +1308,7 @@
               class="action-btn needs-cta"
               data-action="copy-and-open-item"
               data-bot="${esc(node.botName)}"
+              data-env="${esc(node.environment || '')}"
               data-chat="${esc(node.chatId || '')}"
               data-node="${node.number}"
             >📋 复制所选并前往对话拍板</button>
@@ -1308,6 +1317,7 @@
               class="action-btn"
               data-action="open-item-chat"
               data-bot="${esc(node.botName)}"
+              data-env="${esc(node.environment || '')}"
               data-chat="${esc(node.chatId || '')}"
               data-node="${node.number}"
             >💬 直接打开对话窗口</button>
@@ -1327,6 +1337,7 @@
             class="action-btn needs-cta"
             data-action="open-item-chat"
             data-bot="${esc(node.botName)}"
+            data-env="${esc(node.environment || '')}"
             data-chat="${esc(node.chatId || '')}"
             data-node="${node.number}"
           >💬 前往 Bot 对话拍板</button>
@@ -1412,10 +1423,11 @@
                 ${renderLinearBadge(node.linearIssue, { variant: 'drawer' })}
                 ${
                   node.chatTitle
-                    ? `<button type="button" class="mini-chip clickable-chip" data-action="open-item-chat" data-bot="${esc(node.botName)}" data-chat="${esc(node.chatId || '')}" data-node="${node.number}" title="点击打开该任务所属对话窗口">💬 ${esc(node.chatTitle)}</button>`
+                    ? `<button type="button" class="mini-chip clickable-chip" data-action="open-item-chat" data-bot="${esc(node.botName)}" data-env="${esc(node.environment || '')}" data-chat="${esc(node.chatId || '')}" data-node="${node.number}" title="点击打开该任务所属对话窗口">💬 ${esc(node.chatTitle)}</button>`
                     : ''
                 }
-                <button type="button" class="mini-chip clickable-chip" data-action="open-item-chat" data-bot="${esc(node.botName)}" data-chat="${esc(node.chatId || '')}" data-node="${node.number}" title="点击打开 Bot「${esc(node.botName)}」">🤖 ${esc(node.botName)}</button>
+                <button type="button" class="mini-chip clickable-chip" data-action="open-item-chat" data-bot="${esc(node.botName)}" data-env="${esc(node.environment || '')}" data-chat="${esc(node.chatId || '')}" data-node="${node.number}" title="点击打开 Bot「${esc(node.botName)}」">🤖 ${esc(node.botName)}</button>
+                ${node.hostLabel ? `<span class="mini-chip host-chip" title="来源配对主机：${esc(node.hostLabel)}">🔗 ${esc(node.hostLabel)}</span>` : ''}
               </div>
               <div class="drawer-title">${esc(node.title)}</div>
             </div>
@@ -1497,6 +1509,7 @@
                 class="active-chat-row"
                 data-action="open-active-chat"
                 data-bot="${esc(chat.botId || '')}"
+                data-env="${esc(chat.environment || '')}"
                 data-workspace="${esc(chat.workspaceId || '')}"
                 data-session="${esc(chat.sessionId || '')}"
                 data-terminal="${esc(chat.terminalId || '')}"
@@ -1690,6 +1703,7 @@
                       class="action-btn needs-cta"
                       data-action="open-item-chat"
                       data-bot="${esc(item.botName)}"
+                      data-env="${esc(item.environment || '')}"
                       data-chat="${esc(item.chatId || '')}"
                       data-node="${item.number}"
                     >💬 去拍板</button>
@@ -1872,7 +1886,10 @@
       <div class="board-card">
         <div class="board-row">
           <div>
-            <div style="font-size:13.5px;font-weight:700;">${esc((cfg && cfg.title) || bot.name)}</div>
+            <div style="font-size:13.5px;font-weight:700;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span>${esc((cfg && cfg.title) || bot.name)}</span>
+              ${bot.hostLabel ? `<span class="mini-chip host-chip" title="配对主机：${esc(bot.hostLabel)}">🔗 ${esc(bot.hostLabel)}</span>` : ''}
+            </div>
             ${cfg && cfg.subtitle ? `<div class="section-meta">${esc(cfg.subtitle)}</div>` : ''}
           </div>
           <div style="display:flex;gap:6px;align-items:center;">
@@ -2027,7 +2044,7 @@
         return `
           <div class="board-card">
             <div class="board-row">
-              <div class="section-title">🤖 ${esc(bot.name)} <span class="section-meta">(${projects.length} 工作区 · ⚙ ${bw.active}/${bw.total} Worker · 💬 ${bcRunning} 对话 · ${bot.sessionStats ? bot.sessionStats.total : 0} 会话)</span></div>
+              <div class="section-title">🤖 ${esc(bot.name)}${bot.hostLabel ? ` <span class="mini-chip host-chip" title="配对主机：${esc(bot.hostLabel)}">🔗 ${esc(bot.hostLabel)}</span>` : ''} <span class="section-meta">(${projects.length} 工作区 · ⚙ ${bw.active}/${bw.total} Worker · 💬 ${bcRunning} 对话 · ${bot.sessionStats ? bot.sessionStats.total : 0} 会话)</span></div>
               <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                 <button
                   type="button"
@@ -2243,6 +2260,12 @@
 
     const dag = state.dag
     const bots = (dag && Array.isArray(dag.bots) && dag.bots) || []
+    const hosts =
+      (dag && Array.isArray(dag.hosts) && dag.hosts.length > 0 && dag.hosts) ||
+      (state.board && Array.isArray(state.board.hosts) && state.board.hosts.length > 0 && state.board.hosts) ||
+      []
+    const remoteHosts = hosts.filter((h) => h && h.isRemote)
+    const selectedHost = state.selectedHost || (dag && dag.selectedHost) || 'all'
     const selectedBot = state.selectedBot || (dag && dag.selectedBot) || 'all'
     const totalOpenAll = bots.reduce((s, b) => s + (b.openCount || 0), 0)
     const totalNeedsAll = bots.reduce((s, b) => s + (b.needsYouCount || 0), 0)
@@ -2250,13 +2273,30 @@
     const totalWAll = bots.reduce((s, b) => s + (b.totalWorkerCount || 0), 0)
     const totalChatsAll = bots.reduce((s, b) => s + (b.runningChatCount || 0), 0)
 
+    const showHostSelect = state.view === 'dag' && hosts.length > 1 && remoteHosts.length > 0
+    const showSingleRemoteBadge = hosts.length === 1 && remoteHosts.length === 1
+    const hostControlHtml = showHostSelect
+      ? `<select class="bot-select host-select" aria-label="选择主机" data-action="dag-select-host">
+          <option value="all" ${selectedHost === 'all' ? 'selected' : ''}>全部主机 (${hosts.length})</option>
+          ${hosts
+            .map(
+              (h) =>
+                `<option value="${esc(h.id)}" ${h.id === selectedHost ? 'selected' : ''}>${h.isRemote ? '🔗 ' : '💻 '}${esc(h.label)} (${h.botCount} Bot${h.reachable === false ? ' · 离线' : ''})</option>`
+            )
+            .join('')}
+        </select>`
+      : showSingleRemoteBadge
+        ? `<span class="host-source-pill" title="已通过 Orca 配对连接远端主机 ${esc(remoteHosts[0].label)}（${remoteHosts[0].botCount} 个 Bot）">🔗 ${esc(remoteHosts[0].label)}</span>`
+        : ''
+
     const botSelectOptions = bots.length
       ? `<option value="all" ${selectedBot === 'all' ? 'selected' : ''}>全部 Bot (${totalOpenAll}项${totalNeedsAll ? ` · 🟡${totalNeedsAll}待拍板` : ''} · ${totalActWAll}/${totalWAll}W${totalChatsAll ? ` · 💬${totalChatsAll}对话` : ''})</option>` +
         bots
-          .map(
-            (b) =>
-              `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)} (${b.openCount}项${b.needsYouCount ? ` · 🟡${b.needsYouCount}待拍板` : ''} · ${b.activeWorkerCount || 0}/${b.totalWorkerCount || 0}W${b.runningChatCount ? ` · 💬${b.runningChatCount}对话` : ''})</option>`
-          )
+          .map((b) => {
+            const hostTag =
+              showHostSelect && selectedHost === 'all' && b.hostLabel ? ` [${b.hostLabel}]` : ''
+            return `<option value="${esc(b.name)}" ${b.name === selectedBot ? 'selected' : ''}>${esc(b.name)}${esc(hostTag)} (${b.openCount}项${b.needsYouCount ? ` · 🟡${b.needsYouCount}待拍板` : ''} · ${b.activeWorkerCount || 0}/${b.totalWorkerCount || 0}W${b.runningChatCount ? ` · 💬${b.runningChatCount}对话` : ''})</option>`
+          })
           .join('')
       : `<option value="all" selected>全部 Bot</option>`
 
@@ -2304,6 +2344,7 @@
             <button type="button" role="tab" aria-selected="${state.view === 'dag'}" class="view-btn ${state.view === 'dag' ? 'active' : ''}" data-action="switch-view" data-view="dag">🤖 拓扑工坊</button>
             <button type="button" role="tab" aria-selected="${state.view === 'board'}" class="view-btn ${state.view === 'board' ? 'active' : ''}" data-action="switch-view" data-view="board">📋 看板列表</button>
           </div>
+          ${hostControlHtml}
           ${
             state.view === 'dag'
               ? `<select class="bot-select" aria-label="选择 Bot" data-action="dag-select-bot">${botSelectOptions}</select>`
@@ -2401,9 +2442,10 @@
 
     if (action === 'open-item-chat') {
       const botName = target.getAttribute('data-bot') || ''
+      const environment = target.getAttribute('data-env') || null
       const chatId = target.getAttribute('data-chat') || ''
       const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
-      await openItemInOrca(botName, chatId, num, null)
+      await openItemInOrca(botName, chatId, num, null, { environment })
       return
     }
 
@@ -2439,6 +2481,7 @@
 
     if (action === 'copy-and-open-item') {
       const botName = target.getAttribute('data-bot') || ''
+      const environment = target.getAttribute('data-env') || null
       const chatId = target.getAttribute('data-chat') || ''
       const num = Number.parseInt(target.getAttribute('data-node') || '', 10)
       const allPool = [
@@ -2447,7 +2490,7 @@
       ]
       const node = allPool.find((n) => n.number === num)
       const replyText = node ? buildDecisionReplyText(node) : ''
-      await openItemInOrca(botName, chatId, num, replyText)
+      await openItemInOrca(botName, chatId, num, replyText, { environment })
       return
     }
 
@@ -2481,10 +2524,11 @@
 
     if (action === 'open-active-chat') {
       const botName = target.getAttribute('data-bot') || ''
+      const environment = target.getAttribute('data-env') || null
       const workspaceId = target.getAttribute('data-workspace') || ''
       const sessionId = target.getAttribute('data-session') || ''
       const terminalId = target.getAttribute('data-terminal') || ''
-      await openItemInOrca(botName, sessionId, null, null, { workspaceId, terminalId })
+      await openItemInOrca(botName, sessionId, null, null, { workspaceId, terminalId, environment })
       return
     }
 
@@ -2716,6 +2760,13 @@
     const target = ev.target
     if (!target || !target.getAttribute) return
     const action = target.getAttribute('data-action')
+    if (action === 'dag-select-host') {
+      state.selectedHost = target.value || 'all'
+      state.selectedBot = 'all'
+      state.selectedNodeNum = null
+      void refreshDag(true)
+      return
+    }
     if (action === 'dag-select-bot') {
       state.selectedBot = target.value
       state.selectedNodeNum = null

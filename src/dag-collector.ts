@@ -1,6 +1,7 @@
 import type {
   DagBotSummary,
   DagGetInput,
+  DagHostInfo,
   DagItemComment,
   DagSnapshot,
   WorkerStats
@@ -24,22 +25,80 @@ export type DagCliRunner = (
 
 const BOT_LIST_CACHE_TTL_MS = 30_000
 const WORK_LIST_CACHE_TTL_MS = 10_000
-const CLI_TIMEOUT_MS = 5000
-const ITEM_SHOW_TIMEOUT_MS = 4000
+const HOST_LIST_CACHE_TTL_MS = 60_000
+const UNREACHABLE_ENV_BACKOFF_MS = 30_000
+const LOCAL_CLI_TIMEOUT_MS = 6_000
+const REMOTE_CLI_TIMEOUT_MS = 12_000
+const LOCAL_ITEM_SHOW_TIMEOUT_MS = 4_500
+const REMOTE_ITEM_SHOW_TIMEOUT_MS = 8_000
+const HOST_LIST_TIMEOUT_MS = 3_500
 const ITEM_SHOW_CONCURRENCY = 6
 const MAX_ITEM_PAGES = 3
+const MAX_PAIRED_ENVIRONMENTS = 8
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g
+const SAFE_ENV_SELECTOR_RE = /^(?![-\s])(?!local$)[^\p{Cc}\p{Zl}\p{Zp}'"`\\]{1,128}(?<!\s)$/iu
+const UNREACHABLE_ERR_RE =
+  /unreachable|unavailable|not reachable|time[d ]?[ -]?out|offline|disconnected|ECONN|EHOST|ENET|ETIMEDOUT/i
 
-interface BotListEntry {
+export interface PairedEnvironmentRef {
+  /** CLI `--environment` selector (name or id). */
+  id: string
+  /** Friendly host display label. */
+  label: string
+  /** Optional hostId (`runtime:<id>`) when known from `worktree ps` or `host list`. */
+  hostId?: string | null
+}
+
+export interface BotListEntry {
+  /** Display & selection key (equals `rawName`, or `${rawName} (${hostLabel})` if duplicated across hosts). */
   name: string
+  /** Exact bot name on its owning Orca host, passed to `--bot`. */
+  rawName: string
+  /** Bot UUID when reported by `orca bot list`. */
+  botId?: string | null
+  /** CLI `--environment` selector when this bot lives on a paired server; null for local. */
+  environment: string | null
+  /** Friendly host display name when remote (e.g. `'egg的Mac mini'`), or null for local. */
+  hostLabel: string | null
   self?: boolean
 }
 
-let botListCache: {
-  bin: string
-  expiresAt: number
+export interface QueryBotListOptions {
+  environmentSetting?: string
+  pairedEnvironments?: readonly PairedEnvironmentRef[]
+}
+
+interface BotListDiscoveryResult {
   bots: BotListEntry[]
-} | null = null
+  unreachableHosts: Array<{ id: string; label: string }>
+}
+
+interface RawBotListRow {
+  id?: string | null
+  name?: string | null
+  self?: boolean
+  server?: {
+    name?: string | null
+    on?: string | null
+    id?: string | null
+  } | null
+}
+
+const botListCache = new Map<
+  string,
+  {
+    expiresAt: number
+    data: BotListDiscoveryResult
+  }
+>()
+
+const hostPairedCache = new Map<
+  string,
+  {
+    expiresAt: number
+    envs: PairedEnvironmentRef[]
+  }
+>()
 
 const workListCache = new Map<
   string,
@@ -49,13 +108,55 @@ const workListCache = new Map<
   }
 >()
 
+const unreachableEnvUntil = new Map<string, number>()
+
 const itemCommentsCache = new Map<string, DagItemComment[]>()
 const MAX_COMMENTS_CACHE_ENTRIES = 400
 
 export function clearDagCaches(): void {
-  botListCache = null
+  botListCache.clear()
+  hostPairedCache.clear()
   workListCache.clear()
+  unreachableEnvUntil.clear()
   itemCommentsCache.clear()
+}
+
+export function isValidEnvironmentSelector(raw: string | null | undefined): raw is string {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  return SAFE_ENV_SELECTOR_RE.test(trimmed)
+}
+
+export function normalizeEnvironmentSelector(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'local') return null
+  return SAFE_ENV_SELECTOR_RE.test(trimmed) ? trimmed : null
+}
+
+export function withEnvironmentArgs(
+  args: readonly string[],
+  environment?: string | null
+): string[] {
+  const envSel = normalizeEnvironmentSelector(environment)
+  if (!envSel) return [...args]
+  if (args.includes('--environment')) return [...args]
+  const out = [...args]
+  const jsonIdx = out.lastIndexOf('--json')
+  if (jsonIdx >= 0) {
+    out.splice(jsonIdx, 0, '--environment', envSel)
+  } else {
+    out.push('--environment', envSel)
+  }
+  return out
+}
+
+export function extractEnvironmentFromSelector(selector: string | null | undefined): string | null {
+  if (typeof selector !== 'string') return null
+  const m = /^--environment\s+(.+)$/i.exec(selector.trim())
+  if (!m) return null
+  return normalizeEnvironmentSelector(m[1])
 }
 
 export function parseJsonSafe(raw: string): Record<string, unknown> | null {
@@ -85,23 +186,66 @@ export function parseJsonSafe(raw: string): Record<string, unknown> | null {
   }
 }
 
+function isEnvironmentInBackoff(environment: string | null | undefined, force = false): boolean {
+  if (force) return false
+  const envSel = normalizeEnvironmentSelector(environment)
+  if (!envSel) return false
+  const until = unreachableEnvUntil.get(envSel)
+  if (!until) return false
+  if (until <= Date.now()) {
+    unreachableEnvUntil.delete(envSel)
+    return false
+  }
+  return true
+}
+
+function markEnvironmentUnreachable(environment: string | null | undefined): void {
+  const envSel = normalizeEnvironmentSelector(environment)
+  if (!envSel) return
+  unreachableEnvUntil.set(envSel, Date.now() + UNREACHABLE_ENV_BACKOFF_MS)
+}
+
+function clearEnvironmentUnreachable(environment: string | null | undefined): void {
+  const envSel = normalizeEnvironmentSelector(environment)
+  if (!envSel) return
+  unreachableEnvUntil.delete(envSel)
+}
+
 async function runJson(
   orcaBin: string,
   args: string[],
   env: NodeJS.ProcessEnv,
   runner: DagCliRunner,
-  timeout = CLI_TIMEOUT_MS
+  timeout = LOCAL_CLI_TIMEOUT_MS,
+  environment?: string | null
 ): Promise<Record<string, unknown> | null> {
+  const envSel = normalizeEnvironmentSelector(environment)
+  const finalArgs = withEnvironmentArgs(args, envSel)
   try {
-    const { stdout } = await runner(orcaBin, args, {
+    const { stdout } = await runner(orcaBin, finalArgs, {
       timeout,
       maxBuffer: 8 * 1024 * 1024,
       env
     })
     const parsed = parseJsonSafe(stdout)
-    if (!parsed || parsed.ok === false) return null
+    if (!parsed) return null
+    if (parsed.ok === false) {
+      const errObj = parsed.error as { code?: string; message?: string } | undefined
+      const errText = `${errObj?.code ?? ''} ${errObj?.message ?? ''}`
+      if (envSel && UNREACHABLE_ERR_RE.test(errText)) {
+        markEnvironmentUnreachable(envSel)
+      }
+      return null
+    }
+    if (envSel) clearEnvironmentUnreachable(envSel)
     return parsed
-  } catch {
+  } catch (err) {
+    if (envSel) {
+      const e = err as Error & { killed?: boolean; signal?: string | null }
+      if (e?.killed || e?.signal || UNREACHABLE_ERR_RE.test(e?.message || '')) {
+        markEnvironmentUnreachable(envSel)
+      }
+    }
     return null
   }
 }
@@ -123,29 +267,348 @@ async function mapBatched<T, R>(
   return results
 }
 
-export async function queryBotList(
+/**
+ * Reads paired Orca servers from `orca host list --json` (local pairing store, fast).
+ * Only picks paired-server entries (`--environment <selector>`); ignores SSH targets (`--host ssh:...`).
+ */
+export async function queryHostPairedEnvironments(
   orcaBin: string,
   env: NodeJS.ProcessEnv,
   runner: DagCliRunner,
   force = false
-): Promise<BotListEntry[]> {
-  if (!force && botListCache && botListCache.bin === orcaBin && botListCache.expiresAt > Date.now()) {
-    return botListCache.bots
+): Promise<PairedEnvironmentRef[]> {
+  const cached = !force ? hostPairedCache.get(orcaBin) : undefined
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.envs
   }
-  const parsed = await runJson(orcaBin, ['bot', 'list', '--json'], env, runner)
-  const result = parsed?.result as { bots?: Array<{ name?: string; self?: boolean }> } | undefined
-  const rawBots = Array.isArray(result?.bots) ? result.bots : []
-  const bots: BotListEntry[] = []
+  const parsed = await runJson(orcaBin, ['host', 'list', '--json'], env, runner, HOST_LIST_TIMEOUT_MS)
+  const result = parsed?.result as
+    | {
+        hosts?: Array<{
+          kind?: string | null
+          id?: string | null
+          name?: string | null
+          machineName?: string | null
+          selector?: string | null
+        }>
+      }
+    | undefined
+  const rawHosts = Array.isArray(result?.hosts) ? result.hosts : []
+  const out: PairedEnvironmentRef[] = []
   const seen = new Set<string>()
-  for (const b of rawBots) {
-    const name = typeof b?.name === 'string' ? b.name.trim() : ''
-    if (!name || seen.has(name)) continue
-    seen.add(name)
-    bots.push({ name, self: Boolean(b.self) })
+  for (const h of rawHosts) {
+    if (!h || typeof h !== 'object') continue
+    const fromSelector = extractEnvironmentFromSelector(h.selector)
+    const kind = (h.kind || '').trim().toLowerCase()
+    const isPairedKind =
+      kind === 'paired' ||
+      kind === 'paired-server' ||
+      kind === 'server' ||
+      kind === 'remote' ||
+      kind === 'environment'
+    const fallbackSel = isPairedKind
+      ? normalizeEnvironmentSelector(h.name || h.id)
+      : null
+    const envSel = fromSelector || fallbackSel
+    if (!envSel || seen.has(envSel)) continue
+    seen.add(envSel)
+    const label = (h.machineName || h.name || envSel).trim() || envSel
+    const hostId =
+      typeof h.id === 'string' && h.id.trim()
+        ? h.id.startsWith('runtime:')
+          ? h.id.trim()
+          : `runtime:${h.id.trim()}`
+        : null
+    out.push({ id: envSel, label, hostId })
   }
+  if (parsed) {
+    hostPairedCache.set(orcaBin, {
+      expiresAt: Date.now() + HOST_LIST_CACHE_TTL_MS,
+      envs: out
+    })
+  }
+  return out
+}
+
+function finalizeDiscoveredBots(
+  rawEntries: Array<{
+    rawName: string
+    botId: string | null
+    environment: string | null
+    hostLabel: string | null
+    self: boolean
+  }>
+): BotListEntry[] {
+  // 1) Deduplicate by UUID `botId` first (if the same Orca is paired to itself, prefer local over remote)
+  const byId = new Map<
+    string,
+    {
+      rawName: string
+      botId: string | null
+      environment: string | null
+      hostLabel: string | null
+      self: boolean
+    }
+  >()
+  const noId: typeof rawEntries = []
+  for (const entry of rawEntries) {
+    if (entry.botId) {
+      const prev = byId.get(entry.botId)
+      if (!prev || (prev.environment !== null && entry.environment === null)) {
+        byId.set(entry.botId, entry)
+      }
+    } else {
+      noId.push(entry)
+    }
+  }
+
+  // 2) Deduplicate by (environment || 'local') + lowercase rawName
+  const unique: typeof rawEntries = []
+  const seenEnvName = new Set<string>()
+  for (const entry of [...byId.values(), ...noId]) {
+    const key = `${entry.environment ?? 'local'}::${entry.rawName.toLowerCase()}`
+    if (seenEnvName.has(key)) continue
+    seenEnvName.add(key)
+    unique.push(entry)
+  }
+
+  // 3) Detect cross-host duplicate names; only disambiguate when two hosts share the exact same bot name
+  const nameCounts = new Map<string, number>()
+  for (const entry of unique) {
+    const k = entry.rawName.toLowerCase()
+    nameCounts.set(k, (nameCounts.get(k) ?? 0) + 1)
+  }
+
+  return unique.map((entry) => {
+    const hasCollision = (nameCounts.get(entry.rawName.toLowerCase()) ?? 0) > 1
+    const suffix = entry.hostLabel || entry.environment
+    const displayName =
+      hasCollision && entry.environment && suffix
+        ? `${entry.rawName} (${suffix})`
+        : entry.rawName
+    return {
+      name: displayName,
+      rawName: entry.rawName,
+      botId: entry.botId,
+      environment: entry.environment,
+      hostLabel: entry.hostLabel,
+      self: entry.self
+    }
+  })
+}
+
+async function discoverBotsWithMeta(
+  orcaBin: string,
+  env: NodeJS.ProcessEnv,
+  runner: DagCliRunner,
+  force = false,
+  options: QueryBotListOptions = {}
+): Promise<BotListDiscoveryResult> {
+  const envSetting = (options.environmentSetting || '').trim()
+  const pairedHintKey = (options.pairedEnvironments || [])
+    .map((e) => e.id)
+    .sort()
+    .join(',')
+  const cacheKey = `${orcaBin}::${envSetting}::${pairedHintKey}`
+  const cached = !force ? botListCache.get(cacheKey) : undefined
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data
+  }
+
+  const rawCollected: Array<{
+    rawName: string
+    botId: string | null
+    environment: string | null
+    hostLabel: string | null
+    self: boolean
+  }> = []
+  const unreachableHosts: Array<{ id: string; label: string }> = []
+  const unreachableNames = new Set<string>()
+
+  const explicitTargets = envSetting
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  if (explicitTargets.length > 0) {
+    // Explicit setting mode: query only the configured environment target(s)
+    await Promise.all(
+      explicitTargets.slice(0, MAX_PAIRED_ENVIRONMENTS).map(async (target) => {
+        const isLocal = target.toLowerCase() === 'local'
+        const envSel = isLocal ? null : normalizeEnvironmentSelector(target)
+        if (!isLocal && !envSel) return
+        if (envSel && isEnvironmentInBackoff(envSel, force)) {
+          unreachableHosts.push({ id: envSel, label: envSel })
+          return
+        }
+        const parsed = await runJson(
+          orcaBin,
+          ['bot', 'list', '--json'],
+          env,
+          runner,
+          envSel ? REMOTE_CLI_TIMEOUT_MS : LOCAL_CLI_TIMEOUT_MS,
+          envSel
+        )
+        if (!parsed && envSel) {
+          unreachableHosts.push({ id: envSel, label: envSel })
+          return
+        }
+        const result = parsed?.result as { bots?: RawBotListRow[] } | undefined
+        const rows = Array.isArray(result?.bots) ? result.bots : []
+        for (const b of rows) {
+          const rawName = typeof b?.name === 'string' ? b.name.trim() : ''
+          if (!rawName) continue
+          // When explicitly targeting a remote server, ignore bots that belong to a further nested server
+          if (envSel && b.server) continue
+          const nestedEnv = !envSel && b.server ? normalizeEnvironmentSelector(b.server.on || b.server.name) : null
+          const botEnv = envSel ?? nestedEnv
+          const hostLabel = botEnv
+            ? (b.server?.name || botEnv).trim()
+            : null
+          rawCollected.push({
+            rawName,
+            botId: typeof b?.id === 'string' && b.id.trim() ? b.id.trim() : null,
+            environment: botEnv,
+            hostLabel,
+            self: Boolean(b.self)
+          })
+        }
+      })
+    )
+  } else {
+    // Auto-discovery mode:
+    // 1) Root `orca bot list --json` returns local bots AND paired servers' bots (`server: { name, on }`)
+    const [rootParsed, hostPaired] = await Promise.all([
+      runJson(orcaBin, ['bot', 'list', '--json'], env, runner, REMOTE_CLI_TIMEOUT_MS),
+      queryHostPairedEnvironments(orcaBin, env, runner, force).catch(() => [] as PairedEnvironmentRef[])
+    ])
+
+    const rootResult = rootParsed?.result as
+      | {
+          bots?: RawBotListRow[]
+          unreachable?: Array<{ name?: string | null; on?: string | null; id?: string | null }>
+        }
+      | undefined
+    const rootBots = Array.isArray(rootResult?.bots) ? rootResult.bots : []
+    const rootEnvsWithBots = new Set<string>()
+
+    for (const b of rootBots) {
+      const rawName = typeof b?.name === 'string' ? b.name.trim() : ''
+      if (!rawName) continue
+      const serverEnv = b?.server
+        ? normalizeEnvironmentSelector(b.server.on || b.server.name || b.server.id)
+        : null
+      const hostLabel = serverEnv
+        ? ((b.server?.name || serverEnv) ?? '').trim() || serverEnv
+        : null
+      if (serverEnv) rootEnvsWithBots.add(serverEnv)
+      rawCollected.push({
+        rawName,
+        botId: typeof b?.id === 'string' && b.id.trim() ? b.id.trim() : null,
+        environment: serverEnv,
+        hostLabel,
+        self: Boolean(b.self)
+      })
+    }
+
+    if (Array.isArray(rootResult?.unreachable)) {
+      for (const u of rootResult.unreachable) {
+        const label = (u?.name || u?.on || u?.id || '').trim()
+        const id = normalizeEnvironmentSelector(u?.on || u?.name || u?.id) || label
+        if (label) {
+          unreachableNames.add(label.toLowerCase())
+          unreachableNames.add(id.toLowerCase())
+          unreachableHosts.push({ id, label })
+        }
+      }
+    }
+
+    // 2) Probe any paired environment from `host list` / `environment list` / `worktree ps` that was NOT
+    //    already populated by root `bot list` (covers older Orca builds or servers omitted from root fanout)
+    const extraPaired = new Map<string, PairedEnvironmentRef>()
+    for (const ref of [...(options.pairedEnvironments || []), ...hostPaired]) {
+      const sel = normalizeEnvironmentSelector(ref?.id)
+      if (!sel) continue
+      if (rootEnvsWithBots.has(sel)) continue
+      if (
+        unreachableNames.has(sel.toLowerCase()) ||
+        unreachableNames.has((ref.label || '').toLowerCase())
+      ) {
+        continue
+      }
+      if (!extraPaired.has(sel)) {
+        extraPaired.set(sel, { id: sel, label: (ref.label || sel).trim() || sel, hostId: ref.hostId })
+      }
+    }
+
+    const toProbe = [...extraPaired.values()].slice(0, MAX_PAIRED_ENVIRONMENTS)
+    if (toProbe.length > 0) {
+      await Promise.all(
+        toProbe.map(async (target) => {
+          if (isEnvironmentInBackoff(target.id, force)) {
+            unreachableHosts.push({ id: target.id, label: target.label })
+            return
+          }
+          const parsed = await runJson(
+            orcaBin,
+            ['bot', 'list', '--json'],
+            env,
+            runner,
+            REMOTE_CLI_TIMEOUT_MS,
+            target.id
+          )
+          if (!parsed) {
+            unreachableHosts.push({ id: target.id, label: target.label })
+            return
+          }
+          const res = parsed.result as { bots?: RawBotListRow[] } | undefined
+          const rows = Array.isArray(res?.bots) ? res.bots : []
+          for (const b of rows) {
+            const rawName = typeof b?.name === 'string' ? b.name.trim() : ''
+            if (!rawName) continue
+            // Ignore bots that themselves live on another server paired to the remote server
+            if (b.server) continue
+            rawCollected.push({
+              rawName,
+              botId: typeof b?.id === 'string' && b.id.trim() ? b.id.trim() : null,
+              environment: target.id,
+              hostLabel: target.label,
+              self: Boolean(b.self)
+            })
+          }
+        })
+      )
+    }
+  }
+
+  const bots = finalizeDiscoveredBots(rawCollected)
+  const dedupUnreachable: Array<{ id: string; label: string }> = []
+  const seenUnreach = new Set<string>()
+  for (const u of unreachableHosts) {
+    const k = u.id.toLowerCase()
+    if (seenUnreach.has(k)) continue
+    seenUnreach.add(k)
+    dedupUnreachable.push(u)
+  }
+
+  const data: BotListDiscoveryResult = { bots, unreachableHosts: dedupUnreachable }
   if (bots.length > 0) {
-    botListCache = { bin: orcaBin, expiresAt: Date.now() + BOT_LIST_CACHE_TTL_MS, bots }
+    botListCache.set(cacheKey, {
+      expiresAt: Date.now() + BOT_LIST_CACHE_TTL_MS,
+      data
+    })
   }
+  return data
+}
+
+export async function queryBotList(
+  orcaBin: string,
+  env: NodeJS.ProcessEnv,
+  runner: DagCliRunner,
+  force = false,
+  options: QueryBotListOptions = {}
+): Promise<BotListEntry[]> {
+  const { bots } = await discoverBotsWithMeta(orcaBin, env, runner, force, options)
   return bots
 }
 
@@ -153,8 +616,15 @@ export async function queryBotItems(
   orcaBin: string,
   botName: string,
   env: NodeJS.ProcessEnv,
-  runner: DagCliRunner
+  runner: DagCliRunner,
+  environment?: string | null,
+  force = false
 ): Promise<CliBotItemRow[]> {
+  const envSel = normalizeEnvironmentSelector(environment)
+  if (envSel && isEnvironmentInBackoff(envSel, force)) {
+    return []
+  }
+  const timeout = envSel ? REMOTE_CLI_TIMEOUT_MS : LOCAL_CLI_TIMEOUT_MS
   const allItems: CliBotItemRow[] = []
   const seenNumbers = new Set<number>()
   let cursor: string | null = null
@@ -162,7 +632,7 @@ export async function queryBotItems(
   for (let page = 0; page < MAX_ITEM_PAGES; page++) {
     const args = ['bot', 'item', 'list', '--bot', botName, '--all', '--limit', '100', '--json']
     if (cursor) args.push('--cursor', cursor)
-    const parsed = await runJson(orcaBin, args, env, runner)
+    const parsed = await runJson(orcaBin, args, env, runner, timeout, envSel)
     const result = parsed?.result as
       | { items?: CliBotItemRow[]; nextCursor?: string | null }
       | undefined
@@ -192,19 +662,26 @@ export async function queryBotWorks(
   env: NodeJS.ProcessEnv,
   runner: DagCliRunner,
   force = false,
-  timeout = CLI_TIMEOUT_MS
+  timeout?: number,
+  environment?: string | null
 ): Promise<CliBotWorkRow[]> {
-  const cacheKey = `${orcaBin}::${botName}`
+  const envSel = normalizeEnvironmentSelector(environment)
+  const effectiveTimeout = timeout ?? (envSel ? REMOTE_CLI_TIMEOUT_MS : LOCAL_CLI_TIMEOUT_MS)
+  const cacheKey = `${orcaBin}::${envSel ?? 'local'}::${botName}`
   const cached = !force ? workListCache.get(cacheKey) : undefined
   if (cached && cached.expiresAt > Date.now()) {
     return cached.workers
+  }
+  if (envSel && isEnvironmentInBackoff(envSel, force)) {
+    return []
   }
   const parsed = await runJson(
     orcaBin,
     ['bot', 'work', 'list', '--bot', botName, '--json'],
     env,
     runner,
-    timeout
+    effectiveTimeout,
+    envSel
   )
   const result = parsed?.result as { items?: CliBotWorkRow[] } | undefined
   const workers = Array.isArray(result?.items) ? result.items : []
@@ -222,47 +699,66 @@ export async function collectAllBotsWorkerStats(opts: {
   env: NodeJS.ProcessEnv
   runner: DagCliRunner
   botNamesHint?: readonly string[]
+  environmentSetting?: string
+  pairedEnvironments?: readonly PairedEnvironmentRef[]
   force?: boolean
   timeoutMs?: number
 }): Promise<{
   total: WorkerStats
   byBot: Record<string, WorkerStats>
   allWorkers: BotWorkerRecord[]
+  discoveredBots: BotListEntry[]
 }> {
-  const timeout = opts.timeoutMs ?? 3500
-  const botSet = new Set<string>()
-  for (const name of opts.botNamesHint || []) {
-    const trimmed = name.trim()
-    if (trimmed) botSet.add(trimmed)
-  }
+  const force = Boolean(opts.force)
+  const entriesByKey = new Map<string, BotListEntry>()
+  let discoveredBots: BotListEntry[] = []
+
   try {
-    const discovered = await queryBotList(opts.orcaBin, opts.env, opts.runner, Boolean(opts.force))
-    for (const b of discovered) {
-      if (b.name) botSet.add(b.name)
+    discoveredBots = await queryBotList(opts.orcaBin, opts.env, opts.runner, force, {
+      environmentSetting: opts.environmentSetting,
+      pairedEnvironments: opts.pairedEnvironments
+    })
+    for (const b of discoveredBots) {
+      if (b.name) entriesByKey.set(b.name, b)
     }
   } catch {
     // ignore bot list error; use hint names if available
   }
 
-  const botNames = [...botSet]
-  if (botNames.length === 0) {
-    return { total: emptyWorkerStats(), byBot: {}, allWorkers: [] }
+  for (const name of opts.botNamesHint || []) {
+    const trimmed = name.trim()
+    if (trimmed && !entriesByKey.has(trimmed)) {
+      entriesByKey.set(trimmed, {
+        name: trimmed,
+        rawName: trimmed,
+        environment: null,
+        hostLabel: null
+      })
+    }
+  }
+
+  const botEntries = [...entriesByKey.values()]
+  if (botEntries.length === 0) {
+    return { total: emptyWorkerStats(), byBot: {}, allWorkers: [], discoveredBots }
   }
 
   const perBot = await Promise.all(
-    botNames.map(async (botName) => {
+    botEntries.map(async (entry) => {
+      const perTimeout =
+        opts.timeoutMs ?? (entry.environment ? REMOTE_CLI_TIMEOUT_MS : 3500)
       try {
         const workers = await queryBotWorks(
           opts.orcaBin,
-          botName,
+          entry.rawName,
           opts.env,
           opts.runner,
-          Boolean(opts.force),
-          timeout
+          force,
+          perTimeout,
+          entry.environment
         )
-        return { botName, workers, stats: summarizeWorkers(workers) }
+        return { botName: entry.name, workers, stats: summarizeWorkers(workers) }
       } catch {
-        return { botName, workers: [] as CliBotWorkRow[], stats: emptyWorkerStats() }
+        return { botName: entry.name, workers: [] as CliBotWorkRow[], stats: emptyWorkerStats() }
       }
     })
   )
@@ -286,27 +782,33 @@ export async function collectAllBotsWorkerStats(opts: {
       total: totalCount
     },
     byBot,
-    allWorkers
+    allWorkers,
+    discoveredBots
   }
 }
 
 async function fetchItemComments(
   orcaBin: string,
-  botName: string,
+  botKey: string,
   item: CliBotItemRow,
   env: NodeJS.ProcessEnv,
-  runner: DagCliRunner
+  runner: DagCliRunner,
+  environment?: string | null,
+  force = false
 ): Promise<DagItemComment[]> {
-  const cacheKey = `${botName}:${item.number}:${item.lastEventId || ''}`
+  const envSel = normalizeEnvironmentSelector(environment)
+  const cacheKey = `${envSel ?? 'local'}:${botKey}:${item.number}:${item.lastEventId || ''}`
   const cached = itemCommentsCache.get(cacheKey)
   if (cached) return cached
+  if (envSel && isEnvironmentInBackoff(envSel, force)) return []
 
   const parsed = await runJson(
     orcaBin,
     ['bot', 'item', 'show', String(item.number), '--json'],
     env,
     runner,
-    ITEM_SHOW_TIMEOUT_MS
+    envSel ? REMOTE_ITEM_SHOW_TIMEOUT_MS : LOCAL_ITEM_SHOW_TIMEOUT_MS,
+    envSel
   )
   const result = parsed?.result as
     | {
@@ -338,10 +840,51 @@ async function fetchItemComments(
   return comments
 }
 
+function buildHostList(
+  bots: readonly BotListEntry[],
+  unreachableHosts: readonly { id: string; label: string }[]
+): DagHostInfo[] {
+  const byId = new Map<string, DagHostInfo>()
+  for (const b of bots) {
+    const id = b.environment ?? 'local'
+    const isRemote = b.environment !== null
+    const existing = byId.get(id)
+    if (existing) {
+      existing.botCount += 1
+    } else {
+      byId.set(id, {
+        id,
+        label: isRemote ? b.hostLabel || id : '本机',
+        isRemote,
+        reachable: true,
+        botCount: 1
+      })
+    }
+  }
+  for (const u of unreachableHosts) {
+    if (!byId.has(u.id)) {
+      byId.set(u.id, {
+        id: u.id,
+        label: u.label || u.id,
+        isRemote: true,
+        reachable: false,
+        botCount: 0
+      })
+    }
+  }
+  const hosts = [...byId.values()]
+  hosts.sort((a, b) => {
+    if (a.isRemote !== b.isRemote) return a.isRemote ? 1 : -1
+    return a.label.localeCompare(b.label)
+  })
+  return hosts
+}
+
 export interface CollectedDagResult {
   dag: DagSnapshot
   globalDag: DagSnapshot
   allWorkers: BotWorkerRecord[]
+  discoveredBots: BotListEntry[]
 }
 
 export async function collectDagSnapshotWithWorkers(opts: {
@@ -349,40 +892,100 @@ export async function collectDagSnapshotWithWorkers(opts: {
   env: NodeJS.ProcessEnv
   runner: DagCliRunner
   activeBotName: string | null
+  activeBotEnvironment?: string | null
+  environmentSetting?: string
+  pairedEnvironments?: readonly PairedEnvironmentRef[]
   input?: DagGetInput
 }): Promise<CollectedDagResult> {
   const force = Boolean(opts.input?.force)
-  const discoveredBots = await queryBotList(opts.orcaBin, opts.env, opts.runner, force)
+  const { bots: discovered, unreachableHosts } = await discoverBotsWithMeta(
+    opts.orcaBin,
+    opts.env,
+    opts.runner,
+    force,
+    {
+      environmentSetting: opts.environmentSetting,
+      pairedEnvironments: opts.pairedEnvironments
+    }
+  )
 
-  const botNames: string[] = discoveredBots.map((b) => b.name)
-  if (opts.activeBotName && !botNames.includes(opts.activeBotName)) {
-    botNames.unshift(opts.activeBotName)
+  const botEntries: BotListEntry[] = [...discovered]
+  if (
+    opts.activeBotName &&
+    !botEntries.some(
+      (b) => b.name === opts.activeBotName || b.rawName === opts.activeBotName
+    )
+  ) {
+    const activeEnv = normalizeEnvironmentSelector(opts.activeBotEnvironment)
+    const matchedPaired = activeEnv
+      ? opts.pairedEnvironments?.find((p) => p.id === activeEnv)
+      : undefined
+    botEntries.unshift({
+      name: opts.activeBotName,
+      rawName: opts.activeBotName,
+      environment: activeEnv,
+      hostLabel: activeEnv ? matchedPaired?.label || activeEnv : null
+    })
   }
 
-  if (botNames.length === 0) {
+  const hosts = buildHostList(botEntries, unreachableHosts)
+  const unreachableNote =
+    unreachableHosts.length > 0
+      ? `部分配对主机暂不可达：${unreachableHosts.map((u) => u.label).join('、')}`
+      : null
+
+  if (botEntries.length === 0) {
     const empty = buildDagSnapshot({
       selectedBot: opts.input?.botName || 'all',
+      selectedHost: 'all',
       activeBotName: opts.activeBotName,
+      hosts,
       bots: [],
       items: [],
       workers: [],
-      note: '未发现可用的 Orca Bot（请确认 orca CLI 可访问）'
+      note:
+        unreachableNote ||
+        '未发现可用的 Orca Bot（请确认 orca CLI 可访问，或配对主机已在线）'
     })
-    return { dag: empty, globalDag: empty, allWorkers: [] }
+    return { dag: empty, globalDag: empty, allWorkers: [], discoveredBots: [] }
   }
 
-  // Fetch item lists & work lists for all bots in parallel (typically 1-5 bots, ~300ms total)
+  // Fetch item lists & work lists for all bots in parallel, routing each bot to its owning host (`--environment`)
   const perBotData = await Promise.all(
-    botNames.map(async (botName) => {
-      const [items, workers] = await Promise.all([
-        queryBotItems(opts.orcaBin, botName, opts.env, opts.runner).catch(() => []),
-        queryBotWorks(opts.orcaBin, botName, opts.env, opts.runner, force).catch(() => [])
+    botEntries.map(async (entry) => {
+      const [rawItems, workers] = await Promise.all([
+        queryBotItems(
+          opts.orcaBin,
+          entry.rawName,
+          opts.env,
+          opts.runner,
+          entry.environment,
+          force
+        ).catch(() => [] as CliBotItemRow[]),
+        queryBotWorks(
+          opts.orcaBin,
+          entry.rawName,
+          opts.env,
+          opts.runner,
+          force,
+          undefined,
+          entry.environment
+        ).catch(() => [] as CliBotWorkRow[])
       ])
-      return { botName, items, workers }
+      const items: CliBotItemRow[] = rawItems.map((it) => ({
+        ...it,
+        owner: {
+          ...(it.owner || {}),
+          name: entry.name
+        },
+        _environment: entry.environment,
+        _hostLabel: entry.hostLabel
+      }))
+      return { entry, botName: entry.name, items, workers }
     })
   )
 
-  const botSummaries: DagBotSummary[] = perBotData.map(({ botName, items, workers }) => {
+  const allBotSummaries: DagBotSummary[] = perBotData.map(({ entry, botName, items, workers }) => {
     let openCount = 0
     let doneCount = 0
     let workingCount = 0
@@ -400,6 +1003,10 @@ export async function collectDagSnapshotWithWorkers(opts: {
     const wStats = summarizeWorkers(workers)
     return {
       name: botName,
+      ...(entry.rawName !== botName ? { rawName: entry.rawName } : {}),
+      ...(entry.botId ? { botId: entry.botId } : {}),
+      ...(entry.environment ? { environment: entry.environment } : {}),
+      ...(entry.hostLabel ? { hostLabel: entry.hostLabel } : {}),
       openCount,
       doneCount,
       workingCount,
@@ -411,19 +1018,41 @@ export async function collectDagSnapshotWithWorkers(opts: {
     }
   })
 
+  // Optional host filter (`input.environment`: 'all' | 'local' | '<paired-selector>')
+  const requestedHostRaw =
+    typeof opts.input?.environment === 'string' ? opts.input.environment.trim() : ''
+  let selectedHost = 'all'
+  if (
+    requestedHostRaw &&
+    requestedHostRaw !== 'all' &&
+    hosts.some((h) => h.id === requestedHostRaw)
+  ) {
+    selectedHost = requestedHostRaw
+  }
+
+  const hostFilteredData =
+    selectedHost === 'all'
+      ? perBotData
+      : perBotData.filter((g) => (g.entry.environment ?? 'local') === selectedHost)
+  const hostFilteredSummaries =
+    selectedHost === 'all'
+      ? allBotSummaries
+      : allBotSummaries.filter((b) => (b.environment ?? 'local') === selectedHost)
+  const hostFilteredBotNames = hostFilteredData.map((g) => g.botName)
+
   // Determine selectedBot cleanly: default to 'all' (全部 Bot) so panel aligns 1:1 with bottom status bar
   const requested = typeof opts.input?.botName === 'string' ? opts.input.botName.trim() : ''
   let selectedBot = 'all'
   if (requested === 'all') {
     selectedBot = 'all'
-  } else if (requested && botNames.includes(requested)) {
+  } else if (requested && hostFilteredBotNames.includes(requested)) {
     selectedBot = requested
   }
 
   const chosenGroups =
     selectedBot === 'all'
-      ? perBotData
-      : perBotData.filter((g) => g.botName === selectedBot)
+      ? hostFilteredData
+      : hostFilteredData.filter((g) => g.botName === selectedBot)
 
   const combinedItems: CliBotItemRow[] = []
   const combinedWorkers: CliBotWorkRow[] = []
@@ -443,17 +1072,21 @@ export async function collectDagSnapshotWithWorkers(opts: {
       ownerName,
       item,
       opts.env,
-      opts.runner
+      opts.runner,
+      item._environment,
+      force
     ).catch(() => [])
   })
 
   const dag = buildDagSnapshot({
     selectedBot,
+    selectedHost,
     activeBotName: opts.activeBotName,
-    bots: botSummaries,
+    hosts,
+    bots: hostFilteredSummaries,
     items: combinedItems,
     workers: combinedWorkers,
-    note: null
+    note: unreachableNote
   })
 
   const allWorkers: BotWorkerRecord[] = []
@@ -468,15 +1101,17 @@ export async function collectDagSnapshotWithWorkers(opts: {
   }
 
   const globalDag =
-    selectedBot === 'all'
+    selectedBot === 'all' && selectedHost === 'all'
       ? dag
       : buildDagSnapshot({
           selectedBot: 'all',
+          selectedHost: 'all',
           activeBotName: opts.activeBotName,
-          bots: botSummaries,
+          hosts,
+          bots: allBotSummaries,
           items: allItems,
           workers: allRawWorkers,
-          note: null
+          note: unreachableNote
         })
 
   const globalNeedsYouItems = globalDag.nodes.filter((n) => n.dagStatus === 'needs_you')
@@ -485,7 +1120,7 @@ export async function collectDagSnapshotWithWorkers(opts: {
   globalDag.globalNeedsYouItems = globalNeedsYouItems
   globalDag.stats.globalNeedsYou = globalNeedsYouItems.length
 
-  return { dag, globalDag, allWorkers }
+  return { dag, globalDag, allWorkers, discoveredBots: botEntries }
 }
 
 export async function collectDagSnapshot(opts: {
@@ -493,6 +1128,9 @@ export async function collectDagSnapshot(opts: {
   env: NodeJS.ProcessEnv
   runner: DagCliRunner
   activeBotName: string | null
+  activeBotEnvironment?: string | null
+  environmentSetting?: string
+  pairedEnvironments?: readonly PairedEnvironmentRef[]
   input?: DagGetInput
 }): Promise<DagSnapshot> {
   const { dag } = await collectDagSnapshotWithWorkers(opts)
@@ -504,14 +1142,20 @@ export async function collectStatusBarData(opts: {
   env: NodeJS.ProcessEnv
   runner: DagCliRunner
   activeBotName: string | null
+  activeBotEnvironment?: string | null
+  environmentSetting?: string
+  pairedEnvironments?: readonly PairedEnvironmentRef[]
   force?: boolean
-}): Promise<{ dag: DagSnapshot; allWorkers: BotWorkerRecord[] }> {
-  const { globalDag, allWorkers } = await collectDagSnapshotWithWorkers({
+}): Promise<{ dag: DagSnapshot; allWorkers: BotWorkerRecord[]; discoveredBots: BotListEntry[] }> {
+  const { globalDag, allWorkers, discoveredBots } = await collectDagSnapshotWithWorkers({
     orcaBin: opts.orcaBin,
     env: opts.env,
     runner: opts.runner,
     activeBotName: opts.activeBotName,
+    activeBotEnvironment: opts.activeBotEnvironment,
+    environmentSetting: opts.environmentSetting,
+    pairedEnvironments: opts.pairedEnvironments,
     input: { botName: 'all', force: Boolean(opts.force) }
   })
-  return { dag: globalDag, allWorkers }
+  return { dag: globalDag, allWorkers, discoveredBots }
 }

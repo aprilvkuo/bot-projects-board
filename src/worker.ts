@@ -23,6 +23,7 @@ import type {
   BotGroup,
   ChatStats,
   DagGetInput,
+  DagHostInfo,
   DagNode,
   DagOpenItemInput,
   DagOpenItemOutput,
@@ -55,7 +56,13 @@ import {
   collectAllBotsWorkerStats,
   collectDagSnapshotWithWorkers,
   collectStatusBarData,
-  parseJsonSafe
+  extractEnvironmentFromSelector,
+  normalizeEnvironmentSelector,
+  parseJsonSafe,
+  queryHostPairedEnvironments,
+  withEnvironmentArgs,
+  type BotListEntry,
+  type PairedEnvironmentRef
 } from './dag-collector'
 import {
   buildDegradedStatusBarPayload,
@@ -113,6 +120,8 @@ export interface CliWorktreeRow {
   botHome?: boolean | null
   status?: string | null
   hostId?: string | null
+  environment?: string | null
+  hostLabel?: string | null
   unread?: boolean
   lastActivityAt?: number | null
   agents?: CliAgentRow[] | null
@@ -231,12 +240,13 @@ const EXTERNAL_CACHE_TTL_MS = 30_000
 const SAVED_ENVS_CACHE_TTL_MS = 60_000
 const SAVED_ENVS_TIMEOUT_MS = 3500
 const WORKTREE_PS_TIMEOUT_MS = 5000
+const REMOTE_WORKTREE_PS_TIMEOUT_MS = 10_000
 const HOST_RPC_TIMEOUT_MS = 3000
 const DEFAULT_BOOTSTRAP_WAIT_MS = 1500
 const MAX_SESSION_TEXT_CHARS = 400
 const MAX_POST_PAYLOAD_BYTES = 220 * 1024
 const MAX_RESPONSE_PAYLOAD_BYTES = 850 * 1024
-const WORKER_STATS_TIMEOUT_MS = 3500
+const WORKER_STATS_TIMEOUT_MS = 10_000
 
 /**
  * Deeply normalizes any JS value into a strict JSON-compatible value that satisfies
@@ -305,7 +315,7 @@ let externalCache: {
 let savedEnvsCache: {
   bin: string
   expiresAt: number
-  envs: { id: string; label: string }[]
+  envs: PairedEnvironmentRef[]
 } | null = null
 
 export function clearWorkerCaches(): void {
@@ -1098,12 +1108,17 @@ export function buildSnapshotFromCliRows(
 
     if (id) botNameByHomeId.set(id, botName)
     const existing = botsByName.get(botName)
+    const rowEnv = normalizeEnvironmentSelector(row.environment)
+    const rowHostLabel =
+      (typeof row.hostLabel === 'string' && row.hostLabel.trim()) || rowEnv || null
     if (!existing) {
       botsByName.set(botName, {
         name: botName,
         workspaceId: id,
         path: path || null,
         hostId: row.hostId || hostRow?.hostId || 'local',
+        ...(rowEnv ? { environment: rowEnv } : {}),
+        ...(rowHostLabel ? { hostLabel: rowHostLabel } : {}),
         status,
         lastActivityAt,
         projects: [],
@@ -1112,8 +1127,12 @@ export function buildSnapshotFromCliRows(
         workerStats: emptyWorkerStats(),
         config: configsByBot[botName] ?? null
       })
-    } else if (homeSessions.length > 0) {
-      existing.homeSessions = sortSessions([...existing.homeSessions, ...homeSessions])
+    } else {
+      if (rowEnv && !existing.environment) existing.environment = rowEnv
+      if (rowHostLabel && !existing.hostLabel) existing.hostLabel = rowHostLabel
+      if (homeSessions.length > 0) {
+        existing.homeSessions = sortSessions([...existing.homeSessions, ...homeSessions])
+      }
     }
   }
 
@@ -1163,6 +1182,9 @@ export function buildSnapshotFromCliRows(
     }
 
     if (ownerBot) {
+      const rowEnv = normalizeEnvironmentSelector(row.environment)
+      const rowHostLabel =
+        (typeof row.hostLabel === 'string' && row.hostLabel.trim()) || rowEnv || null
       let group = botsByName.get(ownerBot)
       if (!group) {
         group = {
@@ -1170,6 +1192,8 @@ export function buildSnapshotFromCliRows(
           workspaceId: parentKey,
           path: null,
           hostId: item.hostId,
+          ...(rowEnv ? { environment: rowEnv } : {}),
+          ...(rowHostLabel ? { hostLabel: rowHostLabel } : {}),
           status: 'unknown',
           lastActivityAt: item.lastActivityAt,
           projects: [],
@@ -2507,38 +2531,80 @@ async function listSavedEnvironments(
   bin: string,
   env: NodeJS.ProcessEnv,
   runner: CliRunner
-): Promise<{ id: string; label: string }[]> {
-  if (runner === execFileAsync && savedEnvsCache && savedEnvsCache.bin === bin && Date.now() < savedEnvsCache.expiresAt) {
+): Promise<PairedEnvironmentRef[]> {
+  if (
+    runner === execFileAsync &&
+    savedEnvsCache &&
+    savedEnvsCache.bin === bin &&
+    Date.now() < savedEnvsCache.expiresAt
+  ) {
     return savedEnvsCache.envs
   }
-  try {
-    const { stdout } = await runner(bin, ['environment', 'list', '--json'], {
+
+  const out: PairedEnvironmentRef[] = []
+  const byId = new Map<string, PairedEnvironmentRef>()
+  const addRef = (ref: PairedEnvironmentRef) => {
+    const sel = normalizeEnvironmentSelector(ref.id)
+    if (!sel) return
+    const existing = byId.get(sel)
+    if (existing) {
+      if (!existing.hostId && ref.hostId) existing.hostId = ref.hostId
+      if (existing.label === existing.id && ref.label && ref.label !== sel) {
+        existing.label = ref.label
+      }
+      return
+    }
+    const clean: PairedEnvironmentRef = {
+      id: sel,
+      label: (ref.label || sel).trim() || sel,
+      hostId: ref.hostId ?? null
+    }
+    byId.set(sel, clean)
+    out.push(clean)
+  }
+
+  const [envListRes, hostListRes] = await Promise.all([
+    runner(bin, ['environment', 'list', '--json'], {
       timeout: SAVED_ENVS_TIMEOUT_MS,
       maxBuffer: 2 * 1024 * 1024,
       env,
       killSignal: 'SIGKILL'
     })
-    const parsed = parseJsonSafe(stdout) as {
-      ok?: boolean
-      result?: { environments?: SavedEnvironmentRow[] }
-    } | null
-    const list = Array.isArray(parsed?.result?.environments) ? parsed.result.environments : []
-    const out: { id: string; label: string }[] = []
-    const seen = new Set<string>()
-    for (const item of list) {
-      const selector = (item.name || item.id || item.environmentId || '').trim()
-      if (!selector || selector === 'local' || seen.has(selector)) continue
-      seen.add(selector)
-      const label = (item.displayName || item.name || item.id || selector).trim()
-      out.push({ id: selector, label })
-    }
-    if (runner === execFileAsync) {
-      savedEnvsCache = { bin, expiresAt: Date.now() + SAVED_ENVS_CACHE_TTL_MS, envs: out }
-    }
-    return out
-  } catch {
-    return []
+      .then(({ stdout }) => parseJsonSafe(stdout))
+      .catch(() => null),
+    queryHostPairedEnvironments(bin, env, runner, false).catch(() => [] as PairedEnvironmentRef[])
+  ])
+
+  const parsedEnv = envListRes as {
+    ok?: boolean
+    result?: { environments?: SavedEnvironmentRow[] }
+  } | null
+  const list = Array.isArray(parsedEnv?.result?.environments)
+    ? parsedEnv.result.environments
+    : []
+  for (const item of list) {
+    const selector = (item.name || item.id || item.environmentId || '').trim()
+    const label = (item.displayName || item.name || item.id || selector).trim()
+    const hostId =
+      typeof (item.id || item.environmentId) === 'string' && (item.id || item.environmentId)?.trim()
+        ? `runtime:${(item.id || item.environmentId)!.trim()}`
+        : null
+    addRef({ id: selector, label, hostId })
   }
+  for (const ref of hostListRes) {
+    addRef(ref)
+  }
+
+  if (runner === execFileAsync) {
+    savedEnvsCache = { bin, expiresAt: Date.now() + SAVED_ENVS_CACHE_TTL_MS, envs: out }
+  }
+  return out
+}
+
+interface OmittedHostSelectorRow {
+  hostId?: string | null
+  selector?: string | null
+  name?: string | null
 }
 
 async function querySingleEnvWorktrees(
@@ -2547,21 +2613,28 @@ async function querySingleEnvWorktrees(
   environment: string | null,
   hostLabel: string | null,
   runner: CliRunner
-): Promise<{ rows: CliWorktreeRow[] } | { error: string }> {
+): Promise<
+  { rows: CliWorktreeRow[]; omittedEnvironments: PairedEnvironmentRef[] } | { error: string }
+> {
   const args = ['worktree', 'ps', '--json', '--limit', '200']
   if (environment) {
     args.push('--environment', environment)
   }
   try {
     const { stdout } = await runner(bin, args, {
-      timeout: WORKTREE_PS_TIMEOUT_MS,
+      timeout: environment ? REMOTE_WORKTREE_PS_TIMEOUT_MS : WORKTREE_PS_TIMEOUT_MS,
       maxBuffer: 8 * 1024 * 1024,
       env,
       killSignal: 'SIGKILL'
     })
     const parsed = parseJsonSafe(stdout) as {
       ok?: boolean
-      result?: { worktrees?: CliWorktreeRow[] }
+      result?: {
+        worktrees?: CliWorktreeRow[]
+        hostScope?: {
+          omittedHostSelectors?: OmittedHostSelectorRow[]
+        } | null
+      }
       error?: { message?: string }
     } | null
     if (!parsed) {
@@ -2572,12 +2645,28 @@ async function querySingleEnvWorktrees(
     }
     const rawRows = Array.isArray(parsed.result?.worktrees) ? parsed.result.worktrees : []
     const rows = rawRows.map((row) => {
-      if (hostLabel && (!row.hostId || row.hostId === 'local')) {
-        return { ...row, hostId: hostLabel }
+      const next: CliWorktreeRow = { ...row }
+      if (environment) {
+        next.environment = environment
+        next.hostLabel = hostLabel || environment
       }
-      return row
+      if (hostLabel && (!next.hostId || next.hostId === 'local')) {
+        next.hostId = hostLabel
+      }
+      return next
     })
-    return { rows }
+    const omittedEnvironments: PairedEnvironmentRef[] = []
+    const omittedRaw = parsed.result?.hostScope?.omittedHostSelectors
+    if (!environment && Array.isArray(omittedRaw)) {
+      for (const o of omittedRaw) {
+        const sel = extractEnvironmentFromSelector(o?.selector)
+        if (!sel) continue
+        const label = (o?.name || sel).trim() || sel
+        const hostId = typeof o?.hostId === 'string' && o.hostId.trim() ? o.hostId.trim() : null
+        omittedEnvironments.push({ id: sel, label, hostId })
+      }
+    }
+    return { rows, omittedEnvironments }
   } catch (err) {
     const e = err as Error & { stderr?: string; stdout?: string; code?: string | number }
     const detail = (e.stderr || e.stdout || '').trim().split('\n').slice(0, 3).join(' | ')
@@ -2591,7 +2680,7 @@ export function mergeCliWorktreeRows(rowGroups: CliWorktreeRow[][]): CliWorktree
   const seen = new Set<string>()
   for (const group of rowGroups) {
     for (const row of group) {
-      const key = `${row.hostId || 'local'}::${row.worktreeId || row.path || row.displayName || ''}`
+      const key = `${row.environment || row.hostId || 'local'}::${row.worktreeId || row.path || row.displayName || ''}`
       if (seen.has(key)) continue
       seen.add(key)
       merged.push(row)
@@ -2600,11 +2689,45 @@ export function mergeCliWorktreeRows(rowGroups: CliWorktreeRow[][]): CliWorktree
   return merged
 }
 
+function mergePairedEnvironmentRefs(
+  ...lists: ReadonlyArray<readonly PairedEnvironmentRef[] | undefined>
+): PairedEnvironmentRef[] {
+  const byId = new Map<string, PairedEnvironmentRef>()
+  for (const list of lists) {
+    if (!list) continue
+    for (const item of list) {
+      const sel = normalizeEnvironmentSelector(item?.id)
+      if (!sel) continue
+      const prev = byId.get(sel)
+      if (!prev) {
+        byId.set(sel, {
+          id: sel,
+          label: (item.label || sel).trim() || sel,
+          hostId: item.hostId ?? null
+        })
+      } else {
+        if (!prev.hostId && item.hostId) prev.hostId = item.hostId
+        if (prev.label === prev.id && item.label && item.label !== sel) {
+          prev.label = item.label
+        }
+      }
+    }
+  }
+  return [...byId.values()]
+}
+
 async function queryCliWorktrees(
   cliPath: string,
   environmentSetting: string,
   runner: CliRunner
-): Promise<{ rows: CliWorktreeRow[]; partialNote: string | null } | { error: string }> {
+): Promise<
+  | {
+      rows: CliWorktreeRow[]
+      partialNote: string | null
+      pairedEnvironments: PairedEnvironmentRef[]
+    }
+  | { error: string }
+> {
   const bin = await resolveOrcaBinary(cliPath)
   const env = buildCliEnv()
 
@@ -2636,9 +2759,13 @@ async function queryCliWorktrees(
         error: `${errors.join('；')}（提示：也可把 Target Orca environment 留空以自动汇总本机及所有配对服务器）`
       }
     }
+    const explicitPaired = explicitTargets
+      .filter((t) => t.toLowerCase() !== 'local')
+      .map((t) => ({ id: t, label: t }))
     return {
       rows: mergeCliWorktreeRows(okGroups),
-      partialNote: errors.length > 0 ? `部分环境查询失败：${errors.join('；')}` : null
+      partialNote: errors.length > 0 ? `部分环境查询失败：${errors.join('；')}` : null,
+      pairedEnvironments: explicitPaired
     }
   }
 
@@ -2647,8 +2774,13 @@ async function queryCliWorktrees(
     listSavedEnvironments(bin, env, runner)
   ])
 
+  const allPaired = mergePairedEnvironmentRefs(
+    savedEnvs,
+    'rows' in localRes ? localRes.omittedEnvironments : []
+  )
+
   const remoteResults = await Promise.all(
-    savedEnvs.map(async (target) => ({
+    allPaired.map(async (target) => ({
       target,
       res: await querySingleEnvWorktrees(bin, env, target.id, target.label, runner)
     }))
@@ -2671,7 +2803,8 @@ async function queryCliWorktrees(
 
   return {
     rows: mergeCliWorktreeRows(okGroups),
-    partialNote: errors.length > 0 ? `部分配对主机暂不可达：${errors.join('；')}` : null
+    partialNote: errors.length > 0 ? `部分配对主机暂不可达：${errors.join('；')}` : null,
+    pairedEnvironments: allPaired
   }
 }
 
@@ -2780,17 +2913,20 @@ export async function collectBoardSnapshot(
           orcaBin,
           env: cliEnv,
           runner,
+          environmentSetting: settings.environment,
           timeoutMs: WORKER_STATS_TIMEOUT_MS
         }).catch(() => ({
           total: emptyWorkerStats(),
           byBot: {} as Record<string, WorkerStats>,
-          allWorkers: [] as BotWorkerRecord[]
+          allWorkers: [] as BotWorkerRecord[],
+          discoveredBots: [] as BotListEntry[]
         })),
         WORKER_STATS_TIMEOUT_MS,
         {
           total: emptyWorkerStats(),
           byBot: {} as Record<string, WorkerStats>,
-          allWorkers: [] as BotWorkerRecord[]
+          allWorkers: [] as BotWorkerRecord[],
+          discoveredBots: [] as BotListEntry[]
         }
       )
     ])
@@ -2822,12 +2958,103 @@ export async function collectBoardSnapshot(
     )
   }
 
+  // Ensure bots discovered via `orca bot list` (especially on paired hosts when client has no local ~/.orca/bots)
+  // always appear in Board view and carry exact environment/hostLabel routing metadata.
+  const discoveredByKey = new Map<string, BotListEntry>()
+  for (const db of workerStatsAgg.discoveredBots) {
+    discoveredByKey.set(db.name, db)
+    if (db.rawName && !discoveredByKey.has(db.rawName)) {
+      discoveredByKey.set(db.rawName, db)
+    }
+  }
+  const existingBotNames = new Set(snapshot.bots.map((b) => b.name))
+  for (const bot of snapshot.bots) {
+    const match = discoveredByKey.get(bot.name)
+    if (match) {
+      if (match.environment && !bot.environment) bot.environment = match.environment
+      if (match.hostLabel && !bot.hostLabel) bot.hostLabel = match.hostLabel
+      if (match.hostLabel && bot.hostId === 'local' && match.environment) {
+        bot.hostId = match.hostLabel
+      }
+    }
+  }
+  let addedDiscoveredBot = false
+  for (const db of workerStatsAgg.discoveredBots) {
+    if (existingBotNames.has(db.name)) continue
+    existingBotNames.add(db.name)
+    const hostWsMatch = hostRows.find(
+      (w) =>
+        w.kind === 'folder' &&
+        w.name.trim() === db.rawName &&
+        (w.project === 'Bots' ||
+          w.path.includes('/.orca/bots/') ||
+          w.path.includes('\\.orca\\bots\\'))
+    )
+    snapshot.bots.push({
+      name: db.name,
+      workspaceId: hostWsMatch?.id ?? null,
+      path: hostWsMatch?.path ?? null,
+      hostId: db.hostLabel || hostWsMatch?.hostId || (db.environment ? db.environment : 'local'),
+      ...(db.environment ? { environment: db.environment } : {}),
+      ...(db.hostLabel ? { hostLabel: db.hostLabel } : {}),
+      status: hostWsMatch?.status?.state ?? 'unknown',
+      lastActivityAt: hostWsMatch?.status?.lastActivityAt ?? null,
+      projects: [],
+      homeSessions: [],
+      sessionStats: emptySessionStats(),
+      workerStats: emptyWorkerStats(),
+      config: configs[db.name] ?? configs[db.rawName] ?? null
+    })
+    addedDiscoveredBot = true
+  }
+  if (addedDiscoveredBot) {
+    snapshot.bots = sortBots(snapshot.bots)
+    if (!snapshot.activeBotName) {
+      snapshot.activeBotName = resolveActiveBotName(snapshot.bots, focused)
+    }
+  }
+
+  const hostInfoById = new Map<string, DagHostInfo>()
+  for (const bot of snapshot.bots) {
+    const envSel = normalizeEnvironmentSelector(bot.environment)
+    const id = envSel ?? 'local'
+    const isRemote = envSel !== null
+    const existing = hostInfoById.get(id)
+    if (existing) {
+      existing.botCount += 1
+    } else {
+      hostInfoById.set(id, {
+        id,
+        label: isRemote ? bot.hostLabel || id : '本机',
+        isRemote,
+        reachable: true,
+        botCount: 1
+      })
+    }
+  }
+  if (hostInfoById.size > 0) {
+    snapshot.hosts = [...hostInfoById.values()].sort((a, b) =>
+      a.isRemote !== b.isRemote ? (a.isRemote ? 1 : -1) : a.label.localeCompare(b.label)
+    )
+  }
+
   const workspaceBotMap = new Map<string, string>()
+  const botEnvironmentMap = new Map<string, string | null>()
+  const botRawNameMap = new Map<string, string>()
+  const botHostLabelMap = new Map<string, string | null>()
   for (const bot of snapshot.bots) {
     if (bot.workspaceId) workspaceBotMap.set(bot.workspaceId, bot.name)
     for (const p of bot.projects) {
       workspaceBotMap.set(p.id, bot.name)
     }
+    const envSel = normalizeEnvironmentSelector(bot.environment)
+    if (envSel) botEnvironmentMap.set(bot.name, envSel)
+    if (bot.hostLabel) botHostLabelMap.set(bot.name, bot.hostLabel)
+  }
+  for (const db of workerStatsAgg.discoveredBots) {
+    if (db.environment) botEnvironmentMap.set(db.name, db.environment)
+    if (db.rawName) botRawNameMap.set(db.name, db.rawName)
+    if (db.hostLabel) botHostLabelMap.set(db.name, db.hostLabel)
   }
 
   const chatStats = await collectActiveChats({
@@ -2837,6 +3064,9 @@ export async function collectBoardSnapshot(
     allWorkers: workerStatsAgg.allWorkers,
     knownBotNames: snapshot.bots.map((b) => b.name),
     workspaceBotMap,
+    botEnvironmentMap,
+    botRawNameMap,
+    botHostLabelMap,
     orcaBin,
     env: cliEnv,
     runner
@@ -2991,29 +3221,98 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
   let latestGlobalDag: DagSnapshot | null = null
   let latestGlobalChatStats: ChatStats | null = null
-  let cachedCliWorktrees: { rows: CliWorktreeRow[]; expiresAt: number } | null = null
+  let cachedCliWorktrees: {
+    rows: CliWorktreeRow[]
+    pairedEnvironments: PairedEnvironmentRef[]
+    expiresAt: number
+  } | null = null
+  const latestBotRouting = new Map<
+    string,
+    { rawName: string; environment: string | null; hostLabel: string | null }
+  >()
   const CLI_WORKTREES_CHAT_CACHE_TTL_MS = 1500
+
+  const recordBotRouting = (bots: readonly BotListEntry[]): void => {
+    for (const b of bots) {
+      if (!b?.name) continue
+      latestBotRouting.set(b.name, {
+        rawName: b.rawName || b.name,
+        environment: b.environment ?? null,
+        hostLabel: b.hostLabel ?? null
+      })
+    }
+  }
+
+  const buildBotRoutingMaps = (bots: readonly BotListEntry[]) => {
+    const botEnvironmentMap = new Map<string, string | null>()
+    const botRawNameMap = new Map<string, string>()
+    const botHostLabelMap = new Map<string, string | null>()
+    for (const [name, info] of latestBotRouting.entries()) {
+      if (info.environment) botEnvironmentMap.set(name, info.environment)
+      botRawNameMap.set(name, info.rawName)
+      if (info.hostLabel) botHostLabelMap.set(name, info.hostLabel)
+    }
+    for (const b of bots) {
+      if (b.environment) botEnvironmentMap.set(b.name, b.environment)
+      if (b.rawName) botRawNameMap.set(b.name, b.rawName)
+      if (b.hostLabel) botHostLabelMap.set(b.name, b.hostLabel)
+    }
+    return { botEnvironmentMap, botRawNameMap, botHostLabelMap }
+  }
+
+  const resolveActiveBotEnvironment = (
+    activeBotName: string | null,
+    focused: FocusedContext | null,
+    hostWorkspaces: readonly HostWorkspaceRow[],
+    pairedEnvironments: readonly PairedEnvironmentRef[]
+  ): string | null => {
+    if (activeBotName) {
+      const routed = latestBotRouting.get(activeBotName)?.environment
+      if (routed) return routed
+      const fromSnap = cachedSnapshot?.bots.find((b) => b.name === activeBotName)?.environment
+      if (fromSnap) return normalizeEnvironmentSelector(fromSnap)
+    }
+    if (focused?.workspaceId) {
+      const ws = hostWorkspaces.find((w) => w.id === focused.workspaceId)
+      const wsHostId = ws?.hostId?.trim() || ''
+      if (wsHostId && wsHostId !== 'local') {
+        const bare = wsHostId.replace(/^runtime:/, '')
+        const matched = pairedEnvironments.find(
+          (p) => p.hostId === wsHostId || p.id === bare || p.label === wsHostId
+        )
+        if (matched) return matched.id
+      }
+    }
+    return null
+  }
 
   const loadCliWorktreesCached = async (
     settings: WorkerSettings,
     force = false
-  ): Promise<CliWorktreeRow[]> => {
+  ): Promise<{ rows: CliWorktreeRow[]; pairedEnvironments: PairedEnvironmentRef[] }> => {
     if (!force && cachedCliWorktrees && cachedCliWorktrees.expiresAt > Date.now()) {
-      return cachedCliWorktrees.rows
+      return {
+        rows: cachedCliWorktrees.rows,
+        pairedEnvironments: cachedCliWorktrees.pairedEnvironments
+      }
     }
     try {
       const res = await queryCliWorktrees(settings.orcaCliPath, settings.environment, runner)
       if ('rows' in res) {
         cachedCliWorktrees = {
           rows: res.rows,
+          pairedEnvironments: res.pairedEnvironments,
           expiresAt: Date.now() + CLI_WORKTREES_CHAT_CACHE_TTL_MS
         }
-        return res.rows
+        return { rows: res.rows, pairedEnvironments: res.pairedEnvironments }
       }
     } catch {
       // non-fatal fallback
     }
-    return cachedCliWorktrees?.rows ?? []
+    return {
+      rows: cachedCliWorktrees?.rows ?? [],
+      pairedEnvironments: cachedCliWorktrees?.pairedEnvironments ?? []
+    }
   }
 
   const applyChatStatsToDag = (dag: DagSnapshot, globalChatStats: ChatStats): DagSnapshot => {
@@ -3054,7 +3353,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     }
   }
 
-  log('worker activated (v0.5.6)')
+  log('worker activated (v0.5.7)')
 
   const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
     if (disposed) return
@@ -3150,22 +3449,36 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
 
         const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
         const cliEnv = buildCliEnv()
-        const [collected, hostWorkspaces, cliRows] = await Promise.all([
-          collectStatusBarData({
-            orcaBin,
-            env: cliEnv,
-            runner,
-            activeBotName: cachedSnapshot?.activeBotName ?? null,
-            force
-          }),
+        const [hostWorkspaces, cliData] = await Promise.all([
           loadHostWorkspaces(orca).catch(() => [] as HostWorkspaceRow[]),
           loadCliWorktreesCached(settings, force)
         ])
+        const cliRows = cliData.rows
+        const activeBotName = cachedSnapshot?.activeBotName ?? null
+        const collected = await collectStatusBarData({
+          orcaBin,
+          env: cliEnv,
+          runner,
+          activeBotName,
+          activeBotEnvironment: resolveActiveBotEnvironment(
+            activeBotName,
+            null,
+            hostWorkspaces,
+            cliData.pairedEnvironments
+          ),
+          environmentSetting: settings.environment,
+          pairedEnvironments: cliData.pairedEnvironments,
+          force
+        })
+        recordBotRouting(collected.discoveredBots)
         const workspaceBotMap = new Map<string, string>()
         for (const bot of cachedSnapshot?.bots ?? []) {
           if (bot.workspaceId) workspaceBotMap.set(bot.workspaceId, bot.name)
           for (const p of bot.projects) workspaceBotMap.set(p.id, bot.name)
         }
+        const { botEnvironmentMap, botRawNameMap, botHostLabelMap } = buildBotRoutingMaps(
+          collected.discoveredBots
+        )
         const chatStats = await collectActiveChats({
           host: orca.host as unknown as HostApiForActiveChats,
           hostWorkspaces,
@@ -3173,6 +3486,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
           allWorkers: collected.allWorkers,
           knownBotNames: collected.dag.bots.map((b) => b.name),
           workspaceBotMap,
+          botEnvironmentMap,
+          botRawNameMap,
+          botHostLabelMap,
           orcaBin,
           env: cliEnv,
           runner,
@@ -3318,11 +3634,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       const settings = await readSettings(orca)
       const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
       const cliEnv = buildCliEnv()
-      const [hostWorkspaces, focusedContext, cliRows] = await Promise.all([
+      const [hostWorkspaces, focusedContext, cliData] = await Promise.all([
         loadHostWorkspaces(orca),
         loadFocusedContext(orca),
         loadCliWorktreesCached(settings, Boolean(input?.force))
       ])
+      const cliRows = cliData.rows
       const hostSnap = buildSnapshotFromHostOnly(
         hostWorkspaces,
         settings.showUnassigned,
@@ -3331,18 +3648,31 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         ''
       )
       const activeBotName = cachedSnapshot?.activeBotName ?? hostSnap.activeBotName ?? null
+      const activeBotEnvironment = resolveActiveBotEnvironment(
+        activeBotName,
+        focusedContext,
+        hostWorkspaces,
+        cliData.pairedEnvironments
+      )
       const collected = await collectDagSnapshotWithWorkers({
         orcaBin,
         env: cliEnv,
         runner,
         activeBotName,
+        activeBotEnvironment,
+        environmentSetting: settings.environment,
+        pairedEnvironments: cliData.pairedEnvironments,
         input
       })
+      recordBotRouting(collected.discoveredBots)
       const workspaceBotMap = new Map<string, string>()
       for (const bot of cachedSnapshot?.bots ?? []) {
         if (bot.workspaceId) workspaceBotMap.set(bot.workspaceId, bot.name)
         for (const p of bot.projects) workspaceBotMap.set(p.id, bot.name)
       }
+      const { botEnvironmentMap, botRawNameMap, botHostLabelMap } = buildBotRoutingMaps(
+        collected.discoveredBots
+      )
       const chatStats = await collectActiveChats({
         host: orca.host as unknown as HostApiForActiveChats,
         hostWorkspaces,
@@ -3350,6 +3680,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         allWorkers: collected.allWorkers,
         knownBotNames: collected.globalDag.bots.map((b) => b.name),
         workspaceBotMap,
+        botEnvironmentMap,
+        botRawNameMap,
+        botHostLabelMap,
         orcaBin,
         env: cliEnv,
         runner,
@@ -3436,12 +3769,28 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
 
         // 2) Focus the specific item / active chat tab inside the bot when chatId is known
         if (chatId && botName) {
+          const routed = latestBotRouting.get(botName)
+          const rawBotName = routed?.rawName || botName
+          const singleSettingEnv = settings.environment.includes(',')
+            ? null
+            : normalizeEnvironmentSelector(settings.environment)
+          const botEnv =
+            normalizeEnvironmentSelector(input?.environment) ??
+            normalizeEnvironmentSelector(routed?.environment) ??
+            normalizeEnvironmentSelector(
+              cachedSnapshot?.bots.find((b) => b.name === botName)?.environment
+            ) ??
+            singleSettingEnv
           try {
-            const { stdout } = await runner(
-              orcaBin,
-              ['bot', 'chats', 'open', chatId, '--bot', botName, '--focus', '--json'],
-              { timeout: 4000, maxBuffer: 2 * 1024 * 1024, env: buildCliEnv() }
+            const openArgs = withEnvironmentArgs(
+              ['bot', 'chats', 'open', chatId, '--bot', rawBotName, '--focus', '--json'],
+              botEnv
             )
+            const { stdout } = await runner(orcaBin, openArgs, {
+              timeout: botEnv ? 8000 : 4000,
+              maxBuffer: 2 * 1024 * 1024,
+              env: buildCliEnv()
+            })
             const parsed = parseJsonSafe(stdout)
             if (parsed && parsed.ok !== false) {
               openedChat = true
@@ -3530,7 +3879,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
           message: `未找到目标 Bot「${input.targetBotName}」或其主目录工作区`
         }
       }
-      const envArg = input.environment || (settings.environment.includes(',') ? null : settings.environment || null)
+      const envArg =
+        input.environment ||
+        targetBot.environment ||
+        (settings.environment.includes(',') ? null : settings.environment || null)
       const args = buildTakeoverWorktreeArgs(input.worktreeId, targetBot.workspaceId, envArg)
       const cmdPreview = `orca ${args.join(' ')}`
       const res = await runOrcaCliJson(settings.orcaCliPath, args, runner)
@@ -3576,7 +3928,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
           }
         }
         const envArg =
-          input.environment || (settings.environment.includes(',') ? null : settings.environment || null)
+          input.environment ||
+          targetBot.environment ||
+          (settings.environment.includes(',') ? null : settings.environment || null)
         const args = buildTakeoverWorktreeArgs(input.workspaceId, targetBot.workspaceId, envArg)
         const adoptRes = await runOrcaCliJson(settings.orcaCliPath, args, runner)
         if (!adoptRes.ok) {
@@ -3593,8 +3947,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       }
 
       if (input.handoffPrompt?.trim() && input.address) {
+        const targetBotEnv = input.targetBotName
+          ? latestBotRouting.get(input.targetBotName)?.environment ??
+            cachedSnapshot?.bots.find((b) => b.name === input.targetBotName)?.environment ??
+            null
+          : null
         const envArg =
-          input.environment || (settings.environment.includes(',') ? null : settings.environment || null)
+          input.environment ||
+          targetBotEnv ||
+          (settings.environment.includes(',') ? null : settings.environment || null)
         const sendArgs = buildHandoffSendArgs(input.address, input.handoffPrompt.trim(), envArg)
         const sendRes = await runOrcaCliJson(settings.orcaCliPath, sendArgs, runner)
         if (!sendRes.ok) {

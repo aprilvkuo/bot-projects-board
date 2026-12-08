@@ -2234,3 +2234,32 @@ html.light .decision-panel {
     transform: translateY(-1.2px) scale(1.06);
   }
 }
+
+/* Paired remote host pill & selector (hidden on single-local-host setups) */
+.host-source-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--neon-cyan, #22d3ee);
+  background: rgba(6, 182, 212, 0.12);
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  white-space: nowrap;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.host-select {
+  max-width: 175px;
+  border-color: rgba(34, 211, 238, 0.35);
+}
+
+.host-chip {
+  color: var(--neon-cyan, #22d3ee);
+  border-color: rgba(34, 211, 238, 0.35);
+  background: rgba(6, 182, 212, 0.1);
+}

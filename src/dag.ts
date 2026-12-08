@@ -1,6 +1,7 @@
 import type {
   DagBotSummary,
   DagEdge,
+  DagHostInfo,
   DagItemComment,
   DagLinearIssue,
   DagLinkedWorker,
@@ -47,6 +48,9 @@ export interface CliBotItemRow {
   updatedAt?: number | null
   closedAt?: number | null
   comments?: DagItemComment[]
+  /** Internal paired-server routing metadata attached by dag-collector. */
+  _environment?: string | null
+  _hostLabel?: string | null
 }
 
 export interface CliBotWorkRow {
@@ -711,7 +715,9 @@ const STATUS_SORT_WEIGHT: Record<DagNodeStatus, number> = {
  */
 export function buildDagSnapshot(input: {
   selectedBot: string
+  selectedHost?: string
   activeBotName: string | null
+  hosts?: DagHostInfo[]
   bots: DagBotSummary[]
   items: readonly CliBotItemRow[]
   workers: readonly CliBotWorkRow[]
@@ -727,13 +733,24 @@ export function buildDagSnapshot(input: {
     }
   }
 
-  const knownNumbers = new Set<number>(dedupedItems.keys())
+  const knownNumbersByHost = new Map<string, Set<number>>()
+  for (const [num, item] of dedupedItems.entries()) {
+    const hostKey = item._environment || 'local'
+    let set = knownNumbersByHost.get(hostKey)
+    if (!set) {
+      set = new Set<number>()
+      knownNumbersByHost.set(hostKey, set)
+    }
+    set.add(num)
+  }
+
   const rawStatusByNumber = new Map<number, DagRawItemStatus>()
   const depsByNumber = new Map<number, number[]>()
 
   for (const [num, item] of dedupedItems.entries()) {
     rawStatusByNumber.set(num, normalizeRawItemStatus(item.status))
-    depsByNumber.set(num, parseItemDependencies(item, knownNumbers))
+    const hostNumbers = knownNumbersByHost.get(item._environment || 'local')
+    depsByNumber.set(num, parseItemDependencies(item, hostNumbers))
   }
 
   const allRawEdges: Array<{ from: number; to: number }> = []
@@ -788,10 +805,20 @@ export function buildDagSnapshot(input: {
       }))
 
     const linearIssue = extractLinearIssue(item)
+    const itemEnv =
+      typeof item._environment === 'string' && item._environment.trim()
+        ? item._environment.trim()
+        : null
+    const itemHostLabel =
+      typeof item._hostLabel === 'string' && item._hostLabel.trim()
+        ? item._hostLabel.trim()
+        : null
     const node: DagNode = {
       number: num,
       uid: item.uid || `item-${num}`,
       botName: item.owner?.name || input.selectedBot,
+      ...(itemEnv ? { environment: itemEnv } : {}),
+      ...(itemHostLabel ? { hostLabel: itemHostLabel } : {}),
       title,
       shortTitle: buildShortTitle(title),
       description: cleanText(item.description, MAX_STORED_TEXT_CHARS),
@@ -953,7 +980,9 @@ export function buildDagSnapshot(input: {
 
   return {
     selectedBot: input.selectedBot,
+    ...(input.selectedHost ? { selectedHost: input.selectedHost } : {}),
     activeBotName: input.activeBotName,
+    ...(input.hosts && input.hosts.length > 0 ? { hosts: input.hosts } : {}),
     bots: input.bots,
     nodes,
     edges,
