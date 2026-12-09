@@ -404,7 +404,7 @@ test('v0.7.0 anime wallpaper assets & manifest integrity: all 4 offline WebP fil
     readFile(path.resolve('panel/styles.css'), 'utf8')
   ])
   const manifest = JSON.parse(manifestRaw)
-  assert.equal(manifest.version, '0.8.1')
+  assert.equal(manifest.version, '0.9.0')
 
   const presetSetting = manifest.contributes.settings.find((s: any) => s.key === 'wallpaperPreset')
   assert.ok(presetSetting, 'wallpaperPreset setting must exist')
@@ -552,7 +552,7 @@ test('v0.6.0 needs_you clickability across Planning View, Topbar, DAG View, Deta
 
   // 1) Topbar shows clickable global "🟡 2 待拍板" button
   assert.ok(ui.getHtml().includes('data-action="global-focus-needs"'))
-  assert.ok(ui.getHtml().includes('🟡 2 待拍板'))
+  assert.ok(ui.getHtml().includes('2 待拍板') && ui.getHtml().includes('qbadge-hot') && ui.getHtml().includes('sq-hot'))
 
   // 2) Switch to Planning View: verify dedicated "🟡 待拍板" filter capsule + clickable group header button (NOT static <span>)
   await ui.click({ 'data-action': 'switch-view', 'data-view': 'planning' })
@@ -729,4 +729,179 @@ test('v0.6.0 worker dag.openItem: resolves missing chatId via item show, falls b
   assert.equal(cliCalls.length, callsBeforeSetting, 'wallpaper settings change should not trigger CLI refresh')
 
   await worker.deactivate()
+})
+
+
+test('v0.9.0 Scheme A: 2-layer minimal header, collapsible filter drawer, frameless 3-cell KPI strip, hairline tree topology, 2-line rows, Matte Obsidian CSS, and zero new capabilities/settings', async () => {
+  const [manifestRaw, css, appJs] = await Promise.all([
+    readFile(path.resolve('orca-plugin.json'), 'utf8'),
+    readFile(path.resolve('panel/styles.css'), 'utf8'),
+    readFile(path.resolve('panel/app.js'), 'utf8')
+  ])
+  const manifest = JSON.parse(manifestRaw)
+  assert.equal(manifest.version, '0.9.0')
+  assert.deepEqual(
+    manifest.capabilities.map((c: any) => c.kind),
+    ['workspace:read', 'workspace:write', 'agent:read', 'settings:own']
+  )
+  assert.equal(manifest.contributes.settings.length, 14)
+
+  // Matte Obsidian Design System tokens present
+  assert.ok(css.includes('--bg-base: #0b0c0e'))
+  assert.ok(css.includes('--bg-surface: #121417'))
+  assert.ok(css.includes('--bg-surface-hover: #181a1f'))
+  assert.ok(css.includes('--bg-canvas: #0e1013'))
+  assert.ok(css.includes('rgba(18, 20, 23, 0.88)'))
+  assert.ok(css.includes('font-variant-numeric: tabular-nums'))
+  assert.ok(css.includes('.filter-drawer'))
+  assert.ok(css.includes('.kpi-strip'))
+  assert.ok(css.includes('.live-tree-branch'))
+
+  const now = Date.now()
+  const snap = {
+    selectedBot: 'all',
+    activeBotName: 'orca',
+    bots: [
+      { name: 'orca', openCount: 2, doneCount: 1, workingCount: 1, needsYouCount: 0, activeWorkerCount: 1, finishedWorkerCount: 0, totalWorkerCount: 1, runningChatCount: 1 },
+      { name: 'dashboard', openCount: 0, doneCount: 3, workingCount: 0, needsYouCount: 0, activeWorkerCount: 0, finishedWorkerCount: 1, totalWorkerCount: 1, runningChatCount: 0 },
+      { name: 'egg', openCount: 0, doneCount: 2, workingCount: 0, needsYouCount: 0, activeWorkerCount: 0, finishedWorkerCount: 0, totalWorkerCount: 0, runningChatCount: 0 }
+    ],
+    nodes: [
+      {
+        number: 214,
+        uid: 'u-214',
+        botName: 'orca',
+        title: '[P1 · plugins] rsi-experiments-board v0.2.0',
+        shortTitle: 'rsi-experiments-board v0.2.0',
+        description: '',
+        doneMeans: '上线',
+        rawStatus: 'in_progress',
+        dagStatus: 'working',
+        project: 'plugins',
+        projectSource: 'title_prefix',
+        priority: 'P1',
+        due: null,
+        chatId: 'chat-214',
+        chatTitle: 'RSI 看板',
+        chatKind: 'chat',
+        waitNote: null,
+        questionText: null,
+        questionGist: null,
+        questionDecisions: [],
+        dependsOn: [],
+        dependents: [],
+        activeBlockers: [],
+        cycleDependsOn: [],
+        workers: [],
+        activeWorkers: [{ dispatchId: 'ctx_214', title: 'v0.2.0 polish', agent: 'antigravity', state: 'running', startedAt: now - 360_000 }],
+        comments: [],
+        linearIssue: null,
+        layer: 0,
+        x: 0,
+        y: 0,
+        updatedAt: now,
+        closedAt: null
+      },
+      {
+        number: 215,
+        uid: 'u-215',
+        botName: 'orca',
+        title: 'host-resource-board v0.5.0',
+        shortTitle: 'host-resource-board v0.5.0',
+        description: '',
+        doneMeans: '',
+        rawStatus: 'open',
+        dagStatus: 'ready',
+        project: 'plugins',
+        projectSource: 'bot',
+        priority: null,
+        due: null,
+        chatId: null,
+        chatTitle: null,
+        chatKind: null,
+        waitNote: null,
+        questionText: null,
+        questionGist: null,
+        questionDecisions: [],
+        dependsOn: [],
+        dependents: [],
+        activeBlockers: [],
+        cycleDependsOn: [],
+        workers: [],
+        activeWorkers: [],
+        comments: [],
+        linearIssue: null,
+        layer: 0,
+        x: 0,
+        y: 0,
+        updatedAt: now,
+        closedAt: null
+      }
+    ],
+    edges: [],
+    workers: [
+      { dispatchId: 'ctx_214', botName: 'orca', title: 'v0.2.0 polish', agent: 'antigravity', model: 'gemini-4-neon-high', status: 'running', itemNumber: 214, startedAt: now - 360_000 }
+    ],
+    chatStats: {
+      running: 1,
+      globalRunning: 1,
+      items: [{ botId: 'orca', sessionId: 'chat-live-1', title: 'bot 项目看板', startedAt: now - 120_000 }],
+      globalItems: [{ botId: 'orca', sessionId: 'chat-live-1', title: 'bot 项目看板', startedAt: now - 120_000 }],
+      byBot: { orca: { running: 1 } }
+    },
+    concurrency: {
+      runningWorkers: 1,
+      waitingWorkers: 0,
+      activeChats: 1,
+      totalConcurrency: 2,
+      formula: '2 = 1W + 1 对话'
+    },
+    stats: {
+      totalOpen: 2,
+      working: 1,
+      ready: 1,
+      blocked: 0,
+      needsYou: 0,
+      waiting: 0,
+      done: 0,
+      activeWorkers: 1,
+      finishedWorkers: 0,
+      totalWorkers: 1,
+      runningChats: 1,
+      globalRunningChats: 1,
+      totalConcurrency: 2,
+      edgeCount: 0
+    },
+    note: null,
+    updatedAt: now
+  }
+
+  const ui = createPanelHarness({ snap })
+  vm.runInNewContext(appJs, ui.sandbox)
+  await new Promise((r) => setTimeout(r, 25))
+
+  const html = ui.getHtml()
+  // Layer 1: single-line title + quiet 0 阻塞 badge + collapsed 筛选 toggle
+  assert.ok(html.includes('Bot 项目看板'))
+  assert.ok(html.includes('0 阻塞'))
+  assert.ok(html.includes('data-action="toggle-filter-drawer"'))
+  assert.ok(html.includes('class="filter-drawer "') || html.includes('class="filter-drawer"'))
+  assert.ok(!html.includes('class="filter-drawer is-open"'), 'filter drawer must be collapsed by default')
+
+  // Layer 2: frameless 3-cell KPI strip
+  assert.ok(html.includes('class="kpi-strip"'))
+  assert.ok(html.includes('运行并发'))
+  assert.ok(html.includes('待拍板'))
+  assert.ok(html.includes('可立刻并发'))
+  assert.ok(html.includes('1W + 1 对话'))
+  assert.ok(html.includes('无需介入'))
+
+  // 3-layer hairline tree topology & 2-line compact Linear rows
+  assert.ok(html.includes('live-tree-list'))
+  assert.ok(html.includes('live-tree-branch'))
+  assert.ok(html.includes('is-linear-row op-row'))
+
+  // Toggle filter drawer open -> adds is-open class
+  await ui.click({ 'data-action': 'toggle-filter-drawer' })
+  assert.ok(ui.getHtml().includes('filter-drawer is-open'))
 })
