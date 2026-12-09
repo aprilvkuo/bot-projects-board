@@ -3489,7 +3489,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     }
   }
 
-  log('worker activated (v0.8.1)')
+  log('worker activated (v0.9.0)')
 
   const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
     if (disposed) return

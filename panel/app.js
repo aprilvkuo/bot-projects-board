@@ -3,7 +3,7 @@
 
   const POLL_INTERVAL_MS = 15_000
   const REQUEST_TIMEOUT_MS = 25_000
-  const PANEL_VERSION = 'v0.8.1'
+  const PANEL_VERSION = 'v0.9.0'
   const APPEARANCE_STORAGE_KEY = 'bot-projects-board.appearance.v1'
   const MAX_CUSTOM_DATA_URL_LEN = 360_000
 
@@ -40,6 +40,8 @@
     appearance: { ...DEFAULT_APPEARANCE },
     appearanceOpen: false,
     appearanceUrlDraft: '',
+    filterDrawerOpen: false,
+    dagSearch: '',
     appearanceError: null,
     appearanceNotice: null,
     // DAG state
@@ -1611,6 +1613,30 @@
     return groups
   }
 
+  function renderLinearStatusBadge(node, liveWorker) {
+    if (liveWorker) {
+      const age = liveWorker.startedAt ? formatAgo(liveWorker.startedAt) : ''
+      return `<span class="qbadge op-status-badge"><span class="sq sq-ok"></span><span>Worker${age ? ` · ${esc(age)}` : ''}</span></span>`
+    }
+    if (node.dagStatus === 'working') {
+      return `<span class="qbadge op-status-badge"><span class="sq sq-ok"></span><span>Running</span></span>`
+    }
+    if (node.dagStatus === 'needs_you') {
+      return `<span class="qbadge qbadge-hot op-status-badge"><span class="sq sq-hot"></span><span>待拍板</span></span>`
+    }
+    if (node.dagStatus === 'blocked') {
+      return `<span class="qbadge qbadge-warn op-status-badge"><span class="sq sq-warn"></span><span>阻塞</span></span>`
+    }
+    if (node.dagStatus === 'waiting') {
+      const wakeShort = node.autoWake && node.autoWake.enabled ? shortAutoWakeTime(node.autoWake) : ''
+      return `<span class="qbadge op-status-badge"><span class="sq ${node.autoWake && node.autoWake.enabled ? 'sq-mute' : 'sq-warn'}"></span><span>${wakeShort ? esc(wakeShort) : '等待'}</span></span>`
+    }
+    if (node.dagStatus === 'ready') {
+      return `<span class="qbadge op-status-badge"><span class="sq sq-mute"></span><span>可并发</span></span>`
+    }
+    return `<span class="qbadge op-status-badge"><span class="sq sq-mute"></span><span>已结项</span></span>`
+  }
+
   function renderRobotCard(node, opts) {
     const meta = statusMeta(node.dagStatus)
     const isSelected = state.selectedNodeNum === node.number
@@ -1618,6 +1644,71 @@
     const selectedCls = isSelected ? 'selected' : ''
 
     const liveWorker = node.activeWorkers && node.activeWorkers[0]
+    const linearBadgeHtml = renderLinearBadge(node.linearIssue)
+    const priorityBadgeHtml = renderPriorityBadge(node.priority)
+    const dueBadgeHtml =
+      node.dagStatus !== 'done' && node.dagStatus !== 'cancelled'
+        ? renderDueBadge(node.due)
+        : ''
+
+    // Compact 2-line Linear list row for non-SVG list containers (Scheme A v0.9.0)
+    if (!(opts && opts.showPorts)) {
+      const subParts = []
+      if (node.botName) subParts.push(`bot:${node.botName}`)
+      if (liveWorker) {
+        const ag = liveWorker.agent ? shortAgentName(liveWorker.agent) : ''
+        if (ag) subParts.push(ag)
+        if (liveWorker.title && liveWorker.title !== node.shortTitle) subParts.push(liveWorker.title.slice(0, 32))
+      } else if (node.activeBlockers && node.activeBlockers.length > 0) {
+        subParts.push(`等 ${node.activeBlockers.map((b) => `#${b}`).join(', ')}`)
+      } else if (node.dagStatus === 'needs_you') {
+        subParts.push(node.questionGist ? node.questionGist.slice(0, 38) : '等待你的决策 · 点击拍板')
+      } else if (node.dagStatus === 'waiting') {
+        if (node.autoWake && node.autoWake.enabled) {
+          subParts.push(node.autoWake.label || '已设自动唤醒')
+        } else {
+          subParts.push('⚠️ 未设自动唤醒')
+        }
+      } else if (node.dagStatus === 'done') {
+        subParts.push(node.closedAt ? `${formatAgo(node.closedAt)}前结项` : '已完成')
+      } else if (node.chatTitle) {
+        subParts.push(node.chatTitle)
+      } else if (node.project) {
+        subParts.push(node.project)
+      } else if (node.dagStatus === 'ready') {
+        subParts.push('无阻塞 · 可随时派发')
+      }
+      if (node.dependents && node.dependents.length > 0) {
+        subParts.push(`→ ${node.dependents.length} 下游`)
+      }
+
+      const statusBadgeHtml = renderLinearStatusBadge(node, liveWorker)
+      return `
+        <div
+          role="button"
+          tabindex="0"
+          class="robot-card is-linear-row op-row status-${esc(node.dagStatus)} ${selectedCls} ${dimmed}"
+          data-action="select-node"
+          data-node="${node.number}"
+          data-bot="${esc(node.botName || '')}"
+        >
+          <div class="op-row-body">
+            <div class="op-row-top">
+              <div class="op-row-title-wrap">
+                <span class="item-num mono">#${node.number}</span>
+                <span class="card-title op-row-main" title="${esc(node.title)}">${esc(node.shortTitle || node.title)}</span>
+              </div>
+              ${statusBadgeHtml}
+            </div>
+            <div class="op-row-bottom">
+              <div class="op-row-sub">${priorityBadgeHtml}<span class="op-row-meta-text">${esc(subParts.join(' · '))}</span></div>
+              <div class="op-row-extras">${dueBadgeHtml}${linearBadgeHtml}</div>
+            </div>
+          </div>
+        </div>
+      `
+    }
+
     let footLeft = ''
     if (liveWorker) {
       const ag = liveWorker.agent ? `${shortAgentName(liveWorker.agent)} · ` : ''
@@ -1647,20 +1738,10 @@
       footRight = `<span class="mini-chip">${esc(node.chatTitle)}</span>`
     }
 
-    const portsHtml =
-      opts && opts.showPorts
-        ? `
-          ${node.dependsOn && node.dependsOn.length ? `<span class="dag-port dag-port-in-${opts.dir.toLowerCase()}"></span>` : ''}
-          ${node.dependents && node.dependents.length ? `<span class="dag-port dag-port-out-${opts.dir.toLowerCase()}"></span>` : ''}
-        `
-        : ''
-
-    const linearBadgeHtml = renderLinearBadge(node.linearIssue)
-    const priorityBadgeHtml = renderPriorityBadge(node.priority)
-    const dueBadgeHtml =
-      node.dagStatus !== 'done' && node.dagStatus !== 'cancelled'
-        ? renderDueBadge(node.due)
-        : ''
+    const portsHtml = `
+      ${node.dependsOn && node.dependsOn.length ? `<span class="dag-port dag-port-in-${opts.dir.toLowerCase()}"></span>` : ''}
+      ${node.dependents && node.dependents.length ? `<span class="dag-port dag-port-out-${opts.dir.toLowerCase()}"></span>` : ''}
+    `
 
     return `
       <div
@@ -1678,10 +1759,10 @@
           </div>
           <div class="card-head-info">
             <div class="card-id-row">
-              <span class="item-num">#${node.number}</span>
+              <span class="item-num mono">#${node.number}</span>
               ${priorityBadgeHtml}
               ${state.dag && state.dag.selectedBot === 'all' && node.botName ? `<span class="mini-chip">${esc(node.botName)}</span>` : ''}
-              <span class="state-pill ${meta.pillClass}">${meta.emoji} ${meta.label}</span>
+              <span class="state-pill ${meta.pillClass}">${meta.label}</span>
             </div>
             <div class="card-title" title="${esc(node.title)}">${esc(node.shortTitle || node.title)}</div>
           </div>
@@ -1750,7 +1831,15 @@
   // ---------------------------------------------------------------------------
   // Rendering: DAG Command Deck Main View
   // ---------------------------------------------------------------------------
+  function matchesDagSearch(node) {
+    const q = (state.dagSearch || '').trim().toLowerCase()
+    if (!q) return true
+    const hay = `${node.number} #${node.number} ${node.title || ''} ${node.shortTitle || ''} ${node.botName || ''} ${node.project || ''} ${node.chatTitle || ''} ${node.waitNote || ''}`.toLowerCase()
+    return hay.includes(q)
+  }
+
   function matchesStatusFilter(node, filter) {
+    if (!matchesDagSearch(node)) return false
     if (filter === 'all') return true
     if (filter === 'working') return node.dagStatus === 'working'
     if (filter === 'ready') return node.dagStatus === 'ready'
@@ -2175,14 +2264,10 @@
         </section>
       `
     } else if (preferLiveInAll) {
-      dagCanvasSection =
-        renderLiveExecutionTopologySection(liveTopo, {
-          showModeToggle: canToggleTopoModes,
-          activeMode: 'live'
-        }) +
-        (chainNodes.length === 0
-          ? `<div class="notice-bar subtle-topo-hint"><span>💡 当前活跃任务间暂无显式 Item 依赖边（已自动切换为「实时运行并发拓扑图」；如需任务接力连线，可在任务描述写 <code>depends_on: #98</code>）</span></div>`
-          : '')
+      dagCanvasSection = renderLiveExecutionTopologySection(liveTopo, {
+        showModeToggle: canToggleTopoModes,
+        activeMode: 'live'
+      })
     } else if (openNodes.length > 0 && state.statusFilter === 'all') {
       dagCanvasSection = `
         <div class="notice-bar warning">
@@ -2299,7 +2384,6 @@
       ${dag.note ? `<div class="notice-bar warning"><span>${esc(dag.note)}</span></div>` : ''}
       ${workerOverviewHtml}
       ${crossBotNeedsBarHtml}
-      ${capsulesHtml}
       ${filterEmptyHtml}
       ${dagCanvasSection}
       ${parallelSection}
@@ -3249,54 +3333,182 @@
     `
   }
 
+  function renderLiveTreeLeaf(n) {
+    if (n.kind === 'worker') {
+      const isWaiting = n.status === 'waiting'
+      const elapsed = n.startedAt ? formatLiveElapsed(n.startedAt) : ''
+      return `
+        <button
+          type="button"
+          class="live-topo-node kind-worker live-tree-row live-tree-leaf ${isWaiting ? 'is-waiting' : 'is-running'}"
+          data-action="open-worker"
+          data-dispatch="${esc(n.dispatchId || '')}"
+          data-bot="${esc(n.botName || '')}"
+          data-terminal="${esc(n.terminalId || '')}"
+          data-workspace="${esc(n.workspaceId || '')}"
+          data-item="${n.itemNumber != null ? n.itemNumber : ''}"
+          data-chat="${esc(n.chatId || '')}"
+          title="点击定位 Worker 终端或关联对话（${esc(n.dispatchId || '')}）"
+        >
+          <div class="op-row-body">
+            <div class="op-row-top">
+              <span class="lt-row-title">${esc(n.title)}</span>
+              <span class="qbadge op-status-badge mono">
+                <span class="sq ${isWaiting ? 'sq-warn' : 'sq-ok'}"></span>
+                <span>${isWaiting ? 'Wait' : 'Worker'}${elapsed ? ` · <span class="lt-elapsed" data-live-elapsed-since="${Number(n.startedAt)}" data-live-elapsed-prefix="">${esc(elapsed)}</span>` : ''}</span>
+              </span>
+            </div>
+            <div class="op-row-sub">${esc(n.agentDisplay || n.subtitle || n.dispatchId || '')}</div>
+          </div>
+        </button>
+      `
+    }
+    const chatElapsed = n.startedAt ? formatLiveElapsed(n.startedAt) : ''
+    return `
+      <button
+        type="button"
+        class="live-topo-node kind-chat live-tree-row live-tree-leaf"
+        data-action="open-active-chat"
+        data-bot="${esc(n.botName)}"
+        data-chat="${esc(n.chatId || '')}"
+        data-workspace="${esc(n.workspaceId || '')}"
+        data-terminal="${esc(n.terminalId || '')}"
+        title="点击直达 Bot「${esc(n.botName)}」运行中对话窗口"
+      >
+        <div class="op-row-body">
+          <div class="op-row-top">
+            <span class="lt-row-title">${esc(n.title)}</span>
+            <span class="qbadge op-status-badge mono">
+              <span class="sq sq-ok"></span>
+              <span>对话${chatElapsed ? ` · <span class="lt-elapsed" data-live-elapsed-since="${Number(n.startedAt)}" data-live-elapsed-prefix="">${esc(chatElapsed)}</span>` : ''}</span>
+            </span>
+          </div>
+          <div class="op-row-sub">${esc(n.botName)}${n.agentDisplay ? ` · ${esc(n.agentDisplay)}` : ' · 活跃对话'}</div>
+        </div>
+      </button>
+    `
+  }
+
   function renderLiveExecutionTopologySection(topo, opts) {
     const options = opts || {}
-    const effectiveDir = state.layoutDirManual
-      ? state.layoutDir
-      : typeof window !== 'undefined' && window.innerWidth && window.innerWidth < 560
-        ? 'TB'
-        : 'LR'
-    const layout = computeLiveTopologyLayout(topo, effectiveDir)
     const sum = topo.summary || {}
+    const nodes = Array.isArray(topo.nodes) ? topo.nodes : []
+    const edges = Array.isArray(topo.edges) ? topo.edges : []
 
-    const headersHtml = layout.tierHeaders
-      .map(
-        (h) => `
-          <div class="live-topo-tier-head" style="left:${h.x}px;top:${h.y}px;width:${h.width}px;">
-            <span>${esc(h.label)}</span>
-            <span class="lt-tier-count">${h.count}</span>
-          </div>
-        `
-      )
-      .join('')
+    const byId = new Map(nodes.map((n) => [n.id, n]))
+    const bots = nodes.filter((n) => n.kind === 'bot')
+    const itemsByBot = new Map()
+    const leavesByItem = new Map()
+    const directLeavesByBot = new Map()
+    const assignedLeafIds = new Set()
 
-    const edgesHtml = layout.edges
-      .map((e) => {
-        const cls =
-          e.kind === 'depends'
-            ? 'lt-edge-depends'
-            : e.kind === 'chat'
-              ? 'lt-edge-chat'
-              : e.kind === 'owns'
-                ? 'lt-edge-owns'
-                : 'lt-edge-executes'
-        const marker =
-          e.kind === 'depends'
-            ? 'url(#lt-arrow-dep)'
-            : e.kind === 'chat'
-              ? 'url(#lt-arrow-chat)'
-              : 'url(#lt-arrow-exec)'
-        return `<path class="lt-edge ${cls}" d="${e.path}" marker-end="${marker}" />`
-      })
-      .join('')
+    for (const e of edges) {
+      const src = byId.get(e.from)
+      const dst = byId.get(e.to)
+      if (!src || !dst) continue
+      if (src.kind === 'bot' && dst.kind === 'item') {
+        if (!itemsByBot.has(src.id)) itemsByBot.set(src.id, [])
+        if (!itemsByBot.get(src.id).some((x) => x.id === dst.id)) itemsByBot.get(src.id).push(dst)
+      } else if (src.kind === 'item' && (dst.kind === 'worker' || dst.kind === 'chat')) {
+        if (!leavesByItem.has(src.id)) leavesByItem.set(src.id, [])
+        if (!leavesByItem.get(src.id).some((x) => x.id === dst.id)) leavesByItem.get(src.id).push(dst)
+        assignedLeafIds.add(dst.id)
+      } else if (src.kind === 'bot' && (dst.kind === 'worker' || dst.kind === 'chat')) {
+        if (!directLeavesByBot.has(src.id)) directLeavesByBot.set(src.id, [])
+        if (!directLeavesByBot.get(src.id).some((x) => x.id === dst.id)) directLeavesByBot.get(src.id).push(dst)
+        assignedLeafIds.add(dst.id)
+      }
+    }
 
-    const nodesHtml = (topo.nodes || [])
-      .map((n) => {
-        const p = layout.posById[n.id]
-        if (!p) return ''
+    const botByName = new Map(bots.map((b) => [b.botName, b]))
+    for (const n of nodes) {
+      if (n.kind === 'item') {
+        const b = botByName.get(n.botName)
+        if (b) {
+          if (!itemsByBot.has(b.id)) itemsByBot.set(b.id, [])
+          if (!itemsByBot.get(b.id).some((x) => x.id === n.id)) itemsByBot.get(b.id).push(n)
+        }
+      } else if ((n.kind === 'worker' || n.kind === 'chat') && !assignedLeafIds.has(n.id)) {
+        const b = botByName.get(n.botName)
+        if (b) {
+          if (!directLeavesByBot.has(b.id)) directLeavesByBot.set(b.id, [])
+          directLeavesByBot.get(b.id).push(n)
+          assignedLeafIds.add(n.id)
+        }
+      }
+    }
+
+    const treeGroupsHtml = bots
+      .map((b) => {
+        const isSelectedBot = state.selectedBot === b.botName
+        const botItems = itemsByBot.get(b.id) || []
+        const botDirectLeaves = (directLeavesByBot.get(b.id) || []).filter(
+          (lf) => !botItems.some((it) => (leavesByItem.get(it.id) || []).some((x) => x.id === lf.id))
+        )
+
+        const itemsHtml = botItems
+          .map((it) => {
+            const isSelected = state.selectedNodeNum === it.itemNumber
+            const leaves = leavesByItem.get(it.id) || []
+            const cleanTitle = (it.title || '').replace(/^#\d+\s*/, '')
+            const metaText = [it.priority, it.subtitle].filter(Boolean).join(' · ')
+            return `
+              <div class="live-tree-item-group">
+                <button
+                  type="button"
+                  class="live-topo-node kind-item live-tree-row live-tree-item ${isSelected ? 'is-focused' : ''}"
+                  data-action="select-node"
+                  data-node="${it.itemNumber}"
+                  data-bot="${esc(it.botName)}"
+                  title="点击查看 Item #${it.itemNumber} 详情与关联 Worker"
+                >
+                  <div class="op-row-body">
+                    <div class="op-row-top">
+                      <div class="op-row-title-wrap">
+                        <span class="item-num mono">#${it.itemNumber}</span>
+                        <span class="lt-row-title">${esc(cleanTitle)}</span>
+                      </div>
+                      <span class="qbadge op-status-badge"><span class="sq sq-ok"></span><span>${esc(it.badge || 'Running')}</span></span>
+                    </div>
+                    ${metaText ? `<div class="op-row-sub">${esc(metaText)}</div>` : ''}
+                  </div>
+                </button>
+                ${
+                  leaves.length > 0
+                    ? `<div class="live-tree-leaves">${leaves.map((lf) => renderLiveTreeLeaf(lf)).join('')}</div>`
+                    : ''
+                }
+              </div>
+            `
+          })
+          .join('')
+
+        const directLeavesHtml =
+          botDirectLeaves.length > 0
+            ? `<div class="live-tree-direct-leaves">${botDirectLeaves.map((lf) => renderLiveTreeLeaf(lf)).join('')}</div>`
+            : ''
+
         return `
-          <div class="live-topo-node-wrap" style="left:${p.x}px;top:${p.y}px;width:${p.width}px;height:${p.height}px;">
-            ${renderLiveTopologyNodeCard(n)}
+          <div class="live-tree-bot-group">
+            <button
+              type="button"
+              class="live-topo-node kind-bot live-tree-row live-tree-bot ${isSelectedBot ? 'is-focused' : ''}"
+              data-action="live-topo-bot"
+              data-bot="${esc(b.botName)}"
+              title="点击按 Bot「${esc(b.botName)}」筛选（再次点击恢复全部）"
+            >
+              <div class="lt-bot-left">
+                <span class="sq sq-ok"></span>
+                <span class="lt-bot-name">bot:${esc(b.botName)}</span>
+                ${b.hostLabel ? `<span class="lt-host-tag mono">${esc(b.hostLabel)}</span>` : ''}
+              </div>
+              <span class="qbadge mono">${esc(b.badge || '活跃')}</span>
+            </button>
+            ${
+              itemsHtml || directLeavesHtml
+                ? `<div class="live-tree-branch">${itemsHtml}${directLeavesHtml}</div>`
+                : ''
+            }
           </div>
         `
       })
@@ -3305,50 +3517,23 @@
     const modeSwitchHtml = options.showModeToggle
       ? `
         <div class="topo-mode-switch" role="tablist" aria-label="拓扑模式">
-          <button type="button" class="topo-mode-btn ${options.activeMode === 'deps' ? 'active' : ''}" data-action="dag-topo-mode" data-mode="deps">🔗 依赖链</button>
-          <button type="button" class="topo-mode-btn ${options.activeMode === 'live' ? 'active' : ''}" data-action="dag-topo-mode" data-mode="live">🔥 实时并发</button>
+          <button type="button" class="topo-mode-btn ${options.activeMode === 'deps' ? 'active' : ''}" data-action="dag-topo-mode" data-mode="deps">依赖链</button>
+          <button type="button" class="topo-mode-btn ${options.activeMode === 'live' ? 'active' : ''}" data-action="dag-topo-mode" data-mode="live">实时拓扑</button>
         </div>
       `
       : ''
 
     return `
       <section class="deck-section live-topo-section">
-        <div class="section-bar">
-          <div class="section-title">
-            <span>⚡ 实时运行并发拓扑图</span>
-            <span class="section-meta">
-              ${sum.activeBots || 0} Bot → ${sum.runningItems || 0} 任务 → ${sum.runningWorkers || 0} Worker${sum.activeChats ? ` + ${sum.activeChats} 对话` : ''}${sum.itemDependencyEdges ? ` · ${sum.itemDependencyEdges} 条任务依赖边` : ''} · 🔥 真实并发 ${sum.totalConcurrency || 0}
-            </span>
-          </div>
-          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+        <div class="sec-lbl live-topo-sec-lbl">
+          <span class="live-topo-sec-title" title="⚡ 实时运行并发拓扑图">⚡ 实时运行并发拓扑图</span>
+          <div class="live-topo-sec-actions">
             ${modeSwitchHtml}
-            <button type="button" class="icon-btn" data-action="open-workers-view" data-filter="running" title="查看全部 Worker 并发明细">
-              ⚙ Worker 列表
-            </button>
-            <button type="button" class="icon-btn" data-action="toggle-dir" title="切换拓扑流向">
-              ${effectiveDir === 'LR' ? '⇄ 水平流' : '⇅ 垂直流'}
-            </button>
+            <span class="mono live-tag">LIVE · ${sum.totalConcurrency || 0}</span>
           </div>
         </div>
-        <div class="dag-canvas-shell live-topo-shell">
-          <div class="dag-stage live-topo-stage" style="width:${layout.width}px;height:${layout.height}px;min-width:100%;">
-            ${headersHtml}
-            <svg class="dag-edges-svg live-topo-edges-svg" style="width:${layout.width}px;height:${layout.height}px;" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}" height="${layout.height}">
-              <defs>
-                <marker id="lt-arrow-exec" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#10b981" />
-                </marker>
-                <marker id="lt-arrow-chat" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#06b6d4" />
-                </marker>
-                <marker id="lt-arrow-dep" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-                  <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f59e0b" />
-                </marker>
-              </defs>
-              ${edgesHtml}
-            </svg>
-            ${nodesHtml}
-          </div>
+        <div class="op-list live-tree-list" role="tree" aria-label="Bot → 任务 → Worker / 对话三层实时拓扑">
+          ${treeGroupsHtml}
         </div>
       </section>
     `
@@ -3611,7 +3796,7 @@
 
     return `
       ${noticeHtml}
-      <section class="concurrency-hero" role="region" aria-label="真实并发汇总">
+      <section class="concurrency-hero" role="region" aria-label="Worker 并发监控 · 真实并发汇总">
         <button type="button" class="conc-kpi-card kpi-total ${conc.totalConcurrency > 0 ? 'is-hot' : ''}" data-action="jump-running-topology" title="${esc(conc.formula)} — 点击查看实时运行拓扑图">
           <div class="conc-kpi-label">🔥 真实总并发</div>
           <div class="conc-kpi-val">${conc.totalConcurrency}</div>
@@ -5096,78 +5281,149 @@
         ? state.board.concurrency.totalConcurrency
         : (boardWs ? boardWs.active : 0) + boardChatCount
 
-    const subStatus =
-      state.view === 'dag' && dag && dag.stats
-        ? `<span class="live-dot"></span><span>🔥 真实并发 ${headerConc.totalConcurrency}（${headerConc.runningWorkers}W + ${headerConc.activeChats}对话） · ${visibleEdgeCount} ${state.showDone ? '总' : '活跃'}依赖边</span>`
-        : state.view === 'workers' && dag
-          ? `<span class="live-dot"></span><span>⚙ ${headerConc.runningWorkers} 运行中${headerConc.waitingWorkers ? ` · ${headerConc.waitingWorkers} 等待` : ''} · 💬 ${headerConc.activeChats} 对话 · 🔥 真实并发 ${headerConc.totalConcurrency}</span>`
-          : state.view === 'planning'
-            ? `<span class="live-dot"></span><span>${esc(planningSubText)}</span>`
-            : state.view === 'board' && state.board
-              ? `<span class="live-dot"></span><span>🔥 真实并发 ${boardTotalConc}（${boardWs ? boardWs.active : 0}W + ${boardChatCount}对话） · ${state.board.bots.length} Bot</span>`
-              : `<span class="live-dot"></span><span>Bot 工作区与会话看板</span>`
+    const dagStats = (dag && dag.stats) || {
+      totalOpen: 0,
+      working: 0,
+      ready: 0,
+      blocked: 0,
+      needsYou: 0,
+      waiting: 0,
+      done: 0
+    }
+    const blockedCountAll = Number(dagStats.blocked) || 0
+    const waitingCountAll = Number(dagStats.waiting) || 0
+    const readyCountAll = Number(dagStats.ready) || 0
 
-    const brandTitleText =
-      state.view === 'dag'
-        ? '机器人任务拓扑工坊'
-        : state.view === 'workers'
-          ? 'Worker 并发监控'
-          : state.view === 'planning'
-            ? '项目规划视图'
-            : 'Bot 项目看板'
-    const brandIconText =
-      state.view === 'workers' ? '⚙' : state.view === 'planning' ? '📅' : '🤖'
+    // Compute idle bots count (ready to dispatch immediately) aligned with OrcaBar
+    const idleBotCount = bots.length > 0
+      ? bots.filter((b) => (Number(b.activeWorkerCount) || 0) === 0 && (Number(b.runningChatCount) || 0) === 0).length
+      : readyCountAll
+
+    const kpiConc = state.view === 'board' && state.board ? boardTotalConc : headerConc.totalConcurrency
+    const kpiWorkers = state.view === 'board' && state.board ? (boardWs ? boardWs.active : 0) : headerConc.runningWorkers
+    const kpiChats = state.view === 'board' && state.board ? boardChatCount : headerConc.activeChats
+
+    const headerStatusBadgeHtml =
+      totalNeedsAll > 0
+        ? `<button type="button" class="qbadge qbadge-hot header-needs-pill" data-action="global-focus-needs" title="快速定位全部待你拍板的任务（共 ${totalNeedsAll} 项）"><span class="sq sq-hot"></span><span>${totalNeedsAll} 待拍板</span></button>`
+        : blockedCountAll > 0
+          ? `<button type="button" class="qbadge qbadge-warn" data-action="filter-status" data-status="blocked" title="查看 ${blockedCountAll} 项上游阻塞"><span class="sq sq-warn"></span><span>${blockedCountAll} 阻塞</span></button>`
+          : `<span class="qbadge qbadge-ok" title="当前无阻塞或待拍板项"><span class="sq sq-ok"></span><span>0 阻塞</span></span>`
+
+    const hasActiveSecondaryFilter = Boolean(
+      selectedBot !== 'all' ||
+        selectedHost !== 'all' ||
+        state.statusFilter !== 'all' ||
+        (state.dagSearch && state.dagSearch.trim().length > 0)
+    )
+
+    const filterStatusChipsHtml = `
+      <div class="filter-drawer-chips" role="toolbar" aria-label="任务状态筛选">
+        <button type="button" aria-pressed="${state.statusFilter === 'all'}" class="f-chip ${state.statusFilter === 'all' ? 'on' : ''}" data-action="filter-status" data-status="all"><span>全部</span><span class="cap-count">${dagStats.totalOpen || 0}</span></button>
+        <button type="button" aria-pressed="${state.statusFilter === 'working'}" class="f-chip ${state.statusFilter === 'working' ? 'on' : ''}" data-action="filter-status" data-status="working"><span>运行中</span><span class="cap-count">${dagStats.working || 0}</span></button>
+        <button type="button" aria-pressed="${state.statusFilter === 'ready'}" class="f-chip ${state.statusFilter === 'ready' ? 'on' : ''}" data-action="filter-status" data-status="ready"><span>可并发</span><span class="cap-count">${readyCountAll}</span></button>
+        <button type="button" aria-pressed="${state.statusFilter === 'blocked'}" class="f-chip ${state.statusFilter === 'blocked' ? 'on' : ''}" data-action="filter-status" data-status="blocked"><span>⏳ 等上游</span><span class="cap-count">${blockedCountAll}</span></button>
+        <button type="button" aria-pressed="${state.statusFilter === 'waiting'}" class="f-chip ${state.statusFilter === 'waiting' ? 'on' : ''}" data-action="filter-status" data-status="waiting"><span>⏰ 外部等待</span><span class="cap-count">${waitingCountAll}</span></button>
+        <button type="button" aria-pressed="${state.statusFilter === 'needs_you'}" class="f-chip ${state.statusFilter === 'needs_you' ? 'on' : ''}" data-action="filter-status" data-status="needs_you"><span>待拍板</span><span class="cap-count">${dagStats.needsYou || 0}</span></button>
+        <button type="button" aria-pressed="${state.showDone}" class="f-chip ${state.showDone ? 'on' : ''}" data-action="toggle-done"><span>已结项</span><span class="cap-count">${dagStats.done || 0}</span></button>
+      </div>
+    `
+
+    const activeScopeTagHtml = hasActiveSecondaryFilter
+      ? `<button type="button" class="scope-clear-btn mono" data-action="clear-dag-filters" title="清除当前筛选条件">${esc(selectedBot !== 'all' ? `bot:${selectedBot}` : state.statusFilter !== 'all' ? state.statusFilter : '已筛选')} ×</button>`
+      : ''
 
     root.innerHTML = `
-      <header class="cmd-header">
-        <div class="brand-group">
-          <div class="brand-icon" aria-hidden="true">${brandIconText}</div>
-          <div class="brand-title-wrap">
-            <div class="brand-title">${brandTitleText}</div>
-            <div class="brand-sub">${subStatus}</div>
+      <div class="cmd-top-sticky">
+        <header class="cmd-header">
+          <div class="brand-group">
+            <span class="brand-title">Bot 项目看板</span>
+            ${headerStatusBadgeHtml}
           </div>
-        </div>
-        <div class="header-controls">
-          <div class="view-switch" role="tablist" aria-label="视图切换">
-            <button type="button" role="tab" aria-selected="${state.view === 'dag'}" class="view-btn ${state.view === 'dag' ? 'active' : ''}" data-action="switch-view" data-view="dag">🤖 拓扑工坊</button>
-            <button type="button" role="tab" aria-selected="${state.view === 'workers'}" class="view-btn view-btn-workers ${state.view === 'workers' ? 'active' : ''}" data-action="switch-view" data-view="workers">
-              <span>⚙ Worker</span>
-              <span class="tab-live-badge ${liveWorkerBadgeCount > 0 ? 'is-live' : ''}">${liveWorkerBadgeCount}</span>
+          <div class="header-controls">
+            <button
+              type="button"
+              class="icon-btn filter-toggle-btn ${state.filterDrawerOpen ? 'open' : ''} ${hasActiveSecondaryFilter ? 'has-filter' : ''}"
+              data-action="toggle-filter-drawer"
+              aria-expanded="${state.filterDrawerOpen}"
+              title="展开搜索、Bot 筛选与壁纸外观设置"
+            >筛选${hasActiveSecondaryFilter ? '<span class="filter-active-dot" aria-hidden="true"></span>' : ''}</button>
+            <button type="button" class="icon-btn refresh-btn ${isRefreshing ? 'spinning' : ''}" ${isRefreshing ? 'disabled' : ''} data-action="refresh-all" title="立即刷新">
+              <span class="spin-glyph">↻</span>
             </button>
-            <button type="button" role="tab" aria-selected="${state.view === 'planning'}" class="view-btn ${state.view === 'planning' ? 'active' : ''}" data-action="switch-view" data-view="planning">📅 规划视图</button>
-            <button type="button" role="tab" aria-selected="${state.view === 'board'}" class="view-btn ${state.view === 'board' ? 'active' : ''}" data-action="switch-view" data-view="board">📋 看板列表</button>
           </div>
-          ${hostControlHtml}
-          ${
-            isDagBackedView
-              ? `<select class="bot-select" aria-label="选择 Bot" data-action="dag-select-bot">${botSelectOptions}</select>`
-              : ''
-          }
-          ${
-            totalNeedsAll > 0
-              ? `<button type="button" class="header-needs-pill" data-action="global-focus-needs" title="快速定位全部待你拍板的任务（共 ${totalNeedsAll} 项）">🟡 ${totalNeedsAll} 待拍板</button>`
-              : ''
-          }
-          <button
-            type="button"
-            class="icon-btn appearance-trigger-btn ${state.appearanceOpen ? 'active' : ''}"
-            data-action="toggle-appearance"
-            aria-expanded="${state.appearanceOpen}"
-            aria-haspopup="dialog"
-            title="外观与壁纸设置"
-          >🎨</button>
-          <button type="button" class="icon-btn ${isRefreshing ? 'spinning' : ''}" ${isRefreshing ? 'disabled' : ''} data-action="refresh-all" title="立即刷新">
-            <span class="spin-glyph">↻</span>
-          </button>
+        </header>
+
+        <div class="filter-drawer ${state.filterDrawerOpen ? 'is-open' : ''}" role="region" aria-label="筛选与外观设置">
+          <div class="filter-drawer-row">
+            <input
+              type="search"
+              class="f-input"
+              data-action="dag-search"
+              value="${esc(state.dagSearch || '')}"
+              placeholder="搜索项目、Item 编号或 Bot…"
+              aria-label="搜索任务"
+            />
+          </div>
+          <div class="filter-drawer-row filter-drawer-controls">
+            ${hostControlHtml}
+            ${
+              isDagBackedView
+                ? `<select class="bot-select" aria-label="选择 Bot" data-action="dag-select-bot">${botSelectOptions}</select>`
+                : ''
+            }
+            <button
+              type="button"
+              class="icon-btn appearance-trigger-btn ${state.appearanceOpen ? 'active' : ''}"
+              data-action="toggle-appearance"
+              aria-expanded="${state.appearanceOpen}"
+              aria-haspopup="dialog"
+              title="外观与壁纸设置"
+            >外观与壁纸</button>
+          </div>
+          ${filterStatusChipsHtml}
         </div>
-      </header>
+
+        <div class="cmd-layer2">
+          <div class="kpi-strip" role="region" aria-label="实时并发核心指标">
+            <button type="button" class="ks-cell" data-action="jump-running-topology" title="查看实时运行并发拓扑">
+              <div class="ks-l">运行并发</div>
+              <div class="ks-v mono ${kpiConc > 0 ? 'is-live' : ''}">${kpiConc}</div>
+              <div class="ks-s mono">${kpiWorkers}W + ${kpiChats} 对话</div>
+            </button>
+            <button type="button" class="ks-cell" data-action="${totalNeedsAll > 0 ? 'global-focus-needs' : 'filter-status'}" data-status="needs_you" title="查看待你拍板事项">
+              <div class="ks-l">待拍板</div>
+              <div class="ks-v mono ${totalNeedsAll > 0 ? 'is-hot' : ''}">${totalNeedsAll}</div>
+              <div class="ks-s">${totalNeedsAll > 0 ? '点击去拍板' : '无需介入'}</div>
+            </button>
+            <button type="button" class="ks-cell" data-action="filter-status" data-status="ready" title="查看可立刻并发的空闲 Bot 与就绪任务">
+              <div class="ks-l">可立刻并发</div>
+              <div class="ks-v mono">${idleBotCount}</div>
+              <div class="ks-s">${readyCountAll > 0 ? `空闲 Bot · ${readyCountAll} 就绪` : '空闲 Bot'}</div>
+            </button>
+          </div>
+
+          <div class="linear-tab-bar">
+            <div class="view-switch" role="tablist" aria-label="视图切换">
+              <button type="button" role="tab" aria-selected="${state.view === 'dag'}" class="view-btn ${state.view === 'dag' ? 'active' : ''}" data-action="switch-view" data-view="dag">拓扑工坊</button>
+              <button type="button" role="tab" aria-selected="${state.view === 'workers'}" class="view-btn view-btn-workers ${state.view === 'workers' ? 'active' : ''}" data-action="switch-view" data-view="workers">
+                <span>⚙ Worker</span>
+                <span class="tab-live-badge ${liveWorkerBadgeCount > 0 ? 'is-live' : ''} mono">${liveWorkerBadgeCount}</span>
+              </button>
+              <button type="button" role="tab" aria-selected="${state.view === 'planning'}" class="view-btn ${state.view === 'planning' ? 'active' : ''}" data-action="switch-view" data-view="planning">规划</button>
+              <button type="button" role="tab" aria-selected="${state.view === 'board'}" class="view-btn ${state.view === 'board' ? 'active' : ''}" data-action="switch-view" data-view="board">看板列表</button>
+            </div>
+            ${activeScopeTagHtml}
+          </div>
+        </div>
+      </div>
       ${renderAppearancePopover()}
       <main class="main-body">
         ${state.view === 'dag' ? renderDagView() : state.view === 'workers' ? renderWorkersView() : state.view === 'planning' ? renderPlanningView() : renderBoardView()}
       </main>
       <footer class="cmd-footer">
-        <span>Bot DAG Command Deck · ${PANEL_VERSION}</span>
-        <span class="cmd-footer-sync">${updatedAt ? `更新于 ${formatAgo(updatedAt)}前 · 15s 自动同步` : '实时连接 Orca Worker'}</span>
+        <span class="mono">Bot 项目看板 · ${PANEL_VERSION}</span>
+        <span class="cmd-footer-sync mono">${updatedAt ? `更新于 ${formatAgo(updatedAt)}前 · 15s 同步` : '实时连接 Orca Worker'}</span>
       </footer>
     `
   }
@@ -5195,6 +5451,23 @@
     const target = rawTarget && rawTarget.closest ? rawTarget.closest('[data-action]') : null
     if (!target) return
     const action = target.getAttribute('data-action')
+
+    if (action === 'toggle-filter-drawer') {
+      state.filterDrawerOpen = !state.filterDrawerOpen
+      render()
+      return
+    }
+
+    if (action === 'clear-dag-filters') {
+      state.selectedBot = 'all'
+      state.selectedHost = 'all'
+      state.statusFilter = 'all'
+      state.dagSearch = ''
+      state.selectedNodeNum = null
+      render()
+      void refreshDag(true)
+      return
+    }
 
     if (action === 'toggle-appearance') {
       state.appearanceOpen = !state.appearanceOpen
@@ -6023,6 +6296,11 @@
     }
     if (action === 'board-select-bot') {
       state.boardManualBot = target.value
+      render()
+      return
+    }
+    if (action === 'dag-search') {
+      state.dagSearch = target.value || ''
       render()
       return
     }
