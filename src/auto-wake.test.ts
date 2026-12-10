@@ -525,7 +525,7 @@ test('panel UI VM (v0.8.1): splits blocked vs waiting filters, collapses schedul
   await new Promise((r) => setTimeout(r, 20))
 
   // 1) Top filter split: "⏳ 等上游" shows ONLY 1 (#177), "⏰ 外部等待" shows 4!
-  assert.ok(renderedHtml.includes('v0.9.0'))
+  assert.ok(renderedHtml.includes('v0.9.1'))
   assert.ok(renderedHtml.includes('<span>⏳ 等上游</span><span class="cap-count">1</span>'))
   assert.ok(renderedHtml.includes('<span>⏰ 外部等待</span><span class="cap-count">4</span>'))
 

@@ -1,10 +1,13 @@
 ;(function () {
   'use strict'
 
-  const POLL_INTERVAL_MS = 15_000
+  const POLL_INTERVAL_MS = 45_000
+  const PUSH_FRESH_WINDOW_MS = 30_000
   const REQUEST_TIMEOUT_MS = 25_000
-  const PANEL_VERSION = 'v0.9.0'
+  const PANEL_VERSION = 'v0.9.1'
   const APPEARANCE_STORAGE_KEY = 'bot-projects-board.appearance.v1'
+  const DAG_STORAGE_KEY = 'bot-projects-board.dag-snapshot.v1'
+  const MAX_DAG_STORAGE_BYTES = 180_000
   const MAX_CUSTOM_DATA_URL_LEN = 360_000
 
   const ANIME_WALLPAPER_PRESETS = [
@@ -115,6 +118,7 @@
   let disposables = []
   let lastDagPayloadKey = ''
   let lastBoardPayloadKey = ''
+  let lastDagPushAt = 0
 
   // ---------------------------------------------------------------------------
   // Utilities
@@ -292,6 +296,124 @@
       // ignore corrupt local cache
     }
     applyWallpaperToDom()
+  }
+
+  function compactDagNodeForStorage(n, maxTextLen) {
+    if (!n || typeof n !== 'object') return n
+    const trimStr = (s) =>
+      typeof s === 'string' && s.length > maxTextLen ? s.slice(0, maxTextLen) + '…' : s
+    return {
+      ...n,
+      description: maxTextLen > 0 ? trimStr(n.description) : null,
+      doneMeans: maxTextLen > 0 ? trimStr(n.doneMeans) : null,
+      closeNote: maxTextLen > 0 ? trimStr(n.closeNote) : null,
+      comments: []
+    }
+  }
+
+  function buildCompactDagForLocalStorage(snap) {
+    if (!snap || typeof snap !== 'object' || !Array.isArray(snap.nodes) || !snap.stats) return null
+    const openNodes = []
+    const closedNodes = []
+    for (const n of snap.nodes) {
+      if (!n || typeof n !== 'object') continue
+      if (n.dagStatus === 'done' || n.dagStatus === 'cancelled') {
+        closedNodes.push(n)
+      } else {
+        openNodes.push(n)
+      }
+    }
+    const buildPayload = (maxClosed, maxTextLen, includeFinishedWorkers) => {
+      const keptNodes = [
+        ...openNodes.map((n) => compactDagNodeForStorage(n, maxTextLen)),
+        ...closedNodes.slice(0, maxClosed).map((n) => compactDagNodeForStorage(n, 0))
+      ]
+      const keptNums = new Set(keptNodes.map((n) => n.number))
+      const keptEdges = Array.isArray(snap.edges)
+        ? snap.edges.filter((e) => e && keptNums.has(e.from) && keptNums.has(e.to))
+        : []
+      const keptWorkers = Array.isArray(snap.workers)
+        ? includeFinishedWorkers
+          ? snap.workers.slice(0, 60)
+          : snap.workers.filter((w) => w && (w.lifecycle === 'running' || w.lifecycle === 'waiting'))
+        : []
+      return {
+        version: 1,
+        savedAt: Date.now(),
+        dag: {
+          ...snap,
+          nodes: keptNodes,
+          edges: keptEdges,
+          workers: keptWorkers,
+          ...(Array.isArray(snap.globalNeedsYouItems)
+            ? {
+                globalNeedsYouItems: snap.globalNeedsYouItems.map((n) =>
+                  compactDagNodeForStorage(n, maxTextLen)
+                )
+              }
+            : {})
+        }
+      }
+    }
+    const candidates = [
+      buildPayload(24, 160, true),
+      buildPayload(0, 80, false),
+      buildPayload(0, 0, false)
+    ]
+    for (const cand of candidates) {
+      try {
+        const raw = JSON.stringify(cand)
+        if (raw.length <= MAX_DAG_STORAGE_BYTES) return raw
+      } catch {
+        // try tighter candidate
+      }
+    }
+    return null
+  }
+
+  function saveDagToLocalStorage(snap) {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage || typeof localStorage.setItem !== 'function') {
+        return
+      }
+      if (!snap || typeof snap !== 'object' || !Array.isArray(snap.nodes) || !snap.stats) return
+      // Only persist the default global scope ('all' bots / 'all' hosts) so cold mount restores accurately
+      const snapBot = snap.selectedBot || 'all'
+      const snapHost = snap.selectedHost || 'all'
+      if (snapBot !== 'all' || snapHost !== 'all') return
+      const raw = buildCompactDagForLocalStorage(snap)
+      if (!raw) return
+      localStorage.setItem(DAG_STORAGE_KEY, raw)
+    } catch {
+      // ignore storage quota / private mode failures
+    }
+  }
+
+  function loadDagFromLocalStorage() {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage || typeof localStorage.getItem !== 'function') {
+        return false
+      }
+      const raw = localStorage.getItem(DAG_STORAGE_KEY)
+      if (!raw || raw.length > MAX_DAG_STORAGE_BYTES * 2) return false
+      const parsed = JSON.parse(raw)
+      if (!parsed || parsed.version !== 1 || !parsed.dag || typeof parsed.dag !== 'object') {
+        return false
+      }
+      const dag = parsed.dag
+      if (!Array.isArray(dag.nodes) || !Array.isArray(dag.bots) || !dag.stats || typeof dag.stats !== 'object') {
+        return false
+      }
+      if (dag.selectedBot && dag.selectedBot !== 'all') return false
+      if (dag.selectedHost && dag.selectedHost !== 'all') return false
+      state.dag = dag
+      state.dagLoading = false
+      state.dagError = null
+      lastDagPayloadKey = snapshotDataSignature(dag)
+      return true
+    } catch {
+      return false
+    }
   }
 
   async function hydrateAppearanceFromOrcaSettings() {
@@ -1209,6 +1331,15 @@
     return running > 0
   }
 
+  function wantsClosedDagItems() {
+    return Boolean(
+      state.showDone ||
+        state.statusFilter === 'done' ||
+        state.planningShowCompletedGroups ||
+        Object.values(state.planningExpandedDoneGroups || {}).some(Boolean)
+    )
+  }
+
   async function refreshDag(force) {
     if (dagInFlight) {
       if (force) pendingDagForce = true
@@ -1229,11 +1360,15 @@
       if (state.selectedHost && state.selectedHost !== 'all') {
         input.environment = state.selectedHost
       }
+      if (wantsClosedDagItems()) {
+        input.showDone = true
+      }
       const snap = await requestWorker('dag.get', input)
       const nextKey = snapshotDataSignature(snap)
       const prevBot = state.selectedBot
       state.dag = snap
       state.dagError = null
+      saveDagToLocalStorage(snap)
       if (snap && typeof snap.selectedHost === 'string' && snap.selectedHost) {
         state.selectedHost = snap.selectedHost
       }
@@ -5784,6 +5919,9 @@
       if (gKey) {
         state.planningExpandedDoneGroups[gKey] = !state.planningExpandedDoneGroups[gKey]
         render()
+        if (state.planningExpandedDoneGroups[gKey] && !(state.dag && state.dag.includesClosed)) {
+          void refreshDag(false)
+        }
       }
       return
     }
@@ -5800,11 +5938,14 @@
     if (action === 'planning-toggle-completed-groups') {
       state.planningShowCompletedGroups = !state.planningShowCompletedGroups
       render()
+      if (state.planningShowCompletedGroups && !(state.dag && state.dag.includesClosed)) {
+        void refreshDag(false)
+      }
       return
     }
 
     if (action === 'refresh-all') {
-      if (state.view === 'dag' || state.view === 'planning') void refreshDag(true)
+      if (state.view === 'dag' || state.view === 'workers' || state.view === 'planning') void refreshDag(true)
       else void refreshBoard(true)
       return
     }
@@ -6065,6 +6206,9 @@
     if (action === 'toggle-done') {
       state.showDone = !state.showDone
       render()
+      if (state.showDone && !(state.dag && state.dag.includesClosed)) {
+        void refreshDag(false)
+      }
       return
     }
 
@@ -6367,6 +6511,10 @@
     pollTimer = setInterval(() => {
       if (document.hidden) return
       if (state.view === 'dag' || state.view === 'workers' || state.view === 'planning') {
+        // Watchdog pull: skip if worker push (`dag.updated`) arrived within PUSH_FRESH_WINDOW_MS (30s)
+        if (lastDagPushAt > 0 && Date.now() - lastDagPushAt < PUSH_FRESH_WINDOW_MS) {
+          return
+        }
         void refreshDag(false)
       } else {
         void refreshBoard()
@@ -6428,8 +6576,19 @@
       )
       disposables.push(
         window.orca.plugin.on('dag.updated', (snap) => {
+          if (!snap || typeof snap !== 'object') return
+          const snapBot = snap.selectedBot || 'all'
+          const snapHost = snap.selectedHost || 'all'
+          if (state.selectedBot && snapBot !== state.selectedBot) return
+          if (state.selectedHost && state.selectedHost !== 'all' && snapHost !== state.selectedHost) {
+            return
+          }
+          lastDagPushAt = Date.now()
           const nextKey = snapshotDataSignature(snap)
           state.dag = snap
+          state.dagLoading = false
+          state.dagError = null
+          saveDagToLocalStorage(snap)
           const isDagBacked = state.view === 'dag' || state.view === 'workers' || state.view === 'planning'
           if (isDagBacked && nextKey !== lastDagPayloadKey) {
             lastDagPayloadKey = nextKey
@@ -6539,6 +6698,12 @@
       }
       disposables = []
     })
+
+    // L3 localStorage instant warmup: render immediately on mount without boot-splash flicker
+    const warmedFromLocalStorage = loadDagFromLocalStorage()
+    if (warmedFromLocalStorage) {
+      render()
+    }
 
     // Default to DAG Command Deck immediately
     void refreshDag(false)

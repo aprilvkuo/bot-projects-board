@@ -114,7 +114,10 @@ test('v0.5.7 paired-host regression: MacBook (0 local bots) paired to Mac mini p
 
     // Paired Mac mini runtime (`--environment mac-mini`)
     if (env === 'mac-mini') {
-      if (stripped === 'bot item list --bot rsi-kaggle --all --limit 100') {
+      if (
+        stripped === 'bot item list --bot rsi-kaggle --limit 100' ||
+        stripped === 'bot item list --bot rsi-kaggle --all --limit 100'
+      ) {
         return {
           stdout: JSON.stringify({
             ok: true,
@@ -147,7 +150,10 @@ test('v0.5.7 paired-host regression: MacBook (0 local bots) paired to Mac mini p
           stderr: ''
         }
       }
-      if (stripped === 'bot item list --bot egg --all --limit 100') {
+      if (
+        stripped === 'bot item list --bot egg --limit 100' ||
+        stripped === 'bot item list --bot egg --all --limit 100'
+      ) {
         return {
           stdout: JSON.stringify({
             ok: true,
@@ -422,7 +428,10 @@ test('v0.5.7 paired-host discovery: falls back to `orca host list` when root `bo
           stderr: ''
         }
       }
-      if (stripped === 'bot item list --bot dashboard --all --limit 100') {
+      if (
+        stripped === 'bot item list --bot dashboard --limit 100' ||
+        stripped === 'bot item list --bot dashboard --all --limit 100'
+      ) {
         return {
           stdout: JSON.stringify({
             ok: true,
@@ -491,7 +500,10 @@ test('v0.5.7 multi-host disambiguation: same-name bots across local + paired ser
       if (stripped === 'host list') {
         return { stdout: JSON.stringify({ ok: true, result: { hosts: [] } }), stderr: '' }
       }
-      if (stripped === 'bot item list --bot egg --all --limit 100') {
+      if (
+        stripped === 'bot item list --bot egg --limit 100' ||
+        stripped === 'bot item list --bot egg --all --limit 100'
+      ) {
         return {
           stdout: JSON.stringify({
             ok: true,
@@ -510,7 +522,10 @@ test('v0.5.7 multi-host disambiguation: same-name bots across local + paired ser
       }
     }
     if (env === 'mac-mini') {
-      if (stripped === 'bot item list --bot egg --all --limit 100') {
+      if (
+        stripped === 'bot item list --bot egg --limit 100' ||
+        stripped === 'bot item list --bot egg --all --limit 100'
+      ) {
         return {
           stdout: JSON.stringify({
             ok: true,
@@ -684,7 +699,7 @@ test('v0.5.7 panel UI: hides host controls on single-local-host, renders paired-
     workers: []
   })
   const localUi = await runPanel(localSnap)
-  assert.ok(localUi.getHtml().includes('v0.9.0'))
+  assert.ok(localUi.getHtml().includes('v0.9.1'))
   assert.ok(!localUi.getHtml().includes('host-source-pill'))
   assert.ok(!localUi.getHtml().includes('dag-select-host'))
 
