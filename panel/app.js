@@ -4,7 +4,7 @@
   const POLL_INTERVAL_MS = 45_000
   const PUSH_FRESH_WINDOW_MS = 30_000
   const REQUEST_TIMEOUT_MS = 25_000
-  const PANEL_VERSION = 'v0.9.1'
+  const PANEL_VERSION = 'v0.9.2'
   const APPEARANCE_STORAGE_KEY = 'bot-projects-board.appearance.v1'
   const DAG_STORAGE_KEY = 'bot-projects-board.dag-snapshot.v1'
   const MAX_DAG_STORAGE_BYTES = 180_000

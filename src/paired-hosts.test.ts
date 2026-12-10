@@ -699,7 +699,7 @@ test('v0.5.7 panel UI: hides host controls on single-local-host, renders paired-
     workers: []
   })
   const localUi = await runPanel(localSnap)
-  assert.ok(localUi.getHtml().includes('v0.9.1'))
+  assert.ok(localUi.getHtml().includes('v0.9.2'))
   assert.ok(!localUi.getHtml().includes('host-source-pill'))
   assert.ok(!localUi.getHtml().includes('dag-select-host'))
 

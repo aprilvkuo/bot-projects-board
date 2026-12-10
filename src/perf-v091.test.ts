@@ -671,7 +671,7 @@ test('v0.9.1 panel L3 localStorage warmup eliminates boot-splash, dag.updated su
   // 1) Immediately on mount (BEFORE first dag.get resolves!), L3 localStorage warmup renders real data without boot-splash!
   assert.ok(!renderedHtml.includes('boot-splash'), 'L3 localStorage warmup must eliminate boot-splash flicker')
   assert.ok(renderedHtml.includes('RSI 主线实验'), 'initial render must show cached DAG node immediately')
-  assert.ok(renderedHtml.includes('v0.9.1'))
+  assert.ok(renderedHtml.includes('v0.9.2'))
 
   // Settle initial dag.get
   releaseFirstDagGet?.({ ...cachedDag, updatedAt: Date.now() })

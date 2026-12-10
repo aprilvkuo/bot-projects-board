@@ -20,7 +20,11 @@ import {
   parseAutomationsFromText,
   type CliAutomationRow
 } from './auto-wake'
-import type { BotWorkerRecord } from './status-bar'
+import {
+  isOutOfContactWorkerState,
+  OUT_OF_CONTACT_MAX_AGE_MS,
+  type BotWorkerRecord
+} from './status-bar'
 import type { OrchestrationWorkerRow } from './workers-concurrency'
 
 export type DagCliRunner = (
@@ -33,6 +37,7 @@ const BOT_LIST_CACHE_TTL_MS = 30_000
 const WORK_LIST_CACHE_TTL_MS = 10_000
 const ITEM_LIST_OPEN_CACHE_TTL_MS = 12_000
 const ITEM_LIST_ALL_CACHE_TTL_MS = 30_000
+export const CLOSED_DISPATCH_CACHE_TTL_MS = 5 * 60 * 1000
 const HOST_LIST_CACHE_TTL_MS = 60_000
 const UNREACHABLE_ENV_BACKOFF_MS = 30_000
 const LOCAL_CLI_TIMEOUT_MS = 6_000
@@ -126,6 +131,16 @@ const itemListCache = new Map<
 
 const itemListInFlight = new Map<string, Promise<CliBotItemRow[]>>()
 
+const closedDispatchCache = new Map<
+  string,
+  {
+    expiresAt: number
+    dispatchIds: Set<string>
+  }
+>()
+
+const closedDispatchInFlight = new Map<string, Promise<Set<string>>>()
+
 const ORCHESTRATION_WORKERS_CACHE_TTL_MS = 10_000
 const LOCAL_ORCH_WORKERS_TIMEOUT_MS = 2500
 const REMOTE_ORCH_WORKERS_TIMEOUT_MS = 6500
@@ -161,6 +176,8 @@ export function clearDagCaches(): void {
   workListCache.clear()
   itemListCache.clear()
   itemListInFlight.clear()
+  closedDispatchCache.clear()
+  closedDispatchInFlight.clear()
   orchestrationWorkersCache.clear()
   automationsCache.clear()
   unreachableEnvUntil.clear()
@@ -658,6 +675,186 @@ export async function queryBotList(
   return bots
 }
 
+function normalizeDispatchId(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return ''
+  return raw.trim().replace(/^dispatch:/i, '').trim()
+}
+
+export function extractClosedDispatchIdsFromItems(
+  items: readonly CliBotItemRow[]
+): Set<string> {
+  const closedIds = new Set<string>()
+  if (!Array.isArray(items) || items.length === 0) return closedIds
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue
+    if (!isTerminalItemStatus(normalizeRawItemStatus(it.status))) continue
+    if (!Array.isArray(it.links)) continue
+    for (const link of it.links) {
+      if (typeof link === 'string') {
+        const trimmed = link.trim()
+        if (/^dispatch:/i.test(trimmed)) {
+          const id = normalizeDispatchId(trimmed)
+          if (id) closedIds.add(id)
+        }
+        continue
+      }
+      if (!link || typeof link !== 'object') continue
+      if (link.kind !== 'dispatch') continue
+      const refId = normalizeDispatchId(link.ref)
+      if (refId) closedIds.add(refId)
+      const latestRaw = (link as { latest?: unknown }).latest
+      if (typeof latestRaw === 'string') {
+        const latestId = normalizeDispatchId(latestRaw)
+        if (latestId) closedIds.add(latestId)
+      }
+    }
+  }
+  return closedIds
+}
+
+export async function resolveClosedDispatchIdsForOutOfContactCandidates(opts: {
+  orcaBin: string
+  env: NodeJS.ProcessEnv
+  runner: DagCliRunner
+  dag: DagSnapshot
+  allWorkers: readonly BotWorkerRecord[]
+  discoveredBots: readonly BotListEntry[]
+  retiredForeignDispatchIds?: ReadonlySet<string>
+  force?: boolean
+  now?: number
+}): Promise<Set<string>> {
+  // Fast path: full closed items are already present in dag.nodes (0 extra CLI calls)
+  if (opts.dag.includesClosed === true) {
+    return new Set<string>()
+  }
+
+  const openDispatchIds = new Set<string>()
+  for (const node of opts.dag.nodes) {
+    if (isTerminalItemStatus(node.rawStatus)) continue
+    for (const w of node.workers) {
+      const id = normalizeDispatchId(w.dispatchId)
+      if (id) openDispatchIds.add(id)
+    }
+  }
+
+  let retiredSet: Set<string> | null = null
+  if (opts.retiredForeignDispatchIds && opts.retiredForeignDispatchIds.size > 0) {
+    retiredSet = new Set<string>()
+    for (const rawId of opts.retiredForeignDispatchIds) {
+      const id = normalizeDispatchId(rawId)
+      if (id) retiredSet.add(id)
+    }
+  }
+
+  const now = opts.now ?? Date.now()
+  const affectedBotNames = new Set<string>()
+  for (const rec of opts.allWorkers) {
+    const w = rec?.worker
+    if (!w || typeof w !== 'object') continue
+    if (!isOutOfContactWorkerState(w.state)) continue
+    const dispatchId = normalizeDispatchId(w.dispatchId)
+    if (!dispatchId) continue
+    if (openDispatchIds.has(dispatchId)) continue
+    if (retiredSet && retiredSet.has(dispatchId)) continue
+
+    const startedAt =
+      typeof w.startedAt === 'number' && Number.isFinite(w.startedAt) && w.startedAt > 0
+        ? w.startedAt
+        : null
+    if (startedAt !== null && now - startedAt > OUT_OF_CONTACT_MAX_AGE_MS) {
+      continue
+    }
+
+    const botName = typeof rec.botName === 'string' ? rec.botName.trim() : ''
+    if (botName) affectedBotNames.add(botName)
+  }
+
+  // Happy path: zero unresolved out-of-contact candidates -> 0 extra CLI calls
+  if (affectedBotNames.size === 0) {
+    return new Set<string>()
+  }
+
+  const botByDisplay = new Map<string, BotListEntry>()
+  const botByRaw = new Map<string, BotListEntry>()
+  for (const entry of opts.discoveredBots || []) {
+    if (!entry) continue
+    if (entry.name && !botByDisplay.has(entry.name)) botByDisplay.set(entry.name, entry)
+    if (entry.rawName && !botByRaw.has(entry.rawName)) botByRaw.set(entry.rawName, entry)
+  }
+
+  const targets = new Map<string, { rawName: string; environment: string | null }>()
+  for (const botName of affectedBotNames) {
+    const matched = botByDisplay.get(botName) ?? botByRaw.get(botName)
+    if (matched) {
+      const envSel = normalizeEnvironmentSelector(matched.environment)
+      const targetKey = `${envSel ?? 'local'}::${matched.rawName}`
+      if (!targets.has(targetKey)) {
+        targets.set(targetKey, { rawName: matched.rawName, environment: envSel })
+      }
+    } else if (!botName.startsWith('未归属')) {
+      const targetKey = `local::${botName}`
+      if (!targets.has(targetKey)) {
+        targets.set(targetKey, { rawName: botName, environment: null })
+      }
+    }
+  }
+
+  if (targets.size === 0) {
+    return new Set<string>()
+  }
+
+  const force = Boolean(opts.force)
+  const perBotSets = await Promise.all(
+    [...targets.values()].map(async (target): Promise<Set<string>> => {
+      const envSel = normalizeEnvironmentSelector(target.environment)
+      const cacheKey = `${opts.orcaBin}::${envSel ?? 'local'}::${target.rawName}`
+      if (!force) {
+        const cached = closedDispatchCache.get(cacheKey)
+        if (cached && cached.expiresAt > Date.now()) {
+          return cached.dispatchIds
+        }
+        const existingInFlight = closedDispatchInFlight.get(cacheKey)
+        if (existingInFlight) {
+          return existingInFlight
+        }
+      }
+
+      const fetchPromise = (async (): Promise<Set<string>> => {
+        const items = await queryBotItems(
+          opts.orcaBin,
+          target.rawName,
+          opts.env,
+          opts.runner,
+          envSel,
+          force,
+          true
+        ).catch(() => null)
+        if (!items) return new Set<string>()
+        const cachedAfter = closedDispatchCache.get(cacheKey)
+        if (cachedAfter && cachedAfter.expiresAt > Date.now()) {
+          return cachedAfter.dispatchIds
+        }
+        return extractClosedDispatchIdsFromItems(items)
+      })()
+
+      closedDispatchInFlight.set(cacheKey, fetchPromise)
+      try {
+        return await fetchPromise
+      } finally {
+        if (closedDispatchInFlight.get(cacheKey) === fetchPromise) {
+          closedDispatchInFlight.delete(cacheKey)
+        }
+      }
+    })
+  )
+
+  const union = new Set<string>()
+  for (const set of perBotSets) {
+    for (const id of set) union.add(id)
+  }
+  return union
+}
+
 function cloneItemRows(items: readonly CliBotItemRow[]): CliBotItemRow[] {
   return items.map((it) => ({
     ...it,
@@ -684,6 +881,16 @@ export async function queryBotItems(
   if (!force) {
     const cached = itemListCache.get(cacheKey)
     if (cached && cached.expiresAt > Date.now()) {
+      if (includeClosed) {
+        const closedCacheKey = `${orcaBin}::${envSel ?? 'local'}::${botName}`
+        const existingClosed = closedDispatchCache.get(closedCacheKey)
+        if (!existingClosed || existingClosed.expiresAt <= Date.now()) {
+          closedDispatchCache.set(closedCacheKey, {
+            expiresAt: Date.now() + CLOSED_DISPATCH_CACHE_TTL_MS,
+            dispatchIds: extractClosedDispatchIdsFromItems(cached.items)
+          })
+        }
+      }
       return cloneItemRows(cached.items)
     }
     const existingInFlight = itemListInFlight.get(cacheKey)
@@ -734,6 +941,13 @@ export async function queryBotItems(
         expiresAt: Date.now() + ttlMs,
         items: allItems
       })
+      if (includeClosed) {
+        const closedCacheKey = `${orcaBin}::${envSel ?? 'local'}::${botName}`
+        closedDispatchCache.set(closedCacheKey, {
+          expiresAt: Date.now() + CLOSED_DISPATCH_CACHE_TTL_MS,
+          dispatchIds: extractClosedDispatchIdsFromItems(allItems)
+        })
+      }
     }
     return allItems
   })()

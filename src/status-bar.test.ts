@@ -1,10 +1,17 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { buildDagSnapshot, type CliBotItemRow, type CliBotWorkRow } from './dag'
-import { clearDagCaches, type DagCliRunner } from './dag-collector'
+import {
+  clearDagCaches,
+  extractClosedDispatchIdsFromItems,
+  resolveClosedDispatchIdsForOutOfContactCandidates,
+  type BotListEntry,
+  type DagCliRunner
+} from './dag-collector'
 import {
   buildDegradedStatusBarPayload,
   buildStatusBarPayload,
   extractOutOfContactWorkers,
+  extractRetiredForeignDispatchIds,
   isOutOfContactWorkerState,
   MAX_STATUS_BAR_TEXT_CHARS,
   MAX_STATUS_BAR_TOOLTIP_CHARS,
@@ -14,6 +21,7 @@ import {
   summarizeStatusBar,
   type BotWorkerRecord
 } from './status-bar'
+import type { OrchestrationWorkerRow } from './workers-concurrency'
 import activate, { clearWorkerCaches, deactivate } from './worker'
 
 const NOW = 1_796_620_000_000
@@ -653,6 +661,559 @@ test('worker status bar: respects statusBar=false setting by hiding item', async
   assert.ok(updates.length >= 1)
   assert.equal(updates[updates.length - 1].id, STATUS_BAR_ITEM_ID)
   assert.equal(updates[updates.length - 1].visible, false)
+
+  await worker.deactivate()
+})
+
+test('v0.9.2 extractClosedDispatchIdsFromItems: extracts ref and latest from terminal items with dispatch: normalization', () => {
+  const items: CliBotItemRow[] = [
+    {
+      number: 10,
+      title: '已完成任务',
+      status: 'done',
+      links: [
+        {
+          kind: 'dispatch',
+          ref: ' dispatch:ctx_done_ref_1 ' ,
+          latest: 'dispatch:ctx_done_latest_1'
+        } as CliBotItemRow['links'] extends Array<infer T> ? T : never,
+        {
+          kind: 'dispatch',
+          ref: 'ctx_done_plain_2'
+        },
+        {
+          kind: 'pr',
+          ref: 'https://github.com/aprilvkuo/bot-projects-board/pull/1'
+        }
+      ]
+    },
+    {
+      number: 11,
+      title: '已取消任务',
+      status: 'cancelled',
+      links: [
+        {
+          kind: 'dispatch',
+          ref: 'ctx_cancelled_ref',
+          latest: ' ctx_cancelled_latest '
+        } as CliBotItemRow['links'] extends Array<infer T> ? T : never
+      ]
+    },
+    {
+      number: 12,
+      title: '仍在进行中任务',
+      status: 'in_progress',
+      links: [
+        {
+          kind: 'dispatch',
+          ref: 'ctx_open_ref',
+          latest: 'ctx_open_latest'
+        } as CliBotItemRow['links'] extends Array<infer T> ? T : never
+      ]
+    }
+  ]
+
+  const closed = extractClosedDispatchIdsFromItems(items)
+  assert.deepEqual(
+    [...closed].sort(),
+    ['ctx_cancelled_latest', 'ctx_cancelled_ref', 'ctx_done_latest_1', 'ctx_done_plain_2', 'ctx_done_ref_1']
+  )
+  assert.equal(closed.has('ctx_open_ref'), false)
+  assert.equal(closed.has('ctx_open_latest'), false)
+})
+
+test('v0.9.2 extractRetiredForeignDispatchIds: suppresses retired pairings unless linked to open item, preserves offline paired host alerts', () => {
+  const orchRows: OrchestrationWorkerRow[] = [
+    // Retired pairing re-made row (exact ctx_7d51c124dcd0 shape) -> MUST be retired
+    {
+      dispatchId: 'ctx_7d51c124dcd0',
+      state: 'unverifiable',
+      outcome: null,
+      liveness: null,
+      terminalState: null,
+      host: 'gpu3_ali (pairing re-made)'
+    },
+    // Removed paired host -> MUST be retired
+    {
+      dispatchId: 'dispatch:ctx_removed_host',
+      state: 'unverifiable',
+      outcome: 'unknown',
+      liveness: 'unknown',
+      terminalState: 'unknown',
+      host: 'old-box (removed)'
+    },
+    // Normal temporarily-offline paired host -> MUST NOT be retired
+    {
+      dispatchId: 'ctx_temp_offline',
+      state: 'unverifiable',
+      outcome: null,
+      liveness: null,
+      terminalState: null,
+      host: 'gpu3_ali (offline)'
+    },
+    // Plain paired host -> MUST NOT be retired
+    {
+      dispatchId: 'ctx_plain_host',
+      state: 'unverifiable',
+      outcome: null,
+      liveness: null,
+      terminalState: null,
+      host: 'gpu3_ali'
+    },
+    // Live row even if host mentions re-made -> MUST NOT be retired
+    {
+      dispatchId: 'ctx_still_live',
+      state: 'unverifiable',
+      outcome: 'in_progress',
+      liveness: 'live',
+      terminalState: 'active',
+      host: 'gpu3_ali (pairing re-made)'
+    }
+  ]
+
+  const retired = extractRetiredForeignDispatchIds(orchRows)
+  assert.deepEqual([...retired].sort(), ['ctx_7d51c124dcd0', 'ctx_removed_host'])
+
+  const allWorkers: BotWorkerRecord[] = [
+    {
+      botName: 'orca',
+      worker: {
+        id: 'w_retired',
+        dispatchId: 'ctx_7d51c124dcd0',
+        title: '历史配对重建旧 Worker',
+        state: 'unverifiable',
+        startedAt: NOW - 3 * 3600_000
+      }
+    },
+    {
+      botName: 'orca',
+      worker: {
+        id: 'w_offline',
+        dispatchId: 'ctx_temp_offline',
+        title: '配对主机临时离线 Worker',
+        state: 'unverifiable',
+        startedAt: NOW - 1 * 3600_000
+      }
+    }
+  ]
+
+  // Without open item link: ctx_7d51c124dcd0 is suppressed, ctx_temp_offline still alerts
+  const dagNoOpen = makeDag({ items: [], workers: allWorkers.map((r) => r.worker) })
+  const lost = extractOutOfContactWorkers({
+    nodes: dagNoOpen.nodes,
+    allWorkers,
+    retiredForeignDispatchIds: retired,
+    now: NOW
+  })
+  assert.deepEqual(
+    lost.map((w) => w.key),
+    ['ctx_temp_offline']
+  )
+
+  const payload = buildStatusBarPayload({
+    dag: dagNoOpen,
+    allWorkers,
+    retiredForeignDispatchIds: retired,
+    now: NOW
+  })
+  assert.equal(payload.tone, 'warning')
+  assert.ok(payload.text.includes('1失联W'))
+  assert.ok(!payload.text.includes('2失联W'))
+
+  // If ctx_7d51c124dcd0 is STILL linked to an open item, it MUST NOT be suppressed
+  const dagWithOpenLink = makeDag({
+    items: [
+      {
+        number: 88,
+        title: '仍开放的任务',
+        status: 'in_progress',
+        links: [{ kind: 'dispatch', ref: 'ctx_7d51c124dcd0', state: 'unverifiable' }]
+      }
+    ],
+    workers: allWorkers.map((r) => r.worker)
+  })
+  const lostWithOpen = extractOutOfContactWorkers({
+    nodes: dagWithOpenLink.nodes,
+    allWorkers,
+    retiredForeignDispatchIds: retired,
+    now: NOW
+  })
+  assert.deepEqual(
+    lostWithOpen.map((w) => w.key).sort(),
+    ['ctx_7d51c124dcd0', 'ctx_temp_offline']
+  )
+})
+
+test('v0.9.2 resolveClosedDispatchIdsForOutOfContactCandidates: 0 --all calls on happy path, lazy per-bot --all with cache on candidate, real unlinked still alerts', async () => {
+  clearDagCaches()
+
+  const discoveredBots: BotListEntry[] = [
+    { name: 'orca', rawName: 'orca', environment: null, hostLabel: null },
+    { name: 'dashboard', rawName: 'dashboard', environment: null, hostLabel: null }
+  ]
+
+  const allCalls: string[][] = []
+  const runner: DagCliRunner = async (_bin, args) => {
+    allCalls.push(args)
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list' && args.includes('--all')) {
+      const botIdx = args.indexOf('--bot')
+      const botName = botIdx >= 0 ? args[botIdx + 1] : ''
+      if (botName === 'orca') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              items: [
+                {
+                  number: 42,
+                  title: '已完成发版任务',
+                  status: 'done',
+                  links: [
+                    {
+                      kind: 'dispatch',
+                      ref: 'ctx_done_primary',
+                      latest: 'dispatch:ctx_done_recent'
+                    }
+                  ]
+                }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (botName === 'dashboard') {
+        return {
+          stdout: JSON.stringify({ ok: true, result: { items: [] } }),
+          stderr: ''
+        }
+      }
+    }
+    return { stdout: JSON.stringify({ ok: true, result: { items: [] } }), stderr: '' }
+  }
+
+  // 1) includesClosed=false + zero out-of-contact candidates -> 0 CLI calls
+  const happyDag = makeDag({ items: [], workers: [] })
+  happyDag.includesClosed = false
+  const happyWorkers: BotWorkerRecord[] = [
+    {
+      botName: 'orca',
+      worker: {
+        id: 'w_ok',
+        dispatchId: 'ctx_running_1',
+        title: '正常任务',
+        state: 'working',
+        startedAt: NOW - 60_000
+      }
+    }
+  ]
+  const happyClosed = await resolveClosedDispatchIdsForOutOfContactCandidates({
+    orcaBin: 'orca',
+    env: {},
+    runner,
+    dag: happyDag,
+    allWorkers: happyWorkers,
+    discoveredBots,
+    now: NOW
+  })
+  assert.equal(happyClosed.size, 0)
+  assert.equal(allCalls.length, 0)
+
+  // 2) includesClosed=true fast path -> 0 CLI calls even with unverifiable worker
+  const fullDag = makeDag({ items: [], workers: [] })
+  fullDag.includesClosed = true
+  const doneRecentWorkers: BotWorkerRecord[] = [
+    {
+      botName: 'orca',
+      worker: {
+        id: 'w_done_recent',
+        dispatchId: 'ctx_done_recent',
+        title: '刚结项失联噪音',
+        state: 'unverifiable',
+        startedAt: NOW - 2 * 3600_000
+      }
+    }
+  ]
+  const fastClosed = await resolveClosedDispatchIdsForOutOfContactCandidates({
+    orcaBin: 'orca',
+    env: {},
+    runner,
+    dag: fullDag,
+    allWorkers: doneRecentWorkers,
+    discoveredBots,
+    now: NOW
+  })
+  assert.equal(fastClosed.size, 0)
+  assert.equal(allCalls.length, 0)
+
+  // 3) includesClosed=false + recent unverifiable worker belonging to retired pairing -> 0 --all calls
+  const retiredWorkers: BotWorkerRecord[] = [
+    {
+      botName: 'orca',
+      worker: {
+        id: 'w_retired_only',
+        dispatchId: 'ctx_7d51c124dcd0',
+        title: '配对重建旧 Worker',
+        state: 'unverifiable',
+        startedAt: NOW - 2 * 3600_000
+      }
+    }
+  ]
+  const retiredResolved = await resolveClosedDispatchIdsForOutOfContactCandidates({
+    orcaBin: 'orca',
+    env: {},
+    runner,
+    dag: happyDag,
+    allWorkers: retiredWorkers,
+    discoveredBots,
+    retiredForeignDispatchIds: new Set(['ctx_7d51c124dcd0']),
+    now: NOW
+  })
+  assert.equal(retiredResolved.size, 0)
+  assert.equal(allCalls.length, 0)
+
+  // 4) includesClosed=false + recent (<7d) unverifiable worker linked to done item via `latest`
+  //    -> lazily queries --all ONLY for `orca`, caches on second call, status bar shows 0 out-of-contact
+  const [resolved1, resolved2] = await Promise.all([
+    resolveClosedDispatchIdsForOutOfContactCandidates({
+      orcaBin: 'orca',
+      env: {},
+      runner,
+      dag: happyDag,
+      allWorkers: doneRecentWorkers,
+      discoveredBots,
+      now: NOW
+    }),
+    resolveClosedDispatchIdsForOutOfContactCandidates({
+      orcaBin: 'orca',
+      env: {},
+      runner,
+      dag: happyDag,
+      allWorkers: doneRecentWorkers,
+      discoveredBots,
+      now: NOW
+    })
+  ])
+  assert.equal(allCalls.length, 1, 'concurrent lazy lookups must deduplicate into 1 --all call')
+  assert.ok(allCalls[0].includes('--all'))
+  assert.equal(allCalls[0][allCalls[0].indexOf('--bot') + 1], 'orca')
+  assert.equal(resolved1.has('ctx_done_recent'), true)
+  assert.equal(resolved2.has('ctx_done_recent'), true)
+
+  // Subsequent call hits 5m closedDispatchCache -> still 1 total CLI call
+  const resolved3 = await resolveClosedDispatchIdsForOutOfContactCandidates({
+    orcaBin: 'orca',
+    env: {},
+    runner,
+    dag: happyDag,
+    allWorkers: doneRecentWorkers,
+    discoveredBots,
+    now: NOW
+  })
+  assert.equal(allCalls.length, 1, 'subsequent call must hit closedDispatchCache')
+  assert.equal(resolved3.has('ctx_done_recent'), true)
+
+  const cleanPayload = buildStatusBarPayload({
+    dag: happyDag,
+    allWorkers: doneRecentWorkers,
+    closedDispatchIds: resolved3,
+    now: NOW
+  })
+  assert.equal(cleanPayload.tone, 'neutral')
+  assert.ok(!cleanPayload.text.includes('失联W'))
+
+  // 5) Genuinely unlinked recent unverifiable worker (on dashboard, not in closed items, not retired)
+  //    -> still alerts 1失联W
+  const unlinkedWorkers: BotWorkerRecord[] = [
+    {
+      botName: 'dashboard',
+      worker: {
+        id: 'w_real_lost',
+        dispatchId: 'ctx_real_unlinked_lost',
+        title: '真实无主失联 Worker',
+        state: 'unverifiable',
+        startedAt: NOW - 30 * 60_000
+      }
+    }
+  ]
+  const resolvedDashboard = await resolveClosedDispatchIdsForOutOfContactCandidates({
+    orcaBin: 'orca',
+    env: {},
+    runner,
+    dag: happyDag,
+    allWorkers: unlinkedWorkers,
+    discoveredBots,
+    now: NOW
+  })
+  assert.equal(resolvedDashboard.has('ctx_real_unlinked_lost'), false)
+  assert.equal(allCalls.length, 2)
+  assert.equal(allCalls[1][allCalls[1].indexOf('--bot') + 1], 'dashboard')
+
+  const alertPayload = buildStatusBarPayload({
+    dag: happyDag,
+    allWorkers: unlinkedWorkers,
+    closedDispatchIds: resolvedDashboard,
+    now: NOW
+  })
+  assert.equal(alertPayload.tone, 'warning')
+  assert.equal(alertPayload.icon, 'warning')
+  assert.ok(alertPayload.text.includes('1失联W'))
+})
+
+test('v0.9.2 worker status bar: suppresses closed-item and retired-pairing unverifiable workers under default open-only polling', async () => {
+  clearWorkerCaches()
+  clearDagCaches()
+
+  const host = mockHost({
+    settings: { statusBar: true, statusBarPollSeconds: 60 },
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.readContext': null,
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const allItemCalls: string[] = []
+  const runner: DagCliRunner = async (_bin, args) => {
+    const cmd = args.slice(0, 3).join(' ')
+    if (cmd === 'host list --json') {
+      return { stdout: JSON.stringify({ ok: true, result: { hosts: [] } }), stderr: '' }
+    }
+    if (cmd === 'worktree ps --json') {
+      return { stdout: JSON.stringify({ ok: true, result: { worktrees: [] } }), stderr: '' }
+    }
+    if (cmd === 'bot list --json') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            bots: [
+              { id: 'b1', name: 'orca', self: true },
+              { id: 'b2', name: 'dashboard', self: false }
+            ]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (cmd === 'orchestration worker-list --json') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            workers: [
+              {
+                dispatchId: 'ctx_7d51c124dcd0',
+                state: 'unverifiable',
+                outcome: null,
+                liveness: null,
+                terminalState: null,
+                host: 'gpu3_ali (pairing re-made)'
+              }
+            ]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (cmd === 'automations list --json') {
+      return { stdout: JSON.stringify({ ok: true, result: { automations: [] } }), stderr: '' }
+    }
+    if (cmd === 'bot item list') {
+      const botIdx = args.indexOf('--bot')
+      const botName = botIdx >= 0 ? args[botIdx + 1] : ''
+      const hasAll = args.includes('--all')
+      if (hasAll) allItemCalls.push(botName)
+      if (botName === 'orca' && hasAll) {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              items: [
+                {
+                  number: 77,
+                  title: '已完成旧项',
+                  status: 'done',
+                  links: [{ kind: 'dispatch', ref: 'ctx_closed_recent' }]
+                }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { items: [] } }), stderr: '' }
+    }
+    if (cmd === 'bot work list') {
+      const botIdx = args.indexOf('--bot')
+      const botName = botIdx >= 0 ? args[botIdx + 1] : ''
+      if (botName === 'orca') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              items: [
+                {
+                  id: 'w1',
+                  dispatchId: 'ctx_closed_recent',
+                  title: '已完成旧项 Worker',
+                  state: 'unverifiable',
+                  startedAt: NOW - 3600_000
+                },
+                {
+                  id: 'w2',
+                  dispatchId: 'ctx_7d51c124dcd0',
+                  title: '配对重建旧 Worker',
+                  state: 'unverifiable',
+                  startedAt: NOW - 2 * 3600_000
+                }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      return { stdout: JSON.stringify({ ok: true, result: { items: [] } }), stderr: '' }
+    }
+    return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: '' }
+  }
+
+  const worker = await mountWorker(
+    {
+      default: (orca) =>
+        activate(orca, {
+          cliRunner: runner,
+          statusBarInitialDelayMs: 0,
+          statusBarPollMs: 60_000,
+          statusBarNow: () => NOW,
+          dagDiskCachePath: null
+        }),
+      deactivate
+    },
+    {
+      host,
+      commands: [OPEN_PANEL_COMMAND_ID]
+    }
+  )
+
+  await new Promise((r) => setTimeout(r, 80))
+  assert.deepEqual(worker.refusals, [])
+  // Only `orca` (which had the non-retired unverifiable candidate) should be queried with --all; `dashboard` never queried
+  assert.deepEqual(allItemCalls, ['orca'])
+
+  const updates = host.callsOf('statusBar.update') as Array<{
+    text: string
+    tone: string
+    icon: string
+    tooltip: string
+    visible: boolean
+  }>
+  assert.ok(updates.length >= 1)
+  const last = updates[updates.length - 1]
+  assert.equal(last.visible, true)
+  assert.equal(last.tone, 'neutral')
+  assert.ok(!last.text.includes('失联W'), `Expected no 失联W in status bar, got: ${last.text}`)
+  assert.ok(!last.tooltip.includes('失联W'), `Expected no 失联W in tooltip, got: ${last.tooltip}`)
 
   await worker.deactivate()
 })
