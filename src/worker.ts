@@ -75,6 +75,7 @@ import {
   normalizeEnvironmentSelector,
   parseJsonSafe,
   queryHostPairedEnvironments,
+  resolveClosedDispatchIdsForOutOfContactCandidates,
   withEnvironmentArgs,
   type BotListEntry,
   type PairedEnvironmentRef
@@ -83,6 +84,7 @@ import {
   buildDegradedStatusBarPayload,
   buildStatusBarPayload,
   DEFAULT_STATUS_BAR_POLL_SECONDS,
+  extractRetiredForeignDispatchIds,
   MAX_STATUS_BAR_POLL_SECONDS,
   MIN_STATUS_BAR_POLL_SECONDS,
   OPEN_PANEL_COMMAND_ID,
@@ -3972,7 +3974,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     }
   }
 
-  log('worker activated (v0.9.1)')
+  log('worker activated (v0.9.2)')
 
   const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
     if (disposed) return
@@ -4001,7 +4003,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   }
 
   const syncStatusBarFromCollected = async (
-    collected: { dag: DagSnapshot; allWorkers: BotWorkerRecord[]; chatStats?: ChatStats | null },
+    collected: {
+      dag: DagSnapshot
+      allWorkers: BotWorkerRecord[]
+      chatStats?: ChatStats | null
+      closedDispatchIds?: ReadonlySet<string>
+      retiredForeignDispatchIds?: ReadonlySet<string>
+    },
     enabled: boolean
   ): Promise<void> => {
     latestGlobalDag = collected.dag
@@ -4021,6 +4029,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       dag: collected.dag,
       allWorkers: collected.allWorkers,
       chatStats: collected.chatStats ?? collected.dag.chatStats ?? latestGlobalChatStats,
+      closedDispatchIds: collected.closedDispatchIds,
+      retiredForeignDispatchIds: collected.retiredForeignDispatchIds,
       visible: enabled,
       now: nowFn()
     })
@@ -4161,8 +4171,28 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
           globalChatStats: chatStats
         })
         safePostDag(scopedForPanel)
+        const retiredForeignDispatchIds = extractRetiredForeignDispatchIds(
+          collected.orchestrationWorkers
+        )
+        const closedDispatchIds = await resolveClosedDispatchIdsForOutOfContactCandidates({
+          orcaBin,
+          env: cliEnv,
+          runner,
+          dag: globalDag,
+          allWorkers: enrichedWorkers,
+          discoveredBots: collected.discoveredBots,
+          retiredForeignDispatchIds,
+          force: false,
+          now: nowFn()
+        }).catch(() => new Set<string>())
         await syncStatusBarFromCollected(
-          { dag: globalDag, allWorkers: enrichedWorkers, chatStats },
+          {
+            dag: globalDag,
+            allWorkers: enrichedWorkers,
+            chatStats,
+            closedDispatchIds,
+            retiredForeignDispatchIds
+          },
           settings.statusBar
         )
       }

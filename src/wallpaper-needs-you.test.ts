@@ -404,7 +404,7 @@ test('v0.7.0 anime wallpaper assets & manifest integrity: all 4 offline WebP fil
     readFile(path.resolve('panel/styles.css'), 'utf8')
   ])
   const manifest = JSON.parse(manifestRaw)
-  assert.equal(manifest.version, '0.9.1')
+  assert.equal(manifest.version, '0.9.2')
 
   const presetSetting = manifest.contributes.settings.find((s: any) => s.key === 'wallpaperPreset')
   assert.ok(presetSetting, 'wallpaperPreset setting must exist')
@@ -739,7 +739,7 @@ test('v0.9.0 Scheme A: 2-layer minimal header, collapsible filter drawer, framel
     readFile(path.resolve('panel/app.js'), 'utf8')
   ])
   const manifest = JSON.parse(manifestRaw)
-  assert.equal(manifest.version, '0.9.1')
+  assert.equal(manifest.version, '0.9.2')
   assert.deepEqual(
     manifest.capabilities.map((c: any) => c.kind),
     ['workspace:read', 'workspace:write', 'agent:read', 'settings:own']

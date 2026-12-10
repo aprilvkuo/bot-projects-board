@@ -1000,7 +1000,7 @@ test('panel UI v0.5.5: defaults to all bots, auto-expands Active Chats list when
   assert.equal(firstDagReq?.input?.botName, 'all')
   assert.ok(html.includes('💬 运行中对话'))
   assert.ok(html.includes('chat-metric-pill is-live'))
-  assert.ok(html.includes('v0.9.1'))
+  assert.ok(html.includes('v0.9.2'))
   assert.ok(html.includes('active-chats-panel'), 'Active Chats section must auto-expand when running > 0')
   assert.ok(html.includes('chat-bot-chip'))
   assert.ok(html.includes('bot看板'))

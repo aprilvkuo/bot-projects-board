@@ -1,6 +1,7 @@
 import type { ActiveChatSummary, ChatStats, DagBotSummary, DagNode, DagSnapshot } from './protocol'
 import { isScheduledWaitingNode } from './auto-wake'
 import { isActiveWorkerState, isTerminalItemStatus, type CliBotWorkRow } from './dag'
+import type { OrchestrationWorkerRow } from './workers-concurrency'
 
 export const STATUS_BAR_ITEM_ID = 'bot-board-status'
 export const OPEN_PANEL_COMMAND_ID = 'bot-projects-board.openPanel'
@@ -90,14 +91,63 @@ function compactTitle(raw: string | null | undefined, maxLen: number): string {
   return clampText(base, maxLen)
 }
 
+function normalizeStateToken(raw: string | null | undefined): string {
+  return (raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_')
+}
+
+function normalizeDispatchId(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return ''
+  return raw.trim().replace(/^dispatch:/i, '').trim()
+}
+
+/**
+ * Extracts dispatch IDs belonging to retired/removed foreign-host pairings
+ * (e.g. `host: "gpu3_ali (pairing re-made)"`) that are no longer live/active/in_progress.
+ * Normal temporarily-offline paired hosts are NOT included so genuine disconnect alerts stay active.
+ */
+export function extractRetiredForeignDispatchIds(
+  orchestrationWorkers: readonly OrchestrationWorkerRow[] | null | undefined
+): Set<string> {
+  const retired = new Set<string>()
+  if (!Array.isArray(orchestrationWorkers) || orchestrationWorkers.length === 0) {
+    return retired
+  }
+  for (const row of orchestrationWorkers) {
+    if (!row || typeof row !== 'object') continue
+    const dispatchId = normalizeDispatchId(row.dispatchId)
+    if (!dispatchId) continue
+
+    const liveness = normalizeStateToken(row.liveness)
+    const terminalState = normalizeStateToken(row.terminalState)
+    const outcome = normalizeStateToken(row.outcome)
+    if (liveness === 'live' || terminalState === 'active' || outcome === 'in_progress') {
+      continue
+    }
+
+    const host = typeof row.host === 'string' ? row.host.trim().toLowerCase() : ''
+    if (!host) continue
+    if (
+      host.includes('pairing re-made') ||
+      host.includes('re-made') ||
+      host.includes('removed')
+    ) {
+      retired.add(dispatchId)
+    }
+  }
+  return retired
+}
+
 /**
  * Extracts active out-of-contact / abnormal workers while filtering out:
  * - workers linked exclusively to already-closed (`done` / `cancelled`) items
+ * - workers belonging to retired/removed foreign-host pairings (unless linked to an open item)
  * - stale historical workers older than `maxAgeMs` (default 7 days)
  */
 export function extractOutOfContactWorkers(input: {
   nodes: readonly DagNode[]
   allWorkers: readonly BotWorkerRecord[]
+  closedDispatchIds?: ReadonlySet<string>
+  retiredForeignDispatchIds?: ReadonlySet<string>
   now?: number
   maxAgeMs?: number
 }): StatusBarOutOfContactWorker[] {
@@ -109,9 +159,25 @@ export function extractOutOfContactWorkers(input: {
   for (const node of input.nodes) {
     const terminal = isTerminalItemStatus(node.rawStatus)
     for (const w of node.workers) {
-      if (!w.dispatchId) continue
-      if (terminal) closedDispatchIds.add(w.dispatchId)
-      else openDispatchIds.add(w.dispatchId)
+      const dispatchId = normalizeDispatchId(w.dispatchId)
+      if (!dispatchId) continue
+      if (terminal) closedDispatchIds.add(dispatchId)
+      else openDispatchIds.add(dispatchId)
+    }
+  }
+  if (input.closedDispatchIds) {
+    for (const rawId of input.closedDispatchIds) {
+      const id = normalizeDispatchId(rawId)
+      if (id) closedDispatchIds.add(id)
+    }
+  }
+
+  let retiredForeignDispatchIds: Set<string> | null = null
+  if (input.retiredForeignDispatchIds && input.retiredForeignDispatchIds.size > 0) {
+    retiredForeignDispatchIds = new Set<string>()
+    for (const rawId of input.retiredForeignDispatchIds) {
+      const id = normalizeDispatchId(rawId)
+      if (id) retiredForeignDispatchIds.add(id)
     }
   }
 
@@ -122,12 +188,21 @@ export function extractOutOfContactWorkers(input: {
     if (!w || typeof w !== 'object') continue
     if (!isOutOfContactWorkerState(w.state)) continue
 
-    const dispatchId = typeof w.dispatchId === 'string' ? w.dispatchId.trim() : ''
+    const dispatchId = normalizeDispatchId(w.dispatchId)
     const id = typeof w.id === 'string' ? w.id.trim() : ''
     const key = dispatchId || id || `${rec.botName}:row:${i}`
 
     // Skip archived workers belonging only to closed (done/cancelled) items
     if (dispatchId && closedDispatchIds.has(dispatchId) && !openDispatchIds.has(dispatchId)) {
+      continue
+    }
+
+    // Skip retired/removed foreign-host pairing workers unless still linked to an open item
+    if (
+      dispatchId &&
+      retiredForeignDispatchIds?.has(dispatchId) &&
+      !openDispatchIds.has(dispatchId)
+    ) {
       continue
     }
 
@@ -162,6 +237,8 @@ export function summarizeStatusBar(input: {
   dag: DagSnapshot
   allWorkers?: readonly BotWorkerRecord[]
   chatStats?: ChatStats | null
+  closedDispatchIds?: ReadonlySet<string>
+  retiredForeignDispatchIds?: ReadonlySet<string>
   now?: number
   maxOutOfContactAgeMs?: number
 }): StatusBarSummary {
@@ -226,6 +303,8 @@ export function summarizeStatusBar(input: {
   const outOfContactWorkers = extractOutOfContactWorkers({
     nodes: dag.nodes,
     allWorkers,
+    closedDispatchIds: input.closedDispatchIds,
+    retiredForeignDispatchIds: input.retiredForeignDispatchIds,
     now: input.now,
     maxAgeMs: input.maxOutOfContactAgeMs
   })
@@ -585,6 +664,8 @@ export function buildStatusBarPayload(input: {
   dag: DagSnapshot
   allWorkers?: readonly BotWorkerRecord[]
   chatStats?: ChatStats | null
+  closedDispatchIds?: ReadonlySet<string>
+  retiredForeignDispatchIds?: ReadonlySet<string>
   visible?: boolean
   now?: number
   maxOutOfContactAgeMs?: number
@@ -597,6 +678,8 @@ export function buildStatusBarPayload(input: {
     dag: input.dag,
     allWorkers: input.allWorkers,
     chatStats: input.chatStats,
+    closedDispatchIds: input.closedDispatchIds,
+    retiredForeignDispatchIds: input.retiredForeignDispatchIds,
     now: input.now,
     maxOutOfContactAgeMs: input.maxOutOfContactAgeMs
   })
