@@ -31,6 +31,8 @@ export type DagCliRunner = (
 
 const BOT_LIST_CACHE_TTL_MS = 30_000
 const WORK_LIST_CACHE_TTL_MS = 10_000
+const ITEM_LIST_OPEN_CACHE_TTL_MS = 12_000
+const ITEM_LIST_ALL_CACHE_TTL_MS = 30_000
 const HOST_LIST_CACHE_TTL_MS = 60_000
 const UNREACHABLE_ENV_BACKOFF_MS = 30_000
 const LOCAL_CLI_TIMEOUT_MS = 6_000
@@ -114,6 +116,16 @@ const workListCache = new Map<
   }
 >()
 
+const itemListCache = new Map<
+  string,
+  {
+    expiresAt: number
+    items: CliBotItemRow[]
+  }
+>()
+
+const itemListInFlight = new Map<string, Promise<CliBotItemRow[]>>()
+
 const ORCHESTRATION_WORKERS_CACHE_TTL_MS = 10_000
 const LOCAL_ORCH_WORKERS_TIMEOUT_MS = 2500
 const REMOTE_ORCH_WORKERS_TIMEOUT_MS = 6500
@@ -147,6 +159,8 @@ export function clearDagCaches(): void {
   botListCache.clear()
   hostPairedCache.clear()
   workListCache.clear()
+  itemListCache.clear()
+  itemListInFlight.clear()
   orchestrationWorkersCache.clear()
   automationsCache.clear()
   unreachableEnvUntil.clear()
@@ -644,48 +658,95 @@ export async function queryBotList(
   return bots
 }
 
+function cloneItemRows(items: readonly CliBotItemRow[]): CliBotItemRow[] {
+  return items.map((it) => ({
+    ...it,
+    ...(it.owner ? { owner: { ...it.owner } } : {}),
+    ...(Array.isArray(it.comments) ? { comments: [...it.comments] } : {})
+  }))
+}
+
 export async function queryBotItems(
   orcaBin: string,
   botName: string,
   env: NodeJS.ProcessEnv,
   runner: DagCliRunner,
   environment?: string | null,
-  force = false
+  force = false,
+  includeClosed = false
 ): Promise<CliBotItemRow[]> {
   const envSel = normalizeEnvironmentSelector(environment)
   if (envSel && isEnvironmentInBackoff(envSel, force)) {
     return []
   }
-  const timeout = envSel ? REMOTE_CLI_TIMEOUT_MS : LOCAL_CLI_TIMEOUT_MS
-  const allItems: CliBotItemRow[] = []
-  const seenNumbers = new Set<number>()
-  let cursor: string | null = null
 
-  for (let page = 0; page < MAX_ITEM_PAGES; page++) {
-    const args = ['bot', 'item', 'list', '--bot', botName, '--all', '--limit', '100', '--json']
-    if (cursor) args.push('--cursor', cursor)
-    const parsed = await runJson(orcaBin, args, env, runner, timeout, envSel)
-    const result = parsed?.result as
-      | { items?: CliBotItemRow[]; nextCursor?: string | null }
-      | undefined
-    const pageItems = Array.isArray(result?.items) ? result.items : []
-    for (const item of pageItems) {
-      if (!item || typeof item.number !== 'number' || seenNumbers.has(item.number)) continue
-      seenNumbers.add(item.number)
-      allItems.push({
-        ...item,
-        owner: item.owner?.name ? item.owner : { name: botName }
-      })
+  const cacheKey = `${orcaBin}::${envSel ?? 'local'}::${botName}::${includeClosed ? 'all' : 'open'}`
+  if (!force) {
+    const cached = itemListCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) {
+      return cloneItemRows(cached.items)
     }
-    const nextCursor =
-      typeof result?.nextCursor === 'string' && result.nextCursor.trim()
-        ? result.nextCursor.trim()
-        : null
-    if (!nextCursor || pageItems.length === 0) break
-    cursor = nextCursor
+    const existingInFlight = itemListInFlight.get(cacheKey)
+    if (existingInFlight) {
+      return existingInFlight.then((rows) => cloneItemRows(rows))
+    }
   }
 
-  return allItems
+  const timeout = envSel ? REMOTE_CLI_TIMEOUT_MS : LOCAL_CLI_TIMEOUT_MS
+  const fetchPromise = (async (): Promise<CliBotItemRow[]> => {
+    const allItems: CliBotItemRow[] = []
+    const seenNumbers = new Set<number>()
+    let cursor: string | null = null
+    let fetchedOk = false
+
+    for (let page = 0; page < MAX_ITEM_PAGES; page++) {
+      const args = ['bot', 'item', 'list', '--bot', botName]
+      if (includeClosed) args.push('--all')
+      args.push('--limit', '100', '--json')
+      if (cursor) args.push('--cursor', cursor)
+      const parsed = await runJson(orcaBin, args, env, runner, timeout, envSel)
+      const result = parsed?.result as
+        | { items?: CliBotItemRow[]; nextCursor?: string | null }
+        | undefined
+      if (parsed && parsed.ok !== false && result) {
+        fetchedOk = true
+      }
+      const pageItems = Array.isArray(result?.items) ? result.items : []
+      for (const item of pageItems) {
+        if (!item || typeof item.number !== 'number' || seenNumbers.has(item.number)) continue
+        seenNumbers.add(item.number)
+        allItems.push({
+          ...item,
+          owner: item.owner?.name ? item.owner : { name: botName }
+        })
+      }
+      const nextCursor =
+        typeof result?.nextCursor === 'string' && result.nextCursor.trim()
+          ? result.nextCursor.trim()
+          : null
+      if (!nextCursor || pageItems.length === 0) break
+      cursor = nextCursor
+    }
+
+    if (fetchedOk) {
+      const ttlMs = includeClosed ? ITEM_LIST_ALL_CACHE_TTL_MS : ITEM_LIST_OPEN_CACHE_TTL_MS
+      itemListCache.set(cacheKey, {
+        expiresAt: Date.now() + ttlMs,
+        items: allItems
+      })
+    }
+    return allItems
+  })()
+
+  itemListInFlight.set(cacheKey, fetchPromise)
+  try {
+    const rows = await fetchPromise
+    return cloneItemRows(rows)
+  } finally {
+    if (itemListInFlight.get(cacheKey) === fetchPromise) {
+      itemListInFlight.delete(cacheKey)
+    }
+  }
 }
 
 export async function queryBotWorks(
@@ -1122,6 +1183,7 @@ export async function collectDagSnapshotWithWorkers(opts: {
   input?: DagGetInput
 }): Promise<CollectedDagResult> {
   const force = Boolean(opts.input?.force)
+  const includeClosed = Boolean(opts.input?.showDone)
   const { bots: discovered, unreachableHosts } = await discoverBotsWithMeta(
     opts.orcaBin,
     opts.env,
@@ -1185,7 +1247,8 @@ export async function collectDagSnapshotWithWorkers(opts: {
             opts.env,
             opts.runner,
             entry.environment,
-            force
+            force,
+            includeClosed
           ).catch(() => [] as CliBotItemRow[]),
           queryBotWorks(
             opts.orcaBin,
@@ -1359,8 +1422,10 @@ export async function collectDagSnapshotWithWorkers(opts: {
   const globalNeedsYouItems = globalDag.nodes.filter((n) => n.dagStatus === 'needs_you')
   dag.globalNeedsYouItems = globalNeedsYouItems
   dag.stats.globalNeedsYou = globalNeedsYouItems.length
+  dag.includesClosed = includeClosed
   globalDag.globalNeedsYouItems = globalNeedsYouItems
   globalDag.stats.globalNeedsYou = globalNeedsYouItems.length
+  globalDag.includesClosed = includeClosed
 
   return { dag, globalDag, allWorkers, orchestrationWorkers, allItems, discoveredBots: botEntries }
 }
@@ -1404,7 +1469,7 @@ export async function collectStatusBarData(opts: {
     activeBotEnvironment: opts.activeBotEnvironment,
     environmentSetting: opts.environmentSetting,
     pairedEnvironments: opts.pairedEnvironments,
-    input: { botName: 'all', force: Boolean(opts.force) }
+    input: { botName: 'all', force: Boolean(opts.force), showDone: false }
   })
   return { dag: globalDag, allWorkers, orchestrationWorkers, allItems, discoveredBots }
 }

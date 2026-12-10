@@ -4,6 +4,7 @@
 // - Auto-classifies sessions and overlays persistent user categories/tags/notes
 // - Supports Orca-internal worktree/session takeover and external session resume takeover
 import { execFile } from 'node:child_process'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { access, mkdir, open, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -24,12 +25,14 @@ import type {
   BotGroup,
   ChatStats,
   ConcurrencySummary,
+  DagEdge,
   DagGetInput,
   DagHostInfo,
   DagNode,
   DagOpenItemInput,
   DagOpenItemOutput,
   DagSnapshot,
+  DagStats,
   ExternalAgentBucket,
   SessionCategoryDef,
   SessionStats,
@@ -54,7 +57,9 @@ import {
   scopeChatStatsForBot,
   type HostApiForActiveChats
 } from './active-chats'
+import { isScheduledWaitingNode } from './auto-wake'
 import { buildDagSnapshot, emptyWorkerStats } from './dag'
+import { buildPlanningSummaries } from './planning'
 import {
   buildBoardWorkers,
   buildLiveExecutionTopology,
@@ -66,7 +71,6 @@ import {
   clearDagCaches,
   collectAllBotsWorkerStats,
   collectDagSnapshotWithWorkers,
-  collectStatusBarData,
   extractEnvironmentFromSelector,
   normalizeEnvironmentSelector,
   parseJsonSafe,
@@ -194,6 +198,10 @@ export type CliRunner = (
 export interface WorkerRuntimeDeps {
   cliRunner?: CliRunner
   sessionMetaPath?: string
+  /** Optional override for L2 DAG disk snapshot cache path. Pass null to disable disk cache. */
+  dagCachePath?: string | null
+  /** Optional override for L2 Board disk snapshot cache path. Pass null to disable disk cache. */
+  boardCachePath?: string | null
   externalDirs?: ExternalSessionDirConfig
   bootstrapWaitMs?: number
   skipExternalCache?: boolean
@@ -257,6 +265,7 @@ const DEFAULT_BOOTSTRAP_WAIT_MS = 1500
 const MAX_SESSION_TEXT_CHARS = 400
 const MAX_POST_PAYLOAD_BYTES = 220 * 1024
 const MAX_RESPONSE_PAYLOAD_BYTES = 850 * 1024
+const DAG_SWR_STALE_MS = 3_000
 const WORKER_STATS_TIMEOUT_MS = 10_000
 
 /**
@@ -3231,6 +3240,494 @@ export function fitSnapshotForTransport(
   return toStrictJsonValue(orcaOnly)
 }
 
+export function getDefaultDagDiskCachePath(): string {
+  return join(homedir(), '.cache', 'orca-bot-projects-board', 'dag-snapshot-v1.json')
+}
+
+export function getDefaultBoardDiskCachePath(): string {
+  return join(homedir(), '.cache', 'orca-bot-projects-board', 'board-snapshot-v1.json')
+}
+
+function trimDagNodeVerboseFields(
+  node: DagNode,
+  textChars: number,
+  maxComments: number
+): DagNode {
+  const comments =
+    maxComments > 0 && Array.isArray(node.comments)
+      ? node.comments.slice(-maxComments).map((c) => ({
+          ...c,
+          text: textChars > 0 ? truncateSingleLine(c.text || '', textChars) : ''
+        }))
+      : []
+  return {
+    ...node,
+    description: textChars > 0 && node.description ? truncateSingleLine(node.description, textChars) : null,
+    doneMeans: textChars > 0 && node.doneMeans ? truncateSingleLine(node.doneMeans, textChars) : null,
+    closeNote: textChars > 0 && node.closeNote ? truncateSingleLine(node.closeNote, textChars) : null,
+    comments
+  }
+}
+
+export function fitDagSnapshotForTransport(
+  snapshot: DagSnapshot,
+  maxBytes = MAX_POST_PAYLOAD_BYTES
+): DagSnapshot {
+  const sanitized = toStrictJsonValue(snapshot)
+  const byteSize = (snap: DagSnapshot): number => Buffer.byteLength(JSON.stringify(snap), 'utf8')
+  if (byteSize(sanitized) <= maxBytes) return sanitized
+
+  // Pass 1: tighten verbose text previews & cap comments per node while preserving all nodes/edges/stats
+  let trimmed: DagSnapshot = {
+    ...sanitized,
+    nodes: sanitized.nodes.map((n) => trimDagNodeVerboseFields(n, 160, 3)),
+    ...(Array.isArray(sanitized.globalNeedsYouItems)
+      ? {
+          globalNeedsYouItems: sanitized.globalNeedsYouItems.map((n) =>
+            trimDagNodeVerboseFields(n, 140, 2)
+          )
+        }
+      : {})
+  }
+  if (byteSize(trimmed) <= maxBytes) return toStrictJsonValue(trimmed)
+
+  // Pass 2: strip description/comments on terminal nodes & tighten open nodes
+  trimmed = {
+    ...trimmed,
+    nodes: trimmed.nodes.map((n) => {
+      const isTerminal = n.dagStatus === 'done' || n.dagStatus === 'cancelled'
+      return trimDagNodeVerboseFields(n, isTerminal ? 0 : 100, isTerminal ? 0 : 1)
+    }),
+    ...(Array.isArray(trimmed.globalNeedsYouItems)
+      ? {
+          globalNeedsYouItems: trimmed.globalNeedsYouItems.map((n) =>
+            trimDagNodeVerboseFields(n, 100, 1)
+          )
+        }
+      : {})
+  }
+  if (byteSize(trimmed) <= maxBytes) return toStrictJsonValue(trimmed)
+
+  // Pass 3: progressively drop oldest done/cancelled nodes while keeping ALL open nodes intact
+  const openNodes = trimmed.nodes.filter((n) => n.dagStatus !== 'done' && n.dagStatus !== 'cancelled')
+  const closedNodes = trimmed.nodes
+    .filter((n) => n.dagStatus === 'done' || n.dagStatus === 'cancelled')
+    .sort((a, b) => (b.closedAt ?? b.updatedAt ?? 0) - (a.closedAt ?? a.updatedAt ?? 0) || b.number - a.number)
+
+  let keepClosed = closedNodes.length
+  while (keepClosed > 0) {
+    keepClosed = Math.floor(keepClosed * 0.6)
+    const nextNodes = [...openNodes, ...closedNodes.slice(0, keepClosed)]
+    const keepNums = new Set(nextNodes.map((n) => n.number))
+    const candidate: DagSnapshot = {
+      ...trimmed,
+      nodes: nextNodes,
+      edges: trimmed.edges.filter((e) => keepNums.has(e.from) && keepNums.has(e.to))
+    }
+    if (byteSize(candidate) <= maxBytes) return toStrictJsonValue(candidate)
+  }
+
+  // Pass 4: keep open nodes only, drop node comments & cap finished workers if still oversized
+  const openOnlyNodes = openNodes.map((n) => trimDagNodeVerboseFields(n, 64, 0))
+  const openNums = new Set(openOnlyNodes.map((n) => n.number))
+  const candidate: DagSnapshot = {
+    ...trimmed,
+    nodes: openOnlyNodes,
+    edges: trimmed.edges.filter((e) => openNums.has(e.from) && openNums.has(e.to)),
+    ...(Array.isArray(trimmed.workers)
+      ? {
+          workers: trimmed.workers.filter(
+            (w) => w.lifecycle === 'running' || w.lifecycle === 'waiting'
+          )
+        }
+      : {})
+  }
+  return toStrictJsonValue(candidate)
+}
+
+export function readDiskDagSnapshot(
+  filePath: string
+): { dag: DagSnapshot; savedAt: number; includesClosed: boolean } | null {
+  try {
+    const raw = readFileSync(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null
+    if (!parsed || typeof parsed !== 'object') return null
+    const dagCandidate =
+      parsed.version === 1 && parsed.dag && typeof parsed.dag === 'object'
+        ? (parsed.dag as DagSnapshot)
+        : Array.isArray(parsed.nodes) && parsed.stats && typeof parsed.stats === 'object'
+          ? (parsed as unknown as DagSnapshot)
+          : null
+    if (
+      !dagCandidate ||
+      !Array.isArray(dagCandidate.nodes) ||
+      !Array.isArray(dagCandidate.bots) ||
+      !dagCandidate.stats ||
+      typeof dagCandidate.stats !== 'object'
+    ) {
+      return null
+    }
+    const savedAt =
+      typeof parsed.savedAt === 'number' && Number.isFinite(parsed.savedAt)
+        ? parsed.savedAt
+        : typeof dagCandidate.updatedAt === 'number'
+          ? dagCandidate.updatedAt
+          : 0
+    const includesClosed =
+      typeof parsed.includesClosed === 'boolean'
+        ? parsed.includesClosed
+        : Boolean(dagCandidate.includesClosed)
+    return {
+      dag: toStrictJsonValue({ ...dagCandidate, includesClosed }),
+      savedAt,
+      includesClosed
+    }
+  } catch {
+    return null
+  }
+}
+
+export function writeDiskDagSnapshot(
+  filePath: string,
+  dag: DagSnapshot,
+  includesClosed = Boolean(dag.includesClosed)
+): boolean {
+  try {
+    mkdirSync(dirname(filePath), { recursive: true })
+    const fitted = fitDagSnapshotForTransport(
+      { ...dag, includesClosed },
+      MAX_RESPONSE_PAYLOAD_BYTES
+    )
+    const tmpPath = `${filePath}.tmp.${process.pid}`
+    writeFileSync(
+      tmpPath,
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        includesClosed,
+        dag: fitted
+      }),
+      'utf8'
+    )
+    renameSync(tmpPath, filePath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function readDiskBoardSnapshot(
+  filePath: string
+): { snapshot: BoardSnapshot; savedAt: number } | null {
+  try {
+    const raw = readFileSync(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null
+    if (!parsed || typeof parsed !== 'object') return null
+    const snapCandidate =
+      parsed.version === 1 && parsed.snapshot && typeof parsed.snapshot === 'object'
+        ? (parsed.snapshot as BoardSnapshot)
+        : Array.isArray(parsed.bots) && Array.isArray(parsed.sessions)
+          ? (parsed as unknown as BoardSnapshot)
+          : null
+    if (
+      !snapCandidate ||
+      !Array.isArray(snapCandidate.bots) ||
+      !Array.isArray(snapCandidate.sessions)
+    ) {
+      return null
+    }
+    const savedAt =
+      typeof parsed.savedAt === 'number' && Number.isFinite(parsed.savedAt)
+        ? parsed.savedAt
+        : typeof snapCandidate.updatedAt === 'number'
+          ? snapCandidate.updatedAt
+          : 0
+    return {
+      snapshot: toStrictJsonValue(snapCandidate),
+      savedAt
+    }
+  } catch {
+    return null
+  }
+}
+
+export function writeDiskBoardSnapshot(filePath: string, snapshot: BoardSnapshot): boolean {
+  try {
+    mkdirSync(dirname(filePath), { recursive: true })
+    const fitted = fitSnapshotForTransport(snapshot, MAX_RESPONSE_PAYLOAD_BYTES)
+    const tmpPath = `${filePath}.tmp.${process.pid}`
+    writeFileSync(
+      tmpPath,
+      JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        snapshot: fitted
+      }),
+      'utf8'
+    )
+    renameSync(tmpPath, filePath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function applyChatStatsToDag(dag: DagSnapshot, globalChatStats: ChatStats): DagSnapshot {
+  const scoped = scopeChatStatsForBot(globalChatStats, dag.selectedBot)
+  const globalRunning = scoped.globalRunning ?? globalChatStats.running
+  dag.chatStats = scoped
+  dag.stats.runningChats = scoped.running
+  dag.stats.globalRunningChats = globalRunning
+  for (const bot of dag.bots) {
+    bot.runningChatCount = globalChatStats.byBot?.[bot.name]?.running ?? 0
+  }
+  return dag
+}
+
+function applyWorkersAndConcurrencyToDag(opts: {
+  dag: DagSnapshot
+  globalWorkers: BoardWorkerItem[]
+  globalChatStats: ChatStats
+}): DagSnapshot {
+  const { dag, globalWorkers, globalChatStats } = opts
+  let scopedWorkers = globalWorkers
+  if (dag.selectedHost && dag.selectedHost !== 'all') {
+    scopedWorkers = scopedWorkers.filter((w) => (w.environment ?? 'local') === dag.selectedHost)
+  }
+  if (dag.selectedBot && dag.selectedBot !== 'all') {
+    scopedWorkers = scopedWorkers.filter((w) => w.botName === dag.selectedBot)
+  }
+  const concurrency = computeConcurrencySummary({
+    workers: scopedWorkers,
+    globalWorkers,
+    chatStats: globalChatStats,
+    selectedBot: dag.selectedBot
+  })
+  dag.workers = scopedWorkers
+  dag.concurrency = concurrency
+  dag.stats.activeWorkers = Math.max(dag.stats.activeWorkers, concurrency.runningWorkers)
+  dag.stats.waitingWorkers = concurrency.waitingWorkers
+  dag.stats.globalActiveWorkers = Math.max(
+    dag.stats.globalActiveWorkers,
+    concurrency.globalRunningWorkers ?? concurrency.runningWorkers
+  )
+  dag.stats.globalWaitingWorkers =
+    concurrency.globalWaitingWorkers ?? concurrency.waitingWorkers
+  dag.stats.runningChats = concurrency.activeChats
+  dag.stats.globalRunningChats = concurrency.globalActiveChats ?? concurrency.activeChats
+  dag.stats.totalConcurrency = concurrency.totalConcurrency
+  dag.stats.globalTotalConcurrency =
+    concurrency.globalTotalConcurrency ?? concurrency.totalConcurrency
+
+  for (const bot of dag.bots) {
+    const bc = concurrency.byBot[bot.name]
+    if (bc) {
+      bot.activeWorkerCount = Math.max(bot.activeWorkerCount, bc.runningWorkers)
+      bot.waitingWorkerCount = bc.waitingWorkers
+      bot.runningChatCount = bc.activeChats
+      bot.concurrencyCount = bc.totalConcurrency
+    } else {
+      bot.waitingWorkerCount = bot.waitingWorkerCount ?? 0
+      bot.concurrencyCount = (bot.activeWorkerCount || 0) + (bot.runningChatCount || 0)
+    }
+  }
+
+  dag.liveTopology = buildLiveExecutionTopology({
+    nodes: dag.nodes,
+    edges: dag.edges,
+    workers: scopedWorkers,
+    activeChats: dag.chatStats?.items ?? [],
+    concurrency
+  })
+  return dag
+}
+
+export function projectDagSnapshotForScope(
+  globalDag: DagSnapshot,
+  opts: {
+    botName?: string | null
+    environment?: string | null
+    activeBotName?: string | null
+    globalWorkers?: BoardWorkerItem[]
+    globalChatStats?: ChatStats | null
+  } = {}
+): DagSnapshot {
+  const hosts = globalDag.hosts
+  const requestedHostRaw = typeof opts.environment === 'string' ? opts.environment.trim() : ''
+  let selectedHost = 'all'
+  if (
+    requestedHostRaw &&
+    requestedHostRaw !== 'all' &&
+    Array.isArray(hosts) &&
+    hosts.some((h) => h.id === requestedHostRaw)
+  ) {
+    selectedHost = requestedHostRaw
+  }
+
+  const hostFilteredBots =
+    selectedHost === 'all'
+      ? globalDag.bots.map((b) => ({ ...b }))
+      : globalDag.bots
+          .filter((b) => (b.environment ?? 'local') === selectedHost)
+          .map((b) => ({ ...b }))
+  const hostFilteredBotNames = hostFilteredBots.map((b) => b.name)
+
+  const requestedBotRaw = typeof opts.botName === 'string' ? opts.botName.trim() : ''
+  let selectedBot = 'all'
+  if (requestedBotRaw === 'all') {
+    selectedBot = 'all'
+  } else if (requestedBotRaw && hostFilteredBotNames.includes(requestedBotRaw)) {
+    selectedBot = requestedBotRaw
+  }
+
+  const resolvedActiveBotName =
+    opts.activeBotName !== undefined ? opts.activeBotName : globalDag.activeBotName
+
+  if (selectedHost === 'all' && selectedBot === 'all') {
+    return {
+      ...globalDag,
+      selectedBot: 'all',
+      selectedHost: 'all',
+      activeBotName: resolvedActiveBotName,
+      bots: hostFilteredBots,
+      stats: { ...globalDag.stats }
+    }
+  }
+
+  const scopedNodes = globalDag.nodes.filter((n) => {
+    if (selectedHost !== 'all' && (n.environment ?? 'local') !== selectedHost) return false
+    if (selectedBot !== 'all' && n.botName !== selectedBot) return false
+    return true
+  })
+
+  const nodeByNum = new Map<number, DagNode>()
+  for (const n of scopedNodes) {
+    nodeByNum.set(n.number, n)
+  }
+  const scopedEdges: DagEdge[] = globalDag.edges.filter((e) => {
+    const fromNode = nodeByNum.get(e.from)
+    const toNode = nodeByNum.get(e.to)
+    if (!fromNode || !toNode) return false
+    if (
+      Array.isArray(toNode.dependsOn) &&
+      !toNode.dependsOn.includes(e.from) &&
+      !(Array.isArray(toNode.cycleDependsOn) && toNode.cycleDependsOn.includes(e.from))
+    ) {
+      return false
+    }
+    return true
+  })
+
+  const chosenBots =
+    selectedBot === 'all'
+      ? hostFilteredBots
+      : hostFilteredBots.filter((b) => b.name === selectedBot)
+
+  let scopedActiveWorkers = 0
+  let scopedFinishedWorkers = 0
+  let scopedTotalWorkers = 0
+  for (const b of chosenBots) {
+    scopedActiveWorkers += Math.max(0, b.activeWorkerCount || 0)
+    scopedFinishedWorkers += Math.max(0, b.finishedWorkerCount || 0)
+    scopedTotalWorkers += Math.max(0, b.totalWorkerCount || 0)
+  }
+  if (scopedTotalWorkers < scopedActiveWorkers) {
+    scopedTotalWorkers = scopedActiveWorkers + scopedFinishedWorkers
+  }
+
+  const stats: DagStats = {
+    totalOpen: 0,
+    totalAll: scopedNodes.length,
+    working: 0,
+    ready: 0,
+    blocked: 0,
+    needsYou: 0,
+    globalNeedsYou: globalDag.stats.globalNeedsYou ?? globalDag.stats.needsYou ?? 0,
+    waiting: 0,
+    waitingScheduled: 0,
+    waitingUnscheduled: 0,
+    done: 0,
+    cancelled: 0,
+    activeWorkers: scopedActiveWorkers,
+    finishedWorkers: scopedFinishedWorkers,
+    totalWorkers: scopedTotalWorkers,
+    globalActiveWorkers: globalDag.stats.globalActiveWorkers ?? globalDag.stats.activeWorkers ?? 0,
+    globalFinishedWorkers:
+      globalDag.stats.globalFinishedWorkers ?? globalDag.stats.finishedWorkers ?? 0,
+    globalTotalWorkers: globalDag.stats.globalTotalWorkers ?? globalDag.stats.totalWorkers ?? 0,
+    waitingWorkers: 0,
+    globalWaitingWorkers: globalDag.stats.globalWaitingWorkers ?? globalDag.stats.waitingWorkers ?? 0,
+    runningChats: 0,
+    globalRunningChats: globalDag.stats.globalRunningChats ?? globalDag.stats.runningChats ?? 0,
+    totalConcurrency: 0,
+    globalTotalConcurrency:
+      globalDag.stats.globalTotalConcurrency ?? globalDag.stats.totalConcurrency ?? 0,
+    linearLinkedCount: 0,
+    overdueOrUrgent: 0,
+    p0Count: 0,
+    edgeCount: scopedEdges.length,
+    cycleEdgeCount: scopedEdges.filter((e) => e.isCycle).length
+  }
+
+  for (const n of scopedNodes) {
+    if (n.dagStatus === 'done') stats.done++
+    else if (n.dagStatus === 'cancelled') stats.cancelled++
+    else {
+      stats.totalOpen++
+      if (n.linearIssue) stats.linearLinkedCount = (stats.linearLinkedCount ?? 0) + 1
+      if (n.priority === 'P0') stats.p0Count = (stats.p0Count ?? 0) + 1
+      if (n.due && n.due.daysRemaining <= 7) {
+        stats.overdueOrUrgent = (stats.overdueOrUrgent ?? 0) + 1
+      }
+      if (n.dagStatus === 'working') stats.working++
+      else if (n.dagStatus === 'ready') stats.ready++
+      else if (n.dagStatus === 'blocked') stats.blocked++
+      else if (n.dagStatus === 'needs_you') stats.needsYou++
+      else if (n.dagStatus === 'waiting') {
+        stats.waiting++
+        if (isScheduledWaitingNode(n)) {
+          stats.waitingScheduled = (stats.waitingScheduled ?? 0) + 1
+        } else {
+          stats.waitingUnscheduled = (stats.waitingUnscheduled ?? 0) + 1
+        }
+      }
+    }
+  }
+
+  const globalNeedsYouItems =
+    globalDag.globalNeedsYouItems ?? globalDag.nodes.filter((n) => n.dagStatus === 'needs_you')
+  stats.globalNeedsYou = Math.max(stats.globalNeedsYou, globalNeedsYouItems.length, stats.needsYou)
+
+  const projected: DagSnapshot = {
+    selectedBot,
+    selectedHost,
+    activeBotName: resolvedActiveBotName,
+    ...(hosts && hosts.length > 0 ? { hosts } : {}),
+    bots: hostFilteredBots,
+    nodes: scopedNodes,
+    edges: scopedEdges,
+    projects: buildPlanningSummaries(scopedNodes, 'project'),
+    botProjects: buildPlanningSummaries(scopedNodes, 'bot'),
+    globalNeedsYouItems,
+    ...(typeof globalDag.includesClosed === 'boolean'
+      ? { includesClosed: globalDag.includesClosed }
+      : {}),
+    stats,
+    note: globalDag.note ?? null,
+    updatedAt: globalDag.updatedAt
+  }
+
+  const effectiveChatStats = opts.globalChatStats ?? globalDag.chatStats ?? emptyChatStats()
+  const effectiveWorkers = opts.globalWorkers ?? globalDag.workers ?? []
+  applyChatStatsToDag(projected, effectiveChatStats)
+  applyWorkersAndConcurrencyToDag({
+    dag: projected,
+    globalWorkers: effectiveWorkers,
+    globalChatStats: effectiveChatStats
+  })
+  return projected
+}
+
 let activeWorkerCleanup: (() => void) | null = null
 
 export function deactivate(): void {
@@ -3260,6 +3757,27 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       log(`board.updated post failed: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
+  const safePostDag = (dag: DagSnapshot): void => {
+    try {
+      const fitted = fitDagSnapshotForTransport(dag, MAX_POST_PAYLOAD_BYTES)
+      orca.panels.post('dag.updated', fitted)
+    } catch (err) {
+      log(`dag.updated post failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+  const dagCachePath =
+    deps.dagCachePath !== undefined
+      ? deps.dagCachePath
+      : deps.cliRunner
+        ? null
+        : getDefaultDagDiskCachePath()
+  const boardCachePath =
+    deps.boardCachePath !== undefined
+      ? deps.boardCachePath
+      : deps.cliRunner
+        ? null
+        : getDefaultBoardDiskCachePath()
+
   let disposed = false
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let statusBarTimer: ReturnType<typeof setInterval> | null = null
@@ -3267,15 +3785,50 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   let activeStatusBarPollMs = 0
   let lastStatusBarSignature: string | null = null
   let lastStatusBarUpdatedAt = 0
-  let inFlightStatusBarRefresh: Promise<void> | null = null
   let lastBroadcastFingerprint: string | null = null
   let cachedSnapshot: BoardSnapshot | null = null
   let cachedAt = 0
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
   let latestGlobalDag: DagSnapshot | null = null
+  let latestGlobalDagAt = 0
+  let latestGlobalDagIncludesClosed = false
+  let inFlightDag: Promise<DagSnapshot> | null = null
+  let inFlightDagIncludesClosed = false
+  let inFlightDagForce = false
+  let lastPanelDagScope: { botName: string; environment: string; showDone: boolean } = {
+    botName: 'all',
+    environment: 'all',
+    showDone: false
+  }
   let latestGlobalChatStats: ChatStats | null = null
   let latestGlobalWorkers: BoardWorkerItem[] = []
   let latestGlobalConcurrency: ConcurrencySummary | null = null
+
+  // Synchronous L2 disk warmup for instant (<30ms) cold panel opens
+  if (dagCachePath) {
+    const warmedDag = readDiskDagSnapshot(dagCachePath)
+    if (warmedDag) {
+      latestGlobalDag = warmedDag.dag
+      latestGlobalDagAt = 0 // stale sentinel so first dag.get serves 0ms + SWR revalidates
+      latestGlobalDagIncludesClosed = warmedDag.includesClosed
+      latestGlobalWorkers = Array.isArray(warmedDag.dag.workers) ? warmedDag.dag.workers : []
+      latestGlobalConcurrency = warmedDag.dag.concurrency ?? null
+      if (warmedDag.dag.chatStats) {
+        latestGlobalChatStats = warmedDag.dag.chatStats
+      }
+      log(
+        `warmed latestGlobalDag from disk cache (bots=${warmedDag.dag.bots.length}, nodes=${warmedDag.dag.nodes.length}, includesClosed=${warmedDag.includesClosed})`
+      )
+    }
+  }
+  if (boardCachePath) {
+    const warmedBoard = readDiskBoardSnapshot(boardCachePath)
+    if (warmedBoard) {
+      cachedSnapshot = fitSnapshotForTransport(warmedBoard.snapshot, MAX_RESPONSE_PAYLOAD_BYTES)
+      cachedAt = 0 // stale sentinel so first board.get serves 0ms + background refresh runs
+      log(`warmed cachedSnapshot from disk cache (bots=${cachedSnapshot.bots.length})`)
+    }
+  }
   let cachedCliWorktrees: {
     rows: CliWorktreeRow[]
     pairedEnvironments: PairedEnvironmentRef[]
@@ -3370,76 +3923,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     }
   }
 
-  const applyChatStatsToDag = (dag: DagSnapshot, globalChatStats: ChatStats): DagSnapshot => {
-    const scoped = scopeChatStatsForBot(globalChatStats, dag.selectedBot)
-    const globalRunning = scoped.globalRunning ?? globalChatStats.running
-    dag.chatStats = scoped
-    dag.stats.runningChats = scoped.running
-    dag.stats.globalRunningChats = globalRunning
-    for (const bot of dag.bots) {
-      bot.runningChatCount = globalChatStats.byBot?.[bot.name]?.running ?? 0
-    }
-    return dag
-  }
-
-  const applyWorkersAndConcurrencyToDag = (opts: {
-    dag: DagSnapshot
-    globalWorkers: BoardWorkerItem[]
-    globalChatStats: ChatStats
-  }): DagSnapshot => {
-    const { dag, globalWorkers, globalChatStats } = opts
-    let scopedWorkers = globalWorkers
-    if (dag.selectedHost && dag.selectedHost !== 'all') {
-      scopedWorkers = scopedWorkers.filter((w) => (w.environment ?? 'local') === dag.selectedHost)
-    }
-    if (dag.selectedBot && dag.selectedBot !== 'all') {
-      scopedWorkers = scopedWorkers.filter((w) => w.botName === dag.selectedBot)
-    }
-    const concurrency = computeConcurrencySummary({
-      workers: scopedWorkers,
-      globalWorkers,
-      chatStats: globalChatStats,
-      selectedBot: dag.selectedBot
-    })
-    dag.workers = scopedWorkers
-    dag.concurrency = concurrency
-    dag.stats.activeWorkers = Math.max(dag.stats.activeWorkers, concurrency.runningWorkers)
-    dag.stats.waitingWorkers = concurrency.waitingWorkers
-    dag.stats.globalActiveWorkers = Math.max(
-      dag.stats.globalActiveWorkers,
-      concurrency.globalRunningWorkers ?? concurrency.runningWorkers
-    )
-    dag.stats.globalWaitingWorkers =
-      concurrency.globalWaitingWorkers ?? concurrency.waitingWorkers
-    dag.stats.runningChats = concurrency.activeChats
-    dag.stats.globalRunningChats = concurrency.globalActiveChats ?? concurrency.activeChats
-    dag.stats.totalConcurrency = concurrency.totalConcurrency
-    dag.stats.globalTotalConcurrency =
-      concurrency.globalTotalConcurrency ?? concurrency.totalConcurrency
-
-    for (const bot of dag.bots) {
-      const bc = concurrency.byBot[bot.name]
-      if (bc) {
-        bot.activeWorkerCount = Math.max(bot.activeWorkerCount, bc.runningWorkers)
-        bot.waitingWorkerCount = bc.waitingWorkers
-        bot.runningChatCount = bc.activeChats
-        bot.concurrencyCount = bc.totalConcurrency
-      } else {
-        bot.waitingWorkerCount = bot.waitingWorkerCount ?? 0
-        bot.concurrencyCount = (bot.activeWorkerCount || 0) + (bot.runningChatCount || 0)
-      }
-    }
-
-    dag.liveTopology = buildLiveExecutionTopology({
-      nodes: dag.nodes,
-      edges: dag.edges,
-      workers: scopedWorkers,
-      activeChats: dag.chatStats?.items ?? [],
-      concurrency
-    })
-    return dag
-  }
-
   const attachNeedsYouToBoard = (snapshot: BoardSnapshot): BoardSnapshot => {
     const needsItems: DagNode[] = (
       latestGlobalDag?.globalNeedsYouItems ??
@@ -3489,7 +3972,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     }
   }
 
-  log('worker activated (v0.9.0)')
+  log('worker activated (v0.9.1)')
 
   const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
     if (disposed) return
@@ -3560,115 +4043,182 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     statusBarTimer.unref?.()
   }
 
-  const refreshStatusBar = (force = false): Promise<void> => {
-    if (disposed) return Promise.resolve()
-    if (inFlightStatusBarRefresh) return inFlightStatusBarRefresh
-    const p = (async () => {
-      let enabled = true
-      try {
-        const settings = await readSettings(orca)
-        enabled = settings.statusBar
-        const targetPollMs = deps.statusBarPollMs ?? settings.statusBarPollSeconds * 1000
-        configureStatusBarInterval(targetPollMs)
+  const refreshGlobalDag = (opts: {
+    force?: boolean
+    showDone?: boolean
+    reason?: string
+    settingsOverride?: WorkerSettings
+  } = {}): Promise<DagSnapshot> => {
+    const force = Boolean(opts.force)
+    const wantClosed = Boolean(opts.showDone || lastPanelDagScope.showDone)
+    if (
+      inFlightDag &&
+      (!force || inFlightDagForce) &&
+      (!wantClosed || inFlightDagIncludesClosed)
+    ) {
+      return inFlightDag
+    }
 
-        if (!enabled) {
-          await pushStatusBarPayload({
-            id: STATUS_BAR_ITEM_ID,
-            text: 'Bot看板',
-            icon: 'bot',
-            tone: 'neutral',
-            tooltip: '机器人任务拓扑工坊状态栏已在设置中关闭',
-            visible: false
-          })
-          return
-        }
+    const startedAt = Date.now()
+    const p = (async (): Promise<DagSnapshot> => {
+      const settings = opts.settingsOverride ?? (await readSettings(orca))
+      const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
+      const cliEnv = buildCliEnv()
+      const [hostWorkspaces, focusedContext, cliData] = await Promise.all([
+        loadHostWorkspaces(orca).catch(() => [] as HostWorkspaceRow[]),
+        loadFocusedContext(orca).catch(() => null),
+        loadCliWorktreesCached(settings, force)
+      ])
+      const cliRows = cliData.rows
+      const hostSnap = buildSnapshotFromHostOnly(
+        hostWorkspaces,
+        settings.showUnassigned,
+        focusedContext,
+        {},
+        ''
+      )
+      const activeBotName = cachedSnapshot?.activeBotName ?? hostSnap.activeBotName ?? null
+      const activeBotEnvironment = resolveActiveBotEnvironment(
+        activeBotName,
+        focusedContext,
+        hostWorkspaces,
+        cliData.pairedEnvironments
+      )
+      const collected = await collectDagSnapshotWithWorkers({
+        orcaBin,
+        env: cliEnv,
+        runner,
+        activeBotName,
+        activeBotEnvironment,
+        environmentSetting: settings.environment,
+        pairedEnvironments: cliData.pairedEnvironments,
+        input: { botName: 'all', force, showDone: wantClosed }
+      })
+      recordBotRouting(collected.discoveredBots)
+      const workspaceBotMap = new Map<string, string>()
+      for (const bot of cachedSnapshot?.bots ?? []) {
+        if (bot.workspaceId) workspaceBotMap.set(bot.workspaceId, bot.name)
+        for (const proj of bot.projects) workspaceBotMap.set(proj.id, bot.name)
+      }
+      const { botEnvironmentMap, botRawNameMap, botHostLabelMap } = buildBotRoutingMaps(
+        collected.discoveredBots
+      )
+      const enrichedWorkers = enrichBotWorkerRecordsWithOrchestration(
+        collected.allWorkers,
+        collected.orchestrationWorkers ?? [],
+        workspaceBotMap
+      )
+      const chatStats = await collectActiveChats({
+        host: orca.host as unknown as HostApiForActiveChats,
+        hostWorkspaces,
+        cliWorktrees: cliRows,
+        allWorkers: enrichedWorkers,
+        knownBotNames: collected.globalDag.bots.map((b) => b.name),
+        workspaceBotMap,
+        botEnvironmentMap,
+        botRawNameMap,
+        botHostLabelMap,
+        orcaBin,
+        env: cliEnv,
+        runner,
+        force
+      }).catch(() => emptyChatStats())
+      const globalBoardWorkers = buildBoardWorkers({
+        allWorkers: enrichedWorkers,
+        orchestrationWorkers: collected.orchestrationWorkers ?? [],
+        items: collected.allItems ?? [],
+        dagNodes: collected.globalDag.nodes,
+        botsMeta: collected.discoveredBots,
+        hostWorkspaces,
+        cliWorktrees: cliRows,
+        workspaceBotMap
+      })
+      const globalDag = collected.globalDag
+      applyChatStatsToDag(globalDag, chatStats)
+      applyWorkersAndConcurrencyToDag({
+        dag: globalDag,
+        globalWorkers: globalBoardWorkers,
+        globalChatStats: chatStats
+      })
+      globalDag.includesClosed = wantClosed
 
-        const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
-        const cliEnv = buildCliEnv()
-        const [hostWorkspaces, cliData] = await Promise.all([
-          loadHostWorkspaces(orca).catch(() => [] as HostWorkspaceRow[]),
-          loadCliWorktreesCached(settings, force)
-        ])
-        const cliRows = cliData.rows
-        const activeBotName = cachedSnapshot?.activeBotName ?? null
-        const collected = await collectStatusBarData({
-          orcaBin,
-          env: cliEnv,
-          runner,
-          activeBotName,
-          activeBotEnvironment: resolveActiveBotEnvironment(
-            activeBotName,
-            null,
-            hostWorkspaces,
-            cliData.pairedEnvironments
-          ),
-          environmentSetting: settings.environment,
-          pairedEnvironments: cliData.pairedEnvironments,
-          force
-        })
-        recordBotRouting(collected.discoveredBots)
-        const workspaceBotMap = new Map<string, string>()
-        for (const bot of cachedSnapshot?.bots ?? []) {
-          if (bot.workspaceId) workspaceBotMap.set(bot.workspaceId, bot.name)
-          for (const p of bot.projects) workspaceBotMap.set(p.id, bot.name)
+      latestGlobalDag = globalDag
+      latestGlobalDagAt = nowFn()
+      latestGlobalDagIncludesClosed = wantClosed
+      latestGlobalChatStats = chatStats
+      latestGlobalWorkers = globalBoardWorkers
+      latestGlobalConcurrency = globalDag.concurrency ?? null
+
+      if (!disposed) {
+        if (dagCachePath) {
+          writeDiskDagSnapshot(dagCachePath, globalDag, wantClosed)
         }
-        const { botEnvironmentMap, botRawNameMap, botHostLabelMap } = buildBotRoutingMaps(
-          collected.discoveredBots
-        )
-        const enrichedWorkers = enrichBotWorkerRecordsWithOrchestration(
-          collected.allWorkers,
-          collected.orchestrationWorkers ?? [],
-          workspaceBotMap
-        )
-        const chatStats = await collectActiveChats({
-          host: orca.host as unknown as HostApiForActiveChats,
-          hostWorkspaces,
-          cliWorktrees: cliRows,
-          allWorkers: enrichedWorkers,
-          knownBotNames: collected.dag.bots.map((b) => b.name),
-          workspaceBotMap,
-          botEnvironmentMap,
-          botRawNameMap,
-          botHostLabelMap,
-          orcaBin,
-          env: cliEnv,
-          runner,
-          force
-        }).catch(() => emptyChatStats())
-        const globalBoardWorkers = buildBoardWorkers({
-          allWorkers: enrichedWorkers,
-          orchestrationWorkers: collected.orchestrationWorkers ?? [],
-          items: collected.allItems ?? [],
-          dagNodes: collected.dag.nodes,
-          botsMeta: collected.discoveredBots,
-          hostWorkspaces,
-          cliWorktrees: cliRows,
-          workspaceBotMap
-        })
-        applyChatStatsToDag(collected.dag, chatStats)
-        applyWorkersAndConcurrencyToDag({
-          dag: collected.dag,
+        const scopedForPanel = projectDagSnapshotForScope(globalDag, {
+          botName: lastPanelDagScope.botName,
+          environment: lastPanelDagScope.environment,
+          activeBotName: globalDag.activeBotName,
           globalWorkers: globalBoardWorkers,
           globalChatStats: chatStats
         })
-        latestGlobalWorkers = globalBoardWorkers
-        latestGlobalConcurrency = collected.dag.concurrency ?? null
+        safePostDag(scopedForPanel)
         await syncStatusBarFromCollected(
-          { ...collected, allWorkers: enrichedWorkers, chatStats },
-          true
+          { dag: globalDag, allWorkers: enrichedWorkers, chatStats },
+          settings.statusBar
         )
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        log(`statusBar refresh failed: ${msg}`)
-        if (enabled) {
-          await pushStatusBarPayload(buildDegradedStatusBarPayload(msg, true))
-        }
       }
+
+      log(
+        `dag refresh (${opts.reason || 'auto'}) ok in ${Date.now() - startedAt}ms (closed=${wantClosed}, open=${globalDag.stats.totalOpen}, done=${globalDag.stats.done}, workers=${globalDag.stats.activeWorkers}/${globalDag.stats.totalWorkers}, chats=${globalDag.stats.runningChats ?? 0}, conc=${globalDag.stats.totalConcurrency ?? 0})`
+      )
+      return globalDag
     })().finally(() => {
-      inFlightStatusBarRefresh = null
+      if (inFlightDag === p) {
+        inFlightDag = null
+        inFlightDagIncludesClosed = false
+        inFlightDagForce = false
+      }
     })
-    inFlightStatusBarRefresh = p
+
+    inFlightDag = p
+    inFlightDagIncludesClosed = wantClosed
+    inFlightDagForce = force
     return p
+  }
+
+  const refreshStatusBar = async (force = false): Promise<void> => {
+    if (disposed) return
+    let enabled = true
+    try {
+      const settings = await readSettings(orca)
+      enabled = settings.statusBar
+      const targetPollMs = deps.statusBarPollMs ?? settings.statusBarPollSeconds * 1000
+      configureStatusBarInterval(targetPollMs)
+
+      if (!enabled) {
+        await pushStatusBarPayload({
+          id: STATUS_BAR_ITEM_ID,
+          text: 'Bot看板',
+          icon: 'bot',
+          tone: 'neutral',
+          tooltip: '机器人任务拓扑工坊状态栏已在设置中关闭',
+          visible: false
+        })
+        return
+      }
+
+      await refreshGlobalDag({
+        force,
+        showDone: lastPanelDagScope.showDone,
+        reason: 'statusBar',
+        settingsOverride: settings
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      log(`statusBar refresh failed: ${msg}`)
+      if (enabled) {
+        await pushStatusBarPayload(buildDegradedStatusBarPayload(msg, true))
+      }
+    }
   }
 
   const runFullRefresh = (forceBroadcast: boolean): Promise<BoardSnapshot> => {
@@ -3685,6 +4235,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
         )
         cachedSnapshot = fitted
         cachedAt = Date.now()
+        if (boardCachePath && !disposed) {
+          writeDiskBoardSnapshot(boardCachePath, fitted)
+        }
         const fp = snapshotStructuralFingerprint(fitted)
         if (forceBroadcast || fp !== lastBroadcastFingerprint) {
           lastBroadcastFingerprint = fp
@@ -3720,6 +4273,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       )
       cachedSnapshot = snapshot
       cachedAt = Date.now()
+      if (boardCachePath && !disposed) {
+        writeDiskBoardSnapshot(boardCachePath, snapshot)
+      }
       lastBroadcastFingerprint = snapshotStructuralFingerprint(snapshot)
       safePostSnapshot(snapshot)
       return snapshot
@@ -3791,104 +4347,62 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
 
   orca.panels.handle('dag.get', async (input?: DagGetInput): Promise<DagSnapshot> => {
     const startedAt = Date.now()
+    const reqBot =
+      typeof input?.botName === 'string' && input.botName.trim() ? input.botName.trim() : 'all'
+    const reqEnv =
+      typeof input?.environment === 'string' && input.environment.trim()
+        ? input.environment.trim()
+        : 'all'
+    const reqShowDone = Boolean(input?.showDone)
+    const force = Boolean(input?.force)
+    lastPanelDagScope = { botName: reqBot, environment: reqEnv, showDone: reqShowDone }
+
     try {
-      const settings = await readSettings(orca)
-      const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
-      const cliEnv = buildCliEnv()
-      const [hostWorkspaces, focusedContext, cliData] = await Promise.all([
-        loadHostWorkspaces(orca),
-        loadFocusedContext(orca),
-        loadCliWorktreesCached(settings, Boolean(input?.force))
-      ])
-      const cliRows = cliData.rows
-      const hostSnap = buildSnapshotFromHostOnly(
-        hostWorkspaces,
-        settings.showUnassigned,
-        focusedContext,
-        {},
-        ''
-      )
-      const activeBotName = cachedSnapshot?.activeBotName ?? hostSnap.activeBotName ?? null
-      const activeBotEnvironment = resolveActiveBotEnvironment(
-        activeBotName,
-        focusedContext,
-        hostWorkspaces,
-        cliData.pairedEnvironments
-      )
-      const collected = await collectDagSnapshotWithWorkers({
-        orcaBin,
-        env: cliEnv,
-        runner,
-        activeBotName,
-        activeBotEnvironment,
-        environmentSetting: settings.environment,
-        pairedEnvironments: cliData.pairedEnvironments,
-        input
-      })
-      recordBotRouting(collected.discoveredBots)
-      const workspaceBotMap = new Map<string, string>()
-      for (const bot of cachedSnapshot?.bots ?? []) {
-        if (bot.workspaceId) workspaceBotMap.set(bot.workspaceId, bot.name)
-        for (const p of bot.projects) workspaceBotMap.set(p.id, bot.name)
-      }
-      const { botEnvironmentMap, botRawNameMap, botHostLabelMap } = buildBotRoutingMaps(
-        collected.discoveredBots
-      )
-      const enrichedWorkers = enrichBotWorkerRecordsWithOrchestration(
-        collected.allWorkers,
-        collected.orchestrationWorkers ?? [],
-        workspaceBotMap
-      )
-      const chatStats = await collectActiveChats({
-        host: orca.host as unknown as HostApiForActiveChats,
-        hostWorkspaces,
-        cliWorktrees: cliRows,
-        allWorkers: enrichedWorkers,
-        knownBotNames: collected.globalDag.bots.map((b) => b.name),
-        workspaceBotMap,
-        botEnvironmentMap,
-        botRawNameMap,
-        botHostLabelMap,
-        orcaBin,
-        env: cliEnv,
-        runner,
-        force: Boolean(input?.force)
-      }).catch(() => emptyChatStats())
-      const globalBoardWorkers = buildBoardWorkers({
-        allWorkers: enrichedWorkers,
-        orchestrationWorkers: collected.orchestrationWorkers ?? [],
-        items: collected.allItems ?? [],
-        dagNodes: collected.globalDag.nodes,
-        botsMeta: collected.discoveredBots,
-        hostWorkspaces,
-        cliWorktrees: cliRows,
-        workspaceBotMap
-      })
-      applyChatStatsToDag(collected.dag, chatStats)
-      applyWorkersAndConcurrencyToDag({
-        dag: collected.dag,
-        globalWorkers: globalBoardWorkers,
-        globalChatStats: chatStats
-      })
-      if (collected.globalDag !== collected.dag) {
-        applyChatStatsToDag(collected.globalDag, chatStats)
-        applyWorkersAndConcurrencyToDag({
-          dag: collected.globalDag,
-          globalWorkers: globalBoardWorkers,
-          globalChatStats: chatStats
+      // SWR fast path: return projected latestGlobalDag immediately in 0ms when available
+      if (!force && latestGlobalDag) {
+        const projected = projectDagSnapshotForScope(latestGlobalDag, {
+          botName: reqBot,
+          environment: reqEnv,
+          activeBotName: cachedSnapshot?.activeBotName ?? latestGlobalDag.activeBotName,
+          globalWorkers: latestGlobalWorkers,
+          globalChatStats: latestGlobalChatStats
         })
+        const fitted = fitDagSnapshotForTransport(projected, MAX_RESPONSE_PAYLOAD_BYTES)
+        const ageMs = latestGlobalDagAt > 0 ? nowFn() - latestGlobalDagAt : Number.POSITIVE_INFINITY
+        const needsClosedUpgrade = reqShowDone && !latestGlobalDagIncludesClosed
+        if (ageMs > DAG_SWR_STALE_MS || needsClosedUpgrade) {
+          void refreshGlobalDag({
+            force: false,
+            showDone: reqShowDone,
+            reason: needsClosedUpgrade ? 'dag.get-showDone' : 'dag.get-swr'
+          }).catch((err) => {
+            log(`dag.get background SWR refresh failed: ${err instanceof Error ? err.message : String(err)}`)
+          })
+        }
+        log(
+          `dag.get SWR hit in ${Date.now() - startedAt}ms (bot=${fitted.selectedBot}, stale=${ageMs > DAG_SWR_STALE_MS}, needsClosed=${needsClosedUpgrade}, open=${fitted.stats.totalOpen})`
+        )
+        return fitted
       }
-      latestGlobalWorkers = globalBoardWorkers
-      latestGlobalConcurrency = collected.globalDag.concurrency ?? collected.dag.concurrency ?? null
-      const dag = collected.dag
-      void syncStatusBarFromCollected(
-        { dag: collected.globalDag, allWorkers: enrichedWorkers, chatStats },
-        settings.statusBar
-      )
+
+      // Cold or forced path: await unified refreshGlobalDag (coalescing via shared inFlightDag)
+      const globalDag = await refreshGlobalDag({
+        force,
+        showDone: reqShowDone,
+        reason: force ? 'dag.get-force' : 'dag.get-cold'
+      })
+      const dag = projectDagSnapshotForScope(globalDag, {
+        botName: reqBot,
+        environment: reqEnv,
+        activeBotName: cachedSnapshot?.activeBotName ?? globalDag.activeBotName,
+        globalWorkers: latestGlobalWorkers,
+        globalChatStats: latestGlobalChatStats
+      })
+      const fitted = fitDagSnapshotForTransport(dag, MAX_RESPONSE_PAYLOAD_BYTES)
       log(
-        `dag.get ok in ${Date.now() - startedAt}ms (bot=${dag.selectedBot}, open=${dag.stats.totalOpen}, waiting=${dag.stats.waiting}[auto=${dag.stats.waitingScheduled ?? 0},orphan=${dag.stats.waitingUnscheduled ?? 0}], projects=${dag.projects?.length ?? 0}, urgent=${dag.stats.overdueOrUrgent ?? 0}, workers=${dag.stats.activeWorkers}/${dag.stats.totalWorkers}, chats=${dag.stats.runningChats ?? 0}/${dag.stats.globalRunningChats ?? 0}, conc=${dag.stats.totalConcurrency ?? 0}, topo=${dag.liveTopology?.nodes.length ?? 0}, edges=${dag.stats.edgeCount})`
+        `dag.get ok in ${Date.now() - startedAt}ms (bot=${fitted.selectedBot}, open=${fitted.stats.totalOpen}, waiting=${fitted.stats.waiting}[auto=${fitted.stats.waitingScheduled ?? 0},orphan=${fitted.stats.waitingUnscheduled ?? 0}], projects=${fitted.projects?.length ?? 0}, urgent=${fitted.stats.overdueOrUrgent ?? 0}, workers=${fitted.stats.activeWorkers}/${fitted.stats.totalWorkers}, chats=${fitted.stats.runningChats ?? 0}/${fitted.stats.globalRunningChats ?? 0}, conc=${fitted.stats.totalConcurrency ?? 0}, topo=${fitted.liveTopology?.nodes.length ?? 0}, edges=${fitted.stats.edgeCount})`
       )
-      return toStrictJsonValue(dag)
+      return fitted
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       log(`dag.get defensive fallback triggered: ${msg}`)

@@ -692,6 +692,8 @@ export interface DagSnapshot {
   chatStats?: ChatStats
   concurrency?: ConcurrencySummary
   liveTopology?: LiveExecutionTopology
+  /** Whether closed/done historical items were fetched (`--all`) when building this snapshot. */
+  includesClosed?: boolean
   stats: DagStats
   note: string | null
   updatedAt: number
@@ -701,6 +703,8 @@ export interface DagGetInput {
   botName?: string | null
   environment?: string | null
   force?: boolean
+  /** When true, fetches historical closed/done items via `--all`. Defaults to false (open items only). */
+  showDone?: boolean
 }
 
 export interface DagOpenItemInput {
