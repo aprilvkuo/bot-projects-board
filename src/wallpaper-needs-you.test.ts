@@ -744,7 +744,7 @@ test('v0.9.0 Scheme A: 2-layer minimal header, collapsible filter drawer, framel
     manifest.capabilities.map((c: any) => c.kind),
     ['workspace:read', 'workspace:write', 'agent:read', 'settings:own']
   )
-  assert.equal(manifest.contributes.settings.length, 14)
+  assert.equal(manifest.contributes.settings.length, 15)
 
   // Matte Obsidian Design System tokens present
   assert.ok(css.includes('--bg-base: #0b0c0e'))

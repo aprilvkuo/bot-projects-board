@@ -93,6 +93,7 @@ import {
   type BotWorkerRecord,
   type StatusBarPayload
 } from './status-bar'
+import { DEFAULT_UI_LANGUAGE, localizeStatusBarPayload, normalizeUiLanguage, type UiLanguage } from './i18n'
 
 const execFileAsync = promisify(execFile)
 
@@ -2399,6 +2400,7 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
   botConfigsJson: string
   statusBar: boolean
   statusBarPollSeconds: number
+  language: UiLanguage
 }> {
   const defaults = {
     showUnassigned: true,
@@ -2410,7 +2412,8 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
     orcaCliPath: '',
     botConfigsJson: '',
     statusBar: true,
-    statusBarPollSeconds: DEFAULT_STATUS_BAR_POLL_SECONDS
+    statusBarPollSeconds: DEFAULT_STATUS_BAR_POLL_SECONDS,
+    language: DEFAULT_UI_LANGUAGE
   }
   try {
     const raw = await withTimeout(
@@ -2424,7 +2427,8 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
         orca.settings.get('orcaCliPath'),
         orca.settings.get('botConfigsJson'),
         orca.settings.get('statusBar'),
-        orca.settings.get('statusBarPollSeconds')
+        orca.settings.get('statusBarPollSeconds'),
+        orca.settings.get('language')
       ]),
       HOST_RPC_TIMEOUT_MS,
       null
@@ -2440,7 +2444,8 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
       orcaCliPath,
       botConfigsJson,
       statusBarRaw,
-      statusBarPollSecondsRaw
+      statusBarPollSecondsRaw,
+      languageRaw
     ] = raw
 
     const parsedMax = Number.parseInt(String(maxExternalSessionsRaw ?? ''), 10)
@@ -2468,7 +2473,8 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
       orcaCliPath: typeof orcaCliPath === 'string' ? orcaCliPath.trim() : '',
       botConfigsJson: typeof botConfigsJson === 'string' ? botConfigsJson : '',
       statusBar: typeof statusBarRaw === 'boolean' ? statusBarRaw : true,
-      statusBarPollSeconds
+      statusBarPollSeconds,
+      language: normalizeUiLanguage(languageRaw)
     }
   } catch {
     return defaults
@@ -3786,6 +3792,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   let initialStatusBarTimer: ReturnType<typeof setTimeout> | null = null
   let activeStatusBarPollMs = 0
   let lastStatusBarSignature: string | null = null
+  let statusBarLanguage: UiLanguage = DEFAULT_UI_LANGUAGE
   let lastStatusBarUpdatedAt = 0
   let lastBroadcastFingerprint: string | null = null
   let cachedSnapshot: BoardSnapshot | null = null
@@ -3976,8 +3983,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
 
   log('worker activated (v0.9.3)')
 
-  const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
+  const pushStatusBarPayload = async (raw: StatusBarPayload): Promise<void> => {
     if (disposed) return
+    const payload = localizeStatusBarPayload(raw, statusBarLanguage, log)
     if (typeof orca.host?.call !== 'function') return
     if (typeof orca.host?.has === 'function' && !orca.host.has('statusBar.update')) return
     const sig = statusBarSignature(payload)
@@ -4072,6 +4080,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     const startedAt = Date.now()
     const p = (async (): Promise<DagSnapshot> => {
       const settings = opts.settingsOverride ?? (await readSettings(orca))
+      statusBarLanguage = settings.language
       const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
       const cliEnv = buildCliEnv()
       const [hostWorkspaces, focusedContext, cliData] = await Promise.all([
@@ -4221,6 +4230,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     try {
       const settings = await readSettings(orca)
       enabled = settings.statusBar
+      statusBarLanguage = settings.language
       const targetPollMs = deps.statusBarPollMs ?? settings.statusBarPollSeconds * 1000
       configureStatusBarInterval(targetPollMs)
 
