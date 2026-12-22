@@ -4,12 +4,15 @@
   const POLL_INTERVAL_MS = 45_000
   const PUSH_FRESH_WINDOW_MS = 30_000
   const REQUEST_TIMEOUT_MS = 25_000
-  const PANEL_VERSION = 'v0.9.3'
+  const PANEL_VERSION = 'v0.10.0'
   const APPEARANCE_STORAGE_KEY = 'bot-projects-board.appearance.v1'
   const DAG_STORAGE_KEY = 'bot-projects-board.dag-snapshot.v1'
   const LIVE_TOPO_VIEW_STORAGE_KEY = 'bot-projects-board.live-topo-view.v1'
   const LIVE_TOPO_DIR_STORAGE_KEY = 'bot-projects-board.live-topo-dir.v1'
   const MAX_DAG_STORAGE_BYTES = 180_000
+  const TOP_TAB_STORAGE_KEY = 'bot-projects-board.top-tab.v1'
+  const SKILLS_STORAGE_KEY = 'bot-projects-board.skills-snapshot.v1'
+  const MAX_SKILLS_STORAGE_BYTES = 160_000
   const MAX_CUSTOM_DATA_URL_LEN = 360_000
 
   const ANIME_WALLPAPER_PRESETS = [
@@ -40,6 +43,7 @@
   }
 
   const state = {
+    topTab: 'projects', // 'projects' | 'skills'
     view: 'dag', // 'dag' | 'workers' | 'planning' | 'board'
     // Appearance & Wallpaper state (v0.6.0)
     appearance: { ...DEFAULT_APPEARANCE },
@@ -111,7 +115,17 @@
     sessionGroupBy: 'category', // 'category' | 'project' | 'agent' | 'source' | 'none'
     sessionQuery: '',
     inspectedSessionKey: null,
-    busyAction: false
+    busyAction: false,
+    // Skills Overview state (v0.10.0 Scheme B)
+    skills: null,
+    skillsLoading: false,
+    skillsError: null,
+    skillsQuery: '',
+    skillsCardFilter: 'all', // 'all' | 'global' | 'gpu3' | 'project' | 'bot:<botDirName>'
+    skillsExpandedId: null,
+    skillsCopiedKey: null,
+    skillsActionNotice: null,
+    skillsActionError: null
   }
 
   let pollTimer = null
@@ -119,6 +133,9 @@
   let dagInFlight = false
   let pendingDagForce = false
   let boardInFlight = false
+  let skillsInFlight = false
+  let skillsCopyResetTimer = null
+  let skillsNoticeTimer = null
   let disposables = []
   let lastDagPayloadKey = ''
   let lastBoardPayloadKey = ''
@@ -336,6 +353,61 @@
       }
     } catch {
       // ignore storage errors
+    }
+  }
+
+  function loadTopTabFromLocalStorage() {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+        const saved = localStorage.getItem(TOP_TAB_STORAGE_KEY)
+        if (saved === 'projects' || saved === 'skills') {
+          state.topTab = saved
+        }
+      }
+    } catch {
+      // ignore storage read errors
+    }
+  }
+
+  function saveTopTabToLocalStorage(tab) {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+        localStorage.setItem(TOP_TAB_STORAGE_KEY, tab)
+      }
+    } catch {
+      // ignore storage write errors
+    }
+  }
+
+  function saveSkillsToLocalStorage(snap) {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage || typeof localStorage.setItem !== 'function') {
+        return
+      }
+      if (!snap || !Array.isArray(snap.skills)) return
+      const raw = JSON.stringify(snap)
+      if (raw.length > MAX_SKILLS_STORAGE_BYTES) return
+      localStorage.setItem(SKILLS_STORAGE_KEY, raw)
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function loadSkillsFromLocalStorage() {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage || typeof localStorage.getItem !== 'function') {
+        return false
+      }
+      const raw = localStorage.getItem(SKILLS_STORAGE_KEY)
+      if (!raw || raw.length > MAX_SKILLS_STORAGE_BYTES) return false
+      const parsed = JSON.parse(raw)
+      if (!parsed || !Array.isArray(parsed.skills) || !parsed.counts) return false
+      state.skills = parsed
+      state.skillsLoading = false
+      state.skillsError = null
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -1258,8 +1330,7 @@
       const ta = document.createElement('textarea')
       ta.value = text
       ta.setAttribute('readonly', '')
-      ta.style.position = 'fixed'
-      ta.style.opacity = '0'
+      ta.className = 'sr-copy-area'
       document.body.appendChild(ta)
       ta.select()
       const ok = document.execCommand('copy')
@@ -5886,9 +5957,494 @@
   // ---------------------------------------------------------------------------
   // Master Render
   // ---------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // Skills Overview (v0.10.0 — Scheme B: Ownership Overview Cards + Drill-down)
+  // ---------------------------------------------------------------------------
+  const KNOWN_BOT_TONES = {
+    'rsi-kaggle': 0,
+    '内容出版': 1,
+    'ops': 2,
+    'orca 插件': 3
+  }
+
+  function getSkillBotToneIndex(botName) {
+    const key = String(botName || '').trim()
+    if (Object.prototype.hasOwnProperty.call(KNOWN_BOT_TONES, key)) {
+      return KNOWN_BOT_TONES[key]
+    }
+    let hash = 0
+    for (let i = 0; i < key.length; i += 1) {
+      hash = (hash * 31 + key.charCodeAt(i)) >>> 0
+    }
+    return hash % 6
+  }
+
+  function shellSingleQuoteClient(value) {
+    return `'${String(value || '').replace(/'/g, "'\\''")}'`
+  }
+
+  function buildRemoteViewCommandClient(canonicalPath, connectedVia) {
+    const stripped = String(canonicalPath || '').replace(/^gpu3:/, '')
+    const host = connectedVia && /^[A-Za-z0-9._-]+$/.test(connectedVia) ? connectedVia : 'gpu3_ali'
+    const remoteCmd = stripped.startsWith('~/')
+      ? `cat -- "$HOME"${shellSingleQuoteClient('/' + stripped.slice(2))}`
+      : `cat -- ${shellSingleQuoteClient(stripped)}`
+    return `ssh ${host} ${shellSingleQuoteClient(remoteCmd)}`
+  }
+
+  function buildSkillsOverviewCards(snap) {
+    if (!snap || !snap.counts) return []
+    const counts = snap.counts
+    const bots = Array.isArray(snap.bots) ? snap.bots : []
+    const remote = snap.remote || {}
+    const cards = []
+
+    for (let i = 0; i < bots.length; i += 1) {
+      const b = bots[i]
+      if (!b || !b.count) continue
+      const toneIdx = getSkillBotToneIndex(b.botName)
+      cards.push({
+        id: `bot:${b.botDirName || b.botName}`,
+        label: b.botName || b.botDirName || 'Bot',
+        count: Number(b.count) || 0,
+        sub: 'Bot 私有',
+        toneClass: `sk-tone-${toneIdx}`,
+        tagClass: `sk-tag-tone-${toneIdx}`
+      })
+    }
+
+    cards.push({
+      id: 'global',
+      label: '本机全局',
+      count: Number(counts.global) || 0,
+      sub: '已合并镜像',
+      toneClass: 'sk-tone-global',
+      tagClass: 'sk-tag-global'
+    })
+
+    const isDegraded = remote.status === 'degraded'
+    const isOffline = remote.status === 'offline'
+    const isPending = remote.status === 'pending'
+    let gpuSub = '在线缓存'
+    if (isDegraded) {
+      gpuSub = remote.fetchedAt ? `缓存 ${formatAgo(remote.fetchedAt)}前` : '离线缓存'
+    } else if (isOffline) {
+      gpuSub = '离线无缓存'
+    } else if (isPending) {
+      gpuSub = '同步中…'
+    }
+
+    cards.push({
+      id: 'gpu3',
+      label: '远端 gpu3',
+      count: Number(counts.gpu3) || 0,
+      sub: gpuSub,
+      toneClass: isDegraded || isOffline ? 'sk-tone-warn' : 'sk-tone-gpu3',
+      tagClass: 'sk-tag-gpu3'
+    })
+
+    if ((Number(counts.project) || 0) > 0) {
+      cards.push({
+        id: 'project',
+        label: '本机项目',
+        count: Number(counts.project) || 0,
+        sub: '仓库技能',
+        toneClass: 'sk-tone-project',
+        tagClass: 'sk-tag-project'
+      })
+    }
+
+    return cards
+  }
+
+  function skillMatchesQuery(item, qLower) {
+    if (!qLower) return true
+    const hayParts = [
+      item.name || '',
+      item.description || '',
+      item.botName || '',
+      item.botDirName || '',
+      item.projectName || '',
+      item.canonicalPath || '',
+      Array.isArray(item.mirrors) ? item.mirrors.join(' ') : '',
+      Array.isArray(item.sharedWithLocalScopes) ? item.sharedWithLocalScopes.join(' ') : ''
+    ]
+    if (item.scope === 'gpu3' || item.alsoOnGpu3) hayParts.push('gpu3 远端')
+    if (item.scope === 'global') hayParts.push('全局 global')
+    if (item.scope === 'bot') hayParts.push('bot 私有')
+    if (item.scope === 'project') hayParts.push('项目 project')
+    return hayParts.join(' ').toLowerCase().includes(qLower)
+  }
+
+  function filterSkillsForSchemeB(snap, cardFilter, rawQuery) {
+    if (!snap || !Array.isArray(snap.skills)) return []
+    const skills = snap.skills
+    const q = String(rawQuery || '').trim().toLowerCase()
+
+    const botOrderMap = new Map()
+    const bots = Array.isArray(snap.bots) ? snap.bots : []
+    bots.forEach((b, idx) => {
+      if (b && b.botDirName) botOrderMap.set(b.botDirName, idx)
+    })
+
+    const rankItem = (s) => {
+      if (s.scope === 'bot') return 0
+      if (s.scope === 'project') return 1
+      if (s.scope === 'gpu3') return 2
+      return 3
+    }
+    const sortSkills = (list) =>
+      [...list].sort((a, b) => {
+        const ra = rankItem(a)
+        const rb = rankItem(b)
+        if (ra !== rb) return ra - rb
+        if (a.scope === 'bot' && b.scope === 'bot') {
+          const oa = botOrderMap.has(a.botDirName) ? botOrderMap.get(a.botDirName) : 999
+          const ob = botOrderMap.has(b.botDirName) ? botOrderMap.get(b.botDirName) : 999
+          if (oa !== ob) return oa - ob
+        }
+        return String(a.name || '').localeCompare(String(b.name || ''))
+      })
+
+    if (q) {
+      const matched = skills.filter((s) => s && skillMatchesQuery(s, q))
+      // Deduplicate cross-machine shared items cleanly when searching unless query targets remote path explicitly
+      const explicitRemotePath = q.includes('gpu3:')
+      const localMatchedNames = new Set(
+        matched.filter((s) => s.scope !== 'gpu3').map((s) => String(s.name || '').toLowerCase())
+      )
+      const deduped = matched.filter((s) => {
+        if (s.scope !== 'gpu3') return true
+        if (explicitRemotePath) return true
+        return !localMatchedNames.has(String(s.name || '').toLowerCase())
+      })
+      return sortSkills(deduped)
+    }
+
+    const filter = cardFilter || 'all'
+    if (filter === 'all') {
+      // Summary list: all cross-machine unique skills (Bot private -> Project -> gpu3-only -> Local global)
+      return sortSkills(
+        skills.filter((s) => s && (s.scope !== 'gpu3' || s.gpu3Only === true))
+      )
+    }
+    if (filter === 'global') {
+      return sortSkills(skills.filter((s) => s && s.scope === 'global'))
+    }
+    if (filter === 'project') {
+      return sortSkills(skills.filter((s) => s && s.scope === 'project'))
+    }
+    if (filter === 'gpu3') {
+      return sortSkills(skills.filter((s) => s && s.scope === 'gpu3'))
+    }
+    if (filter.startsWith('bot:')) {
+      const dirName = filter.slice(4)
+      return sortSkills(
+        skills.filter(
+          (s) => s && s.scope === 'bot' && (s.botDirName === dirName || s.botName === dirName)
+        )
+      )
+    }
+    return sortSkills(skills.filter((s) => s && (s.scope !== 'gpu3' || s.gpu3Only === true)))
+  }
+
+  function renderSkillSourceTags(s, inGpu3Filter) {
+    const tags = []
+    if (s.scope === 'bot') {
+      const label = s.botName || s.botDirName || 'Bot'
+      const toneIdx = getSkillBotToneIndex(label)
+      tags.push(`<span class="sk-tag sk-tag-tone-${toneIdx}">${esc(label)}</span>`)
+    } else if (s.scope === 'project') {
+      tags.push(`<span class="sk-tag sk-tag-project">${esc(s.projectName || '项目')}</span>`)
+    } else if (s.scope === 'gpu3') {
+      if (s.gpu3Only) {
+        tags.push(`<span class="sk-tag sk-tag-gpu3">gpu3 独有</span>`)
+      } else {
+        tags.push(`<span class="sk-tag sk-tag-gpu3">gpu3</span>`)
+        const shared = Array.isArray(s.sharedWithLocalScopes) ? s.sharedWithLocalScopes : []
+        if (shared.length > 0 && inGpu3Filter) {
+          tags.push(`<span class="sk-tag sk-tag-shared">共有 · ${esc(shared[0])}</span>`)
+        }
+      }
+    } else {
+      tags.push(`<span class="sk-tag sk-tag-global">全局</span>`)
+    }
+
+    if (s.scope !== 'gpu3' && s.alsoOnGpu3) {
+      tags.push(`<span class="sk-tag sk-tag-gpu3">gpu3</span>`)
+    }
+    return tags.join('')
+  }
+
+  function renderSkillRow(s, inGpu3Filter, connectedVia) {
+    const isOpen = state.skillsExpandedId === s.id
+    const pathCopied = state.skillsCopiedKey === `path:${s.id}`
+    const cmdCopied = state.skillsCopiedKey === `cmd:${s.id}`
+    const mirrors = Array.isArray(s.mirrors) ? s.mirrors : []
+    const mirrorLabel =
+      s.scope === 'gpu3'
+        ? `远端来源：${mirrors.length ? mirrors.join(' · ') : 'gpu3'}`
+        : mirrors.length > 1
+          ? `已合并镜像：${mirrors.join(' · ')}`
+          : `位置：${mirrors[0] || 'local'}`
+
+    const actionsHtml =
+      s.scope === 'gpu3'
+        ? `
+            <button type="button" class="sk-act-btn ${pathCopied ? 'is-ok' : ''}" data-action="skills-copy-path" data-skill-id="${esc(s.id)}">${pathCopied ? '已复制' : '复制路径'}</button>
+            <button type="button" class="sk-act-btn ${cmdCopied ? 'is-ok' : ''}" data-action="skills-copy-cmd" data-skill-id="${esc(s.id)}" title="${esc(s.remoteCommand || buildRemoteViewCommandClient(s.canonicalPath, connectedVia))}">${cmdCopied ? '已复制命令' : '复制查看命令'}</button>
+          `
+        : `
+            <button type="button" class="sk-act-btn ${pathCopied ? 'is-ok' : ''}" data-action="skills-copy-path" data-skill-id="${esc(s.id)}">${pathCopied ? '已复制' : '复制路径'}</button>
+            <button type="button" class="sk-act-btn" data-action="skills-open-file" data-skill-id="${esc(s.id)}">打开 SKILL.md</button>
+            <button type="button" class="sk-act-btn" data-action="skills-open-dir" data-skill-id="${esc(s.id)}">打开目录</button>
+          `
+
+    return `
+      <div class="sk-row ${isOpen ? 'is-open' : ''}" data-action="skills-toggle-row" data-skill-id="${esc(s.id)}" data-key="sk:${esc(s.id)}" role="button" tabindex="0" aria-expanded="${isOpen}">
+        <div class="sk-top">
+          <span class="sk-name mono">${esc(s.name)}</span>
+          <span class="sk-tags">${renderSkillSourceTags(s, inGpu3Filter)}</span>
+        </div>
+        ${isOpen ? '' : `<div class="sk-desc">${esc(s.description)}</div>`}
+        ${
+          isOpen
+            ? `<div class="sk-detail" data-skills-detail="1">
+                <div class="sk-full-desc">${esc(s.description)}</div>
+                <div class="sk-path mono">${esc(s.canonicalPath)}</div>
+                <div class="sk-meta-line">
+                  <span class="sk-mirror-info">${esc(mirrorLabel)}</span>
+                </div>
+                <div class="sk-actions">${actionsHtml}</div>
+              </div>`
+            : ''
+        }
+      </div>
+    `
+  }
+
+  function renderSkillsDynamicBody() {
+    const snap = state.skills
+    if (!snap) {
+      if (state.skillsError) {
+        return `<div class="skills-empty-tip is-error">⚠️ 加载技能快照失败：${esc(state.skillsError)}</div>`
+      }
+      return `<div class="skills-empty-tip">正在扫描本机与 gpu3 技能…</div>`
+    }
+
+    const remote = snap.remote || { status: 'offline', fetchedAt: null, error: null, fromCache: false }
+    const counts = snap.counts || { total: 0, scopeTotal: 0, bot: 0, global: 0, project: 0, gpu3: 0, gpu3Only: 0 }
+    const isDegraded = remote.status === 'degraded'
+    const isOffline = remote.status === 'offline'
+    const isPending = remote.status === 'pending'
+
+    let cacheLeft = ''
+    let cacheRight = `${counts.total} 去重`
+    if (isDegraded) {
+      const ago = remote.fetchedAt ? `${formatAgo(remote.fetchedAt)}前` : '历史'
+      cacheLeft = `⚠️ gpu3 断连 · 已降级展示 ${ago}缓存快照`
+      cacheRight = '离线缓存'
+    } else if (isOffline) {
+      cacheLeft = '⚠️ gpu3 离线 · 仅展示本机技能'
+      cacheRight = `${counts.total} 本机`
+    } else if (isPending) {
+      cacheLeft = '☁️ 本机已就绪 · 正在连接 gpu3…'
+      cacheRight = `${counts.total} 本机`
+    } else {
+      const ago = remote.fetchedAt ? `${formatAgo(remote.fetchedAt)}前` : '刚刚'
+      cacheLeft = `☁️ gpu3 在线 · ${ago}同步 · 已合并软链镜像`
+      cacheRight = `${counts.total} 去重`
+    }
+
+    const cacheBarTitle = remote.error ? ` title="${esc(remote.error)}"` : ''
+    const degradedErrLine =
+      (isDegraded || isOffline) && remote.error
+        ? `<div class="skills-degraded-reason" title="${esc(remote.error)}">原因：${esc(remote.error)}</div>`
+        : ''
+
+    const cards = buildSkillsOverviewCards(snap)
+    const q = String(state.skillsQuery || '').trim()
+    // Ensure selected card still exists (e.g. if project count dropped to 0)
+    const activeFilter =
+      state.skillsCardFilter !== 'all' && cards.some((c) => c.id === state.skillsCardFilter)
+        ? state.skillsCardFilter
+        : 'all'
+
+    const cardsHtml = cards
+      .map((c) => {
+        const isSelected = !q && activeFilter === c.id
+        return `
+          <button type="button" class="skills-ov-card ${isSelected ? 'is-on' : ''}" data-action="skills-pick-card" data-card-id="${esc(c.id)}" data-key="skc:${esc(c.id)}" aria-pressed="${isSelected}">
+            <div class="skills-ov-name"><span class="sk-bdot ${esc(c.toneClass)}" aria-hidden="true"></span><span class="skills-ov-label">${esc(c.label)}</span></div>
+            <div class="skills-ov-num mono">${c.count}</div>
+            <div class="skills-ov-sub">${esc(c.sub)}</div>
+          </button>
+        `
+      })
+      .join('')
+
+    const filtered = filterSkillsForSchemeB(snap, activeFilter, q)
+    const activeCard = cards.find((c) => c.id === activeFilter)
+    const inGpu3Filter = !q && activeFilter === 'gpu3'
+
+    let metaHtml = ''
+    if (q) {
+      metaHtml = `
+        <div class="skills-list-meta">
+          <span>搜索「${esc(q)}」命中 <strong class="mono">${filtered.length}</strong> 项 · 跨全部 Bot 与双机</span>
+          <button type="button" class="skills-meta-link" data-action="skills-clear-search">清除</button>
+        </div>
+      `
+    } else if (activeFilter !== 'all' && activeCard) {
+      metaHtml = `
+        <div class="skills-list-meta">
+          <span>当前：<strong>${esc(activeCard.label)}</strong> (<span class="mono">${filtered.length}</span>) · 再点卡片返回汇总</span>
+          <button type="button" class="skills-meta-link" data-action="skills-reset-card">返回汇总</button>
+        </div>
+      `
+    } else {
+      metaHtml = `
+        <div class="skills-list-meta">
+          <span>全部汇总 (<span class="mono">${filtered.length}</span> 去重 · Bot 私有优先)</span>
+          <span class="skills-meta-hint">点卡片钻取分组</span>
+        </div>
+      `
+    }
+
+    const listHtml =
+      filtered.length > 0
+        ? `<div class="sk-list">${filtered
+            .map((s) => renderSkillRow(s, inGpu3Filter, remote.connectedVia))
+            .join('')}</div>`
+        : `<div class="skills-empty-tip">${
+            q
+              ? `没有匹配「${esc(q)}」的技能`
+              : activeFilter === 'gpu3' && isOffline
+                ? '远端 gpu3 当前离线且暂无本地缓存快照'
+                : '当前分组暂无技能'
+          }</div>`
+
+    return `
+      <div class="skills-cache-bar ${isDegraded || isOffline ? 'is-degraded' : ''}"${cacheBarTitle}>
+        <span class="skills-cache-msg">${esc(cacheLeft)}</span>
+        <span class="skills-cache-stat mono">${esc(cacheRight)}</span>
+      </div>
+      ${degradedErrLine}
+      <div class="skills-ov-grid" role="group" aria-label="技能归属概览卡片">
+        ${cardsHtml}
+      </div>
+      ${metaHtml}
+      ${listHtml}
+      <div class="skills-foot-tip">
+        <span>点任意行展开路径与快捷操作</span>
+        <span>只读总览</span>
+      </div>
+    `
+  }
+
+  function renderSkillsView() {
+    const refreshErrHtml =
+      state.skills && state.skillsError
+        ? `<div class="skills-notice is-error">⚠️ 刷新失败（当前展示缓存）：${esc(state.skillsError)}</div>`
+        : ''
+    const snapNoteHtml =
+      state.skills && state.skills.note
+        ? `<div class="skills-notice is-error">⚠️ ${esc(state.skills.note)}</div>`
+        : ''
+    const noticeHtml =
+      refreshErrHtml +
+      snapNoteHtml +
+      (state.skillsActionError
+        ? `<div class="skills-notice is-error">⚠️ ${esc(state.skillsActionError)}</div>`
+        : state.skillsActionNotice
+          ? `<div class="skills-notice is-ok">✓ ${esc(state.skillsActionNotice)}</div>`
+          : '')
+
+    return `
+      <section class="skills-view" aria-label="技能总览">
+        <div class="skills-search-row">
+          <input
+            type="search"
+            class="skills-search-input"
+            data-action="skills-search"
+            value="${esc(state.skillsQuery || '')}"
+            placeholder="跨全部 Bot 与双机搜索技能名或用途…"
+            aria-label="搜索全部技能"
+          />
+          <button
+            type="button"
+            class="skills-refresh-btn ${skillsInFlight ? 'spinning' : ''}"
+            data-action="skills-refresh"
+            title="刷新本机与 gpu3 技能快照"
+            aria-label="刷新技能快照"
+          ><span class="spin-glyph">↻</span></button>
+        </div>
+        ${noticeHtml}
+        <div id="skills-dynamic-body">
+          ${renderSkillsDynamicBody()}
+        </div>
+      </section>
+    `
+  }
+
+  function patchSkillsDynamicBodyInPlace() {
+    if (typeof document !== 'undefined' && document && typeof document.getElementById === 'function') {
+      const container = document.getElementById('skills-dynamic-body')
+      if (container) {
+        container.innerHTML = renderSkillsDynamicBody()
+        return
+      }
+    }
+    render()
+  }
+
+  async function refreshSkills(force) {
+    if (skillsInFlight && !force) return
+    skillsInFlight = true
+    if (!state.skills) state.skillsLoading = true
+    state.skillsError = null
+    if (state.topTab === 'skills') {
+      patchSkillsDynamicBodyInPlace()
+    }
+    try {
+      const snap = await requestWorker('skills.get', { force: Boolean(force) })
+      if (snap && Array.isArray(snap.skills)) {
+        state.skills = snap
+        state.skillsLoading = false
+        state.skillsError = null
+        saveSkillsToLocalStorage(snap)
+      }
+    } catch (err) {
+      state.skillsLoading = false
+      state.skillsError = err && err.message ? err.message : String(err)
+    } finally {
+      skillsInFlight = false
+      if (state.topTab === 'skills') {
+        render()
+      }
+    }
+  }
+
   function render() {
     const root = document.getElementById('app')
     if (!root) return
+
+    let restoreFocusAction = null
+    let restoreSelStart = null
+    let restoreSelEnd = null
+    try {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+      if (activeEl && activeEl.getAttribute) {
+        const act = activeEl.getAttribute('data-action')
+        if (act === 'skills-search' || act === 'dag-search' || act === 'worker-search') {
+          restoreFocusAction = act
+          restoreSelStart = typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null
+          restoreSelEnd = typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null
+        }
+      }
+    } catch {
+      // ignore in minimal test DOMs
+    }
 
     const dag = state.dag
     const bots = (dag && Array.isArray(dag.bots) && dag.bots) || []
@@ -6026,99 +6582,152 @@
       ? `<button type="button" class="scope-clear-btn mono" data-action="clear-dag-filters" title="清除当前筛选条件">${esc(selectedBot !== 'all' ? `bot:${selectedBot}` : state.statusFilter !== 'all' ? state.statusFilter : '已筛选')} ×</button>`
       : ''
 
+    const isSkillsTab = state.topTab === 'skills'
+    const topSegHtml = `
+      <div class="top-seg-switch" role="tablist" aria-label="主栏目切换">
+        <button type="button" role="tab" aria-selected="${!isSkillsTab}" class="top-seg-btn ${!isSkillsTab ? 'is-on' : ''}" data-action="switch-top-tab" data-top-tab="projects">项目总览</button>
+        <button type="button" role="tab" aria-selected="${isSkillsTab}" class="top-seg-btn ${isSkillsTab ? 'is-on' : ''}" data-action="switch-top-tab" data-top-tab="skills">技能总览</button>
+      </div>
+    `
+    const footerUpdatedAt = isSkillsTab ? state.skills && state.skills.updatedAt : updatedAt
+    const footerSyncText = isSkillsTab
+      ? footerUpdatedAt
+        ? `技能扫描于 ${formatAgo(footerUpdatedAt)}前`
+        : '只读技能总览'
+      : updatedAt
+        ? `更新于 ${formatAgo(updatedAt)}前 · 15s 同步`
+        : '实时连接 Orca Worker'
+
     root.innerHTML = `
       <div class="cmd-top-sticky">
         <header class="cmd-header">
           <div class="brand-group">
             <span class="brand-title">Bot 项目看板</span>
-            ${headerStatusBadgeHtml}
+            ${!isSkillsTab ? headerStatusBadgeHtml : ''}
           </div>
           <div class="header-controls">
-            <button
-              type="button"
-              class="icon-btn filter-toggle-btn ${state.filterDrawerOpen ? 'open' : ''} ${hasActiveSecondaryFilter ? 'has-filter' : ''}"
-              data-action="toggle-filter-drawer"
-              aria-expanded="${state.filterDrawerOpen}"
-              title="展开搜索、Bot 筛选与壁纸外观设置"
-            >筛选${hasActiveSecondaryFilter ? '<span class="filter-active-dot" aria-hidden="true"></span>' : ''}</button>
-            <button type="button" class="icon-btn refresh-btn ${isRefreshing ? 'spinning' : ''}" ${isRefreshing ? 'disabled' : ''} data-action="refresh-all" title="立即刷新">
-              <span class="spin-glyph">↻</span>
-            </button>
+            ${topSegHtml}
+            ${
+              !isSkillsTab
+                ? `<button
+                    type="button"
+                    class="icon-btn filter-toggle-btn ${state.filterDrawerOpen ? 'open' : ''} ${hasActiveSecondaryFilter ? 'has-filter' : ''}"
+                    data-action="toggle-filter-drawer"
+                    aria-expanded="${state.filterDrawerOpen}"
+                    title="展开搜索、Bot 筛选与壁纸外观设置"
+                  >筛选${hasActiveSecondaryFilter ? '<span class="filter-active-dot" aria-hidden="true"></span>' : ''}</button>
+                  <button type="button" class="icon-btn refresh-btn ${isRefreshing ? 'spinning' : ''}" ${isRefreshing ? 'disabled' : ''} data-action="refresh-all" title="立即刷新">
+                    <span class="spin-glyph">↻</span>
+                  </button>`
+                : ''
+            }
           </div>
         </header>
 
-        <div class="filter-drawer ${state.filterDrawerOpen ? 'is-open' : ''}" role="region" aria-label="筛选与外观设置">
-          <div class="filter-drawer-row">
-            <input
-              type="search"
-              class="f-input"
-              data-action="dag-search"
-              value="${esc(state.dagSearch || '')}"
-              placeholder="搜索项目、Item 编号或 Bot…"
-              aria-label="搜索任务"
-            />
-          </div>
-          <div class="filter-drawer-row filter-drawer-controls">
-            ${hostControlHtml}
-            ${
-              isDagBackedView
-                ? `<select class="bot-select" aria-label="选择 Bot" data-action="dag-select-bot">${botSelectOptions}</select>`
-                : ''
-            }
-            <button
-              type="button"
-              class="icon-btn appearance-trigger-btn ${state.appearanceOpen ? 'active' : ''}"
-              data-action="toggle-appearance"
-              aria-expanded="${state.appearanceOpen}"
-              aria-haspopup="dialog"
-              title="外观与壁纸设置"
-            >外观与壁纸</button>
-          </div>
-          ${filterStatusChipsHtml}
-        </div>
+        ${
+          !isSkillsTab
+            ? `<div class="filter-drawer ${state.filterDrawerOpen ? 'is-open' : ''}" role="region" aria-label="筛选与外观设置">
+                <div class="filter-drawer-row">
+                  <input
+                    type="search"
+                    class="f-input"
+                    data-action="dag-search"
+                    value="${esc(state.dagSearch || '')}"
+                    placeholder="搜索项目、Item 编号或 Bot…"
+                    aria-label="搜索任务"
+                  />
+                </div>
+                <div class="filter-drawer-row filter-drawer-controls">
+                  ${hostControlHtml}
+                  ${
+                    isDagBackedView
+                      ? `<select class="bot-select" aria-label="选择 Bot" data-action="dag-select-bot">${botSelectOptions}</select>`
+                      : ''
+                  }
+                  <button
+                    type="button"
+                    class="icon-btn appearance-trigger-btn ${state.appearanceOpen ? 'active' : ''}"
+                    data-action="toggle-appearance"
+                    aria-expanded="${state.appearanceOpen}"
+                    aria-haspopup="dialog"
+                    title="外观与壁纸设置"
+                  >外观与壁纸</button>
+                </div>
+                ${filterStatusChipsHtml}
+              </div>
 
-        <div class="cmd-layer2">
-          <div class="kpi-strip" role="region" aria-label="实时并发核心指标">
-            <button type="button" class="ks-cell" data-action="jump-running-topology" title="查看实时运行并发拓扑">
-              <div class="ks-l">运行并发</div>
-              <div class="ks-v mono ${kpiConc > 0 ? 'is-live' : ''}">${kpiConc}</div>
-              <div class="ks-s mono">${kpiWorkers}W + ${kpiChats} 对话</div>
-            </button>
-            <button type="button" class="ks-cell" data-action="${totalNeedsAll > 0 ? 'global-focus-needs' : 'filter-status'}" data-status="needs_you" title="查看待你拍板事项">
-              <div class="ks-l">待拍板</div>
-              <div class="ks-v mono ${totalNeedsAll > 0 ? 'is-hot' : ''}">${totalNeedsAll}</div>
-              <div class="ks-s">${totalNeedsAll > 0 ? '点击去拍板' : '无需介入'}</div>
-            </button>
-            <button type="button" class="ks-cell" data-action="filter-status" data-status="ready" title="查看可立刻并发的空闲 Bot 与就绪任务">
-              <div class="ks-l">可立刻并发</div>
-              <div class="ks-v mono">${idleBotCount}</div>
-              <div class="ks-s">${readyCountAll > 0 ? `空闲 Bot · ${readyCountAll} 就绪` : '空闲 Bot'}</div>
-            </button>
-          </div>
+              <div class="cmd-layer2">
+                <div class="kpi-strip" role="region" aria-label="实时并发核心指标">
+                  <button type="button" class="ks-cell" data-action="jump-running-topology" title="查看实时运行并发拓扑">
+                    <div class="ks-l">运行并发</div>
+                    <div class="ks-v mono ${kpiConc > 0 ? 'is-live' : ''}">${kpiConc}</div>
+                    <div class="ks-s mono">${kpiWorkers}W + ${kpiChats} 对话</div>
+                  </button>
+                  <button type="button" class="ks-cell" data-action="${totalNeedsAll > 0 ? 'global-focus-needs' : 'filter-status'}" data-status="needs_you" title="查看待你拍板事项">
+                    <div class="ks-l">待拍板</div>
+                    <div class="ks-v mono ${totalNeedsAll > 0 ? 'is-hot' : ''}">${totalNeedsAll}</div>
+                    <div class="ks-s">${totalNeedsAll > 0 ? '点击去拍板' : '无需介入'}</div>
+                  </button>
+                  <button type="button" class="ks-cell" data-action="filter-status" data-status="ready" title="查看可立刻并发的空闲 Bot 与就绪任务">
+                    <div class="ks-l">可立刻并发</div>
+                    <div class="ks-v mono">${idleBotCount}</div>
+                    <div class="ks-s">${readyCountAll > 0 ? `空闲 Bot · ${readyCountAll} 就绪` : '空闲 Bot'}</div>
+                  </button>
+                </div>
 
-          <div class="linear-tab-bar">
-            <div class="view-switch" role="tablist" aria-label="视图切换">
-              <button type="button" role="tab" aria-selected="${state.view === 'dag'}" class="view-btn ${state.view === 'dag' ? 'active' : ''}" data-action="switch-view" data-view="dag">拓扑工坊</button>
-              <button type="button" role="tab" aria-selected="${state.view === 'workers'}" class="view-btn view-btn-workers ${state.view === 'workers' ? 'active' : ''}" data-action="switch-view" data-view="workers">
-                <span>⚙ Worker</span>
-                <span class="tab-live-badge ${liveWorkerBadgeCount > 0 ? 'is-live' : ''} mono">${liveWorkerBadgeCount}</span>
-              </button>
-              <button type="button" role="tab" aria-selected="${state.view === 'planning'}" class="view-btn ${state.view === 'planning' ? 'active' : ''}" data-action="switch-view" data-view="planning">规划</button>
-              <button type="button" role="tab" aria-selected="${state.view === 'board'}" class="view-btn ${state.view === 'board' ? 'active' : ''}" data-action="switch-view" data-view="board">看板列表</button>
-            </div>
-            ${activeScopeTagHtml}
-          </div>
-        </div>
+                <div class="linear-tab-bar">
+                  <div class="view-switch" role="tablist" aria-label="视图切换">
+                    <button type="button" role="tab" aria-selected="${state.view === 'dag'}" class="view-btn ${state.view === 'dag' ? 'active' : ''}" data-action="switch-view" data-view="dag">拓扑工坊</button>
+                    <button type="button" role="tab" aria-selected="${state.view === 'workers'}" class="view-btn view-btn-workers ${state.view === 'workers' ? 'active' : ''}" data-action="switch-view" data-view="workers">
+                      <span>⚙ Worker</span>
+                      <span class="tab-live-badge ${liveWorkerBadgeCount > 0 ? 'is-live' : ''} mono">${liveWorkerBadgeCount}</span>
+                    </button>
+                    <button type="button" role="tab" aria-selected="${state.view === 'planning'}" class="view-btn ${state.view === 'planning' ? 'active' : ''}" data-action="switch-view" data-view="planning">规划</button>
+                    <button type="button" role="tab" aria-selected="${state.view === 'board'}" class="view-btn ${state.view === 'board' ? 'active' : ''}" data-action="switch-view" data-view="board">看板列表</button>
+                  </div>
+                  ${activeScopeTagHtml}
+                </div>
+              </div>`
+            : ''
+        }
       </div>
-      ${renderAppearancePopover()}
+      ${!isSkillsTab ? renderAppearancePopover() : ''}
       <main class="main-body">
-        ${state.view === 'dag' ? renderDagView() : state.view === 'workers' ? renderWorkersView() : state.view === 'planning' ? renderPlanningView() : renderBoardView()}
+        ${
+          isSkillsTab
+            ? renderSkillsView()
+            : state.view === 'dag'
+              ? renderDagView()
+              : state.view === 'workers'
+                ? renderWorkersView()
+                : state.view === 'planning'
+                  ? renderPlanningView()
+                  : renderBoardView()
+        }
       </main>
       <footer class="cmd-footer">
         <span class="mono">Bot 项目看板 · ${PANEL_VERSION}</span>
-        <span class="cmd-footer-sync mono">${updatedAt ? `更新于 ${formatAgo(updatedAt)}前 · 15s 同步` : '实时连接 Orca Worker'}</span>
+        <span class="cmd-footer-sync mono">${footerSyncText}</span>
       </footer>
     `
+
+    if (restoreFocusAction && typeof root.querySelector === 'function') {
+      try {
+        const nextInput = root.querySelector(`[data-action="${restoreFocusAction}"]`)
+        if (nextInput && typeof nextInput.focus === 'function') {
+          nextInput.focus()
+          if (
+            restoreSelStart !== null &&
+            restoreSelEnd !== null &&
+            typeof nextInput.setSelectionRange === 'function'
+          ) {
+            nextInput.setSelectionRange(restoreSelStart, restoreSelEnd)
+          }
+        }
+      } catch {
+        // ignore in minimal test DOMs
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -6144,6 +6753,139 @@
     const target = rawTarget && rawTarget.closest ? rawTarget.closest('[data-action]') : null
     if (!target) return
     const action = target.getAttribute('data-action')
+
+    if (action === 'switch-top-tab') {
+      const nextTop = target.getAttribute('data-top-tab')
+      if (nextTop === 'projects' || nextTop === 'skills') {
+        if (state.topTab !== nextTop) {
+          state.topTab = nextTop
+          state.appearanceOpen = false
+          saveTopTabToLocalStorage(nextTop)
+          if (nextTop === 'skills') {
+            if (!state.skills) loadSkillsFromLocalStorage()
+            render()
+            void refreshSkills(false)
+          } else {
+            render()
+            if (!state.dag) void refreshDag(false)
+          }
+        }
+      }
+      return
+    }
+
+    if (action === 'skills-refresh') {
+      state.skillsActionNotice = null
+      state.skillsActionError = null
+      void refreshSkills(true)
+      return
+    }
+
+    if (action === 'skills-pick-card') {
+      const cardId = target.getAttribute('data-card-id') || ''
+      if (cardId) {
+        if (state.skillsQuery && state.skillsQuery.trim()) {
+          state.skillsQuery = ''
+          state.skillsCardFilter = cardId
+        } else {
+          state.skillsCardFilter = state.skillsCardFilter === cardId ? 'all' : cardId
+        }
+        render()
+      }
+      return
+    }
+
+    if (action === 'skills-reset-card') {
+      state.skillsCardFilter = 'all'
+      render()
+      return
+    }
+
+    if (action === 'skills-clear-search') {
+      state.skillsQuery = ''
+      render()
+      return
+    }
+
+    if (action === 'skills-toggle-row') {
+      if (rawTarget && rawTarget.closest && rawTarget.closest('[data-skills-detail="1"]')) {
+        return
+      }
+      const sid = target.getAttribute('data-skill-id') || ''
+      if (sid) {
+        state.skillsExpandedId = state.skillsExpandedId === sid ? null : sid
+        patchSkillsDynamicBodyInPlace()
+      }
+      return
+    }
+
+    if (action === 'skills-copy-path' || action === 'skills-copy-cmd') {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+      const sid = target.getAttribute('data-skill-id') || ''
+      const skill =
+        state.skills && Array.isArray(state.skills.skills)
+          ? state.skills.skills.find((x) => x && x.id === sid)
+          : null
+      if (!skill) return
+      const textToCopy =
+        action === 'skills-copy-cmd'
+          ? skill.remoteCommand ||
+            buildRemoteViewCommandClient(
+              skill.canonicalPath,
+              state.skills && state.skills.remote && state.skills.remote.connectedVia
+            )
+          : skill.canonicalPath
+      const ok = await copyTextSafe(textToCopy)
+      if (ok) {
+        state.skillsCopiedKey = `${action === 'skills-copy-cmd' ? 'cmd' : 'path'}:${sid}`
+        state.skillsActionError = null
+        patchSkillsDynamicBodyInPlace()
+        if (skillsCopyResetTimer) clearTimeout(skillsCopyResetTimer)
+        skillsCopyResetTimer = setTimeout(() => {
+          skillsCopyResetTimer = null
+          state.skillsCopiedKey = null
+          if (state.topTab === 'skills') patchSkillsDynamicBodyInPlace()
+        }, 1200)
+      } else {
+        state.skillsActionError = '复制失败，请手动选中路径复制'
+        render()
+      }
+      return
+    }
+
+    if (action === 'skills-open-file' || action === 'skills-open-dir') {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+      const sid = target.getAttribute('data-skill-id') || ''
+      const skill =
+        state.skills && Array.isArray(state.skills.skills)
+          ? state.skills.skills.find((x) => x && x.id === sid)
+          : null
+      if (!skill) return
+      const mode = action === 'skills-open-dir' ? 'dir' : 'file'
+      const targetPath = mode === 'dir' ? skill.dirPath : skill.canonicalPath
+      state.skillsActionNotice = null
+      state.skillsActionError = null
+      try {
+        const res = await requestWorker('skills.open', { path: targetPath, mode })
+        if (res && res.ok) {
+          state.skillsActionNotice = res.message || (mode === 'dir' ? '已打开技能目录' : '已打开 SKILL.md')
+          state.skillsActionError = null
+        } else {
+          state.skillsActionError = (res && res.message) || '无法打开目标路径'
+        }
+      } catch (err) {
+        state.skillsActionError = err && err.message ? err.message : String(err)
+      }
+      render()
+      if (skillsNoticeTimer) clearTimeout(skillsNoticeTimer)
+      skillsNoticeTimer = setTimeout(() => {
+        skillsNoticeTimer = null
+        state.skillsActionNotice = null
+        state.skillsActionError = null
+        if (state.topTab === 'skills') render()
+      }, 3200)
+      return
+    }
 
     if (action === 'toggle-filter-drawer') {
       state.filterDrawerOpen = !state.filterDrawerOpen
@@ -7019,6 +7761,11 @@
       render()
       return
     }
+    if (action === 'skills-search') {
+      state.skillsQuery = target.value || ''
+      patchSkillsDynamicBodyInPlace()
+      return
+    }
     if (action === 'dag-search') {
       state.dagSearch = target.value || ''
       render()
@@ -7179,7 +7926,21 @@
         })
       )
       disposables.push(
+        window.orca.plugin.on('skills.updated', (snap) => {
+          if (!snap || !Array.isArray(snap.skills)) return
+          state.skills = snap
+          state.skillsLoading = false
+          state.skillsError = null
+          saveSkillsToLocalStorage(snap)
+          if (state.topTab === 'skills') {
+            render()
+          }
+        })
+      )
+      disposables.push(
         window.orca.plugin.on('panel.focusScope', (payload) => {
+          state.topTab = 'projects'
+          saveTopTabToLocalStorage('projects')
           const nextBot =
             payload && typeof payload.botName === 'string' && payload.botName.trim()
               ? payload.botName.trim()
@@ -7221,6 +7982,7 @@
 
     loadAppearanceFromLocalStorage()
     loadLiveTopoPrefsFromLocalStorage()
+    loadTopTabFromLocalStorage()
     void hydrateAppearanceFromOrcaSettings()
 
     if (
@@ -7268,6 +8030,8 @@
       stopPolling()
       if (resizeRaf != null) cancelAnimationFrame(resizeRaf)
       if (appearancePersistTimer != null) clearTimeout(appearancePersistTimer)
+      if (skillsCopyResetTimer != null) clearTimeout(skillsCopyResetTimer)
+      if (skillsNoticeTimer != null) clearTimeout(skillsNoticeTimer)
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('resize', onResize)
       for (const d of disposables) {
@@ -7282,10 +8046,14 @@
 
     // L3 localStorage instant warmup: render immediately on mount without boot-splash flicker
     const warmedFromLocalStorage = loadDagFromLocalStorage()
-    if (warmedFromLocalStorage) {
+    const warmedSkills = state.topTab === 'skills' ? loadSkillsFromLocalStorage() : false
+    if (warmedFromLocalStorage || warmedSkills) {
       render()
     }
 
+    if (state.topTab === 'skills') {
+      void refreshSkills(false)
+    }
     // Default to DAG Command Deck immediately
     void refreshDag(false)
     startPolling()
@@ -7295,6 +8063,11 @@
     window.__bpbLiveTopoApi = {
       computeLiveTopologyLayout,
       collectLiveTopologyLineage
+    }
+    window.__bpbSkillsApi = {
+      buildSkillsOverviewCards,
+      filterSkillsForSchemeB,
+      buildRemoteViewCommandClient
     }
   }
 

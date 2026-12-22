@@ -39,6 +39,11 @@ import type {
   SessionUserMeta,
   SetSessionCategoryInput,
   SetSessionCategoryOutput,
+  SkillsGetInput,
+  SkillsOpenInput,
+  SkillsOpenOutput,
+  SkillsRemoteStatus,
+  SkillsSnapshot,
   TakeoverExternalSessionInput,
   TakeoverExternalSessionOutput,
   TakeoverSessionInput,
@@ -58,6 +63,22 @@ import {
   type HostApiForActiveChats
 } from './active-chats'
 import { isScheduledWaitingNode } from './auto-wake'
+import {
+  MAX_SKILLS_SNAPSHOT_BYTES,
+  SKILLS_REMOTE_TTL_MS,
+  buildDegradedRemoteStatus,
+  buildSkillsSnapshot,
+  extractCachedGpu3State,
+  fitSkillsSnapshotForTransport,
+  getDefaultSkillsDiskCachePath,
+  openLocalSkillTarget,
+  readDiskSkillsSnapshot,
+  scanLocalSkills,
+  scanRemoteGpu3Skills,
+  writeDiskSkillsSnapshot,
+  type LocalProjectRepoRef,
+  type SkillsCommandRunner
+} from './skills-collector'
 import { buildDagSnapshot, emptyWorkerStats } from './dag'
 import { buildPlanningSummaries } from './planning'
 import {
@@ -204,6 +225,15 @@ export interface WorkerRuntimeDeps {
   dagCachePath?: string | null
   /** Optional override for L2 Board disk snapshot cache path. Pass null to disable disk cache. */
   boardCachePath?: string | null
+  /** Optional override for isolated L2 Skills disk snapshot cache path. Pass null to disable disk cache. */
+  skillsCachePath?: string | null
+  skillsHomeDir?: string
+  skillsBotsDir?: string
+  skillsRemoteRunner?: SkillsCommandRunner
+  skillsRemoteHosts?: string[]
+  skillsRemoteTimeoutMs?: number
+  skillsOpenRunner?: (file: string, args: string[]) => Promise<void>
+  skillsProjectRepos?: LocalProjectRepoRef[]
   externalDirs?: ExternalSessionDirConfig
   bootstrapWaitMs?: number
   skipExternalCache?: boolean
@@ -3767,6 +3797,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       log(`dag.updated post failed: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
+  const safePostSkills = (snapshot: SkillsSnapshot): void => {
+    try {
+      const fitted = fitSkillsSnapshotForTransport(snapshot, MAX_SKILLS_SNAPSHOT_BYTES)
+      orca.panels.post('skills.updated', fitted)
+    } catch (err) {
+      log(`skills.updated post failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
   const dagCachePath =
     deps.dagCachePath !== undefined
       ? deps.dagCachePath
@@ -3779,6 +3817,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       : deps.cliRunner
         ? null
         : getDefaultBoardDiskCachePath()
+  const skillsCachePath =
+    deps.skillsCachePath !== undefined
+      ? deps.skillsCachePath
+      : deps.cliRunner
+        ? null
+        : getDefaultSkillsDiskCachePath(deps.skillsHomeDir)
 
   let disposed = false
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -3805,6 +3849,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
   let latestGlobalChatStats: ChatStats | null = null
   let latestGlobalWorkers: BoardWorkerItem[] = []
   let latestGlobalConcurrency: ConcurrencySummary | null = null
+  let cachedSkillsSnapshot: SkillsSnapshot | null = null
+  let authoritativeRemoteSkills: {
+    skills: SkillsSnapshot['skills']
+    fetchedAt: number | null
+    connectedVia: string | null
+    status: SkillsRemoteStatus | null
+  } = { skills: [], fetchedAt: null, connectedVia: null, status: null }
+  let inFlightRemoteSkills: Promise<SkillsSnapshot> | null = null
+  let cachedLocalProjectRepos: { repos: LocalProjectRepoRef[]; expiresAt: number } | null = null
 
   // Synchronous L2 disk warmup for instant (<30ms) cold panel opens
   if (dagCachePath) {
@@ -3829,6 +3882,25 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       cachedSnapshot = fitSnapshotForTransport(warmedBoard.snapshot, MAX_RESPONSE_PAYLOAD_BYTES)
       cachedAt = 0 // stale sentinel so first board.get serves 0ms + background refresh runs
       log(`warmed cachedSnapshot from disk cache (bots=${cachedSnapshot.bots.length})`)
+    }
+  }
+  if (skillsCachePath) {
+    const warmedSkills = readDiskSkillsSnapshot(skillsCachePath)
+    if (warmedSkills) {
+      const extracted = extractCachedGpu3State(warmedSkills.snapshot)
+      authoritativeRemoteSkills = {
+        skills: extracted.skills,
+        fetchedAt: extracted.fetchedAt,
+        connectedVia: extracted.connectedVia,
+        status: warmedSkills.snapshot.remote ?? null
+      }
+      cachedSkillsSnapshot = fitSkillsSnapshotForTransport(
+        warmedSkills.snapshot,
+        MAX_SKILLS_SNAPSHOT_BYTES
+      )
+      log(
+        `warmed cachedSkillsSnapshot from disk cache (total=${cachedSkillsSnapshot.counts.total}, gpu3=${cachedSkillsSnapshot.counts.gpu3})`
+      )
     }
   }
   let cachedCliWorktrees: {
@@ -3974,7 +4046,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
     }
   }
 
-  log('worker activated (v0.9.3)')
+  log('worker activated (v0.10.0)')
 
   const pushStatusBarPayload = async (payload: StatusBarPayload): Promise<void> => {
     if (disposed) return
@@ -5197,6 +5269,268 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerRuntimeDeps = 
       }
     }
   )
+
+  const resolveLocalProjectRepos = async (): Promise<LocalProjectRepoRef[]> => {
+    if (Array.isArray(deps.skillsProjectRepos)) {
+      return deps.skillsProjectRepos
+    }
+    const now = nowFn()
+    if (cachedLocalProjectRepos && now < cachedLocalProjectRepos.expiresAt) {
+      return cachedLocalProjectRepos.repos
+    }
+    const repos: LocalProjectRepoRef[] = []
+    const seen = new Set<string>()
+    const pushRepo = (name: string | null | undefined, repoPath: string | null | undefined) => {
+      if (!repoPath || typeof repoPath !== 'string') return
+      const trimmed = repoPath.trim()
+      if (!trimmed || seen.has(trimmed)) return
+      seen.add(trimmed)
+      repos.push({ name: (name && name.trim()) || basename(trimmed) || 'project', path: trimmed })
+    }
+
+    try {
+      const hostWorkspaces = await loadHostWorkspaces(orca)
+      for (const w of hostWorkspaces) {
+        if (!w || !w.path) continue
+        if (w.hostId && w.hostId !== 'local') continue
+        pushRepo(w.repo || w.name, w.path)
+      }
+    } catch {
+      // non-fatal
+    }
+
+    try {
+      const settings = await readSettings(orca)
+      const orcaBin = await resolveOrcaBinary(settings.orcaCliPath)
+      const cliEnv = buildCliEnv()
+      const { stdout } = await runner(orcaBin, ['repo', 'list', '--json'], {
+        timeout: 2000,
+        maxBuffer: 2 * 1024 * 1024,
+        env: cliEnv
+      })
+      const parsed = parseJsonSafe(stdout) as {
+        result?: { repos?: Array<{ path?: string; displayName?: string; name?: string }> }
+        repos?: Array<{ path?: string; displayName?: string; name?: string }>
+      } | null
+      const list = parsed?.result?.repos ?? parsed?.repos ?? []
+      if (Array.isArray(list)) {
+        for (const r of list) {
+          if (r && typeof r.path === 'string') {
+            pushRepo(r.displayName || r.name, r.path)
+          }
+        }
+      }
+    } catch {
+      // non-fatal: rely on host workspaces
+    }
+
+    cachedLocalProjectRepos = { repos, expiresAt: now + 60_000 }
+    return repos
+  }
+
+  const runRemoteSkillsRefresh = (): Promise<SkillsSnapshot> => {
+    if (inFlightRemoteSkills) return inFlightRemoteSkills
+    const p = (async () => {
+      const prevGpu3 =
+        authoritativeRemoteSkills.skills.length > 0 || authoritativeRemoteSkills.fetchedAt !== null
+          ? authoritativeRemoteSkills
+          : extractCachedGpu3State(cachedSkillsSnapshot)
+      const remoteRes = await scanRemoteGpu3Skills({
+        hosts: deps.skillsRemoteHosts,
+        totalTimeoutMs: deps.skillsRemoteTimeoutMs,
+        runner: deps.skillsRemoteRunner,
+        now: nowFn
+      })
+      const finishedAt = nowFn()
+      // Always re-scan local skills AFTER SSH completes so newer local edits are never overwritten
+      const projectRepos = await resolveLocalProjectRepos()
+      const freshLocalScan = scanLocalSkills({
+        homeDir: deps.skillsHomeDir,
+        botsDir: deps.skillsBotsDir,
+        projectRepos
+      })
+      let nextSnap: SkillsSnapshot
+      if (remoteRes.ok) {
+        const nextRemoteStatus: SkillsRemoteStatus = {
+          host: 'gpu3',
+          connectedVia: remoteRes.connectedVia,
+          status: 'online',
+          fetchedAt: remoteRes.fetchedAt ?? finishedAt,
+          lastAttemptAt: finishedAt,
+          error: null,
+          fromCache: false
+        }
+        authoritativeRemoteSkills = {
+          skills: remoteRes.skills,
+          fetchedAt: nextRemoteStatus.fetchedAt,
+          connectedVia: remoteRes.connectedVia,
+          status: nextRemoteStatus
+        }
+        nextSnap = buildSkillsSnapshot({
+          botSkills: freshLocalScan.botSkills,
+          globalSkills: freshLocalScan.globalSkills,
+          projectSkills: freshLocalScan.projectSkills,
+          bots: freshLocalScan.bots,
+          gpu3Skills: remoteRes.skills,
+          remote: nextRemoteStatus,
+          localScannedAt: freshLocalScan.scannedAt,
+          updatedAt: finishedAt
+        })
+      } else {
+        const degradedRemote = buildDegradedRemoteStatus({
+          previousFetchedAt: prevGpu3.fetchedAt,
+          previousConnectedVia: prevGpu3.connectedVia,
+          hasCachedRemoteSkills: prevGpu3.skills.length > 0,
+          error: remoteRes.error || 'gpu3 不可达',
+          attemptAt: finishedAt
+        })
+        authoritativeRemoteSkills = {
+          skills: prevGpu3.skills,
+          fetchedAt: prevGpu3.fetchedAt,
+          connectedVia: prevGpu3.connectedVia,
+          status: degradedRemote
+        }
+        nextSnap = buildSkillsSnapshot({
+          botSkills: freshLocalScan.botSkills,
+          globalSkills: freshLocalScan.globalSkills,
+          projectSkills: freshLocalScan.projectSkills,
+          bots: freshLocalScan.bots,
+          gpu3Skills: prevGpu3.skills,
+          remote: degradedRemote,
+          localScannedAt: freshLocalScan.scannedAt,
+          updatedAt: finishedAt
+        })
+      }
+
+      const fitted = fitSkillsSnapshotForTransport(nextSnap, MAX_SKILLS_SNAPSHOT_BYTES)
+      cachedSkillsSnapshot = fitted
+      if (skillsCachePath) {
+        writeDiskSkillsSnapshot(skillsCachePath, fitted)
+      }
+      if (!disposed) {
+        safePostSkills(fitted)
+      }
+      return fitted
+    })().finally(() => {
+      inFlightRemoteSkills = null
+    })
+    inFlightRemoteSkills = p
+    return p
+  }
+
+  orca.panels.handle('skills.get', async (input?: SkillsGetInput): Promise<SkillsSnapshot> => {
+    const force = Boolean(input?.force)
+    const skipRemote = Boolean(input?.skipRemote)
+    const now = nowFn()
+
+    if (!cachedSkillsSnapshot && skillsCachePath) {
+      const disk = readDiskSkillsSnapshot(skillsCachePath)
+      if (disk) {
+        cachedSkillsSnapshot = fitSkillsSnapshotForTransport(
+          disk.snapshot,
+          MAX_SKILLS_SNAPSHOT_BYTES
+        )
+      }
+    }
+
+    const projectRepos = await resolveLocalProjectRepos()
+    const localScan = scanLocalSkills({
+      homeDir: deps.skillsHomeDir,
+      botsDir: deps.skillsBotsDir,
+      projectRepos
+    })
+    const prevGpu3 =
+      authoritativeRemoteSkills.skills.length > 0 || authoritativeRemoteSkills.fetchedAt !== null
+        ? authoritativeRemoteSkills
+        : extractCachedGpu3State(cachedSkillsSnapshot)
+    const prevRemoteStatus = authoritativeRemoteSkills.status ?? cachedSkillsSnapshot?.remote ?? null
+    const isRemoteFresh = Boolean(
+      !force &&
+        prevRemoteStatus &&
+        prevRemoteStatus.status === 'online' &&
+        prevGpu3.fetchedAt !== null &&
+        now - prevGpu3.fetchedAt < SKILLS_REMOTE_TTL_MS
+    )
+
+    let immediateRemote: SkillsRemoteStatus
+    if (isRemoteFresh && prevRemoteStatus) {
+      immediateRemote = {
+        ...prevRemoteStatus,
+        fromCache: false
+      }
+    } else if (skipRemote) {
+      immediateRemote = prevRemoteStatus
+        ? { ...prevRemoteStatus, fromCache: prevGpu3.skills.length > 0 }
+        : {
+            host: 'gpu3',
+            connectedVia: null,
+            status: 'offline',
+            fetchedAt: null,
+            lastAttemptAt: null,
+            error: null,
+            fromCache: false
+          }
+    } else if (prevGpu3.skills.length > 0) {
+      immediateRemote = {
+        host: 'gpu3',
+        connectedVia: prevGpu3.connectedVia,
+        status: prevRemoteStatus?.status === 'degraded' ? 'degraded' : 'online',
+        fetchedAt: prevGpu3.fetchedAt,
+        lastAttemptAt: prevRemoteStatus?.lastAttemptAt ?? null,
+        error: prevRemoteStatus?.error ?? null,
+        fromCache: true
+      }
+    } else {
+      immediateRemote = {
+        host: 'gpu3',
+        connectedVia: null,
+        status: 'pending',
+        fetchedAt: null,
+        lastAttemptAt: null,
+        error: prevRemoteStatus?.error ?? null,
+        fromCache: false
+      }
+    }
+
+    const immediateSnap = fitSkillsSnapshotForTransport(
+      buildSkillsSnapshot({
+        botSkills: localScan.botSkills,
+        globalSkills: localScan.globalSkills,
+        projectSkills: localScan.projectSkills,
+        bots: localScan.bots,
+        gpu3Skills: prevGpu3.skills,
+        remote: immediateRemote,
+        localScannedAt: localScan.scannedAt,
+        updatedAt: now
+      }),
+      MAX_SKILLS_SNAPSHOT_BYTES
+    )
+    cachedSkillsSnapshot = immediateSnap
+    if (skillsCachePath) {
+      writeDiskSkillsSnapshot(skillsCachePath, immediateSnap)
+    }
+
+    if (!skipRemote && !isRemoteFresh) {
+      // Non-blocking background remote gpu3 scan; posts `skills.updated` when settled
+      void runRemoteSkillsRefresh().catch((err) => {
+        log(`remote skills refresh failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }
+
+    return immediateSnap
+  })
+
+  orca.panels.handle('skills.open', async (input?: SkillsOpenInput): Promise<SkillsOpenOutput> => {
+    const reqPath = typeof input?.path === 'string' ? input.path : ''
+    const mode = input?.mode === 'dir' ? 'dir' : 'file'
+    const projectRepos = await resolveLocalProjectRepos()
+    return openLocalSkillTarget(reqPath, mode, {
+      homeDir: deps.skillsHomeDir,
+      botsDir: deps.skillsBotsDir,
+      projectRepos,
+      openRunner: deps.skillsOpenRunner
+    })
+  })
 
   orca.commands?.register(OPEN_PANEL_COMMAND_ID, async () => {
     const notifyFocusAll = () => {

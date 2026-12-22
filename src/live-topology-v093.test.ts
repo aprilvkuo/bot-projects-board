@@ -635,7 +635,7 @@ test('v0.9.3 panel UX: defaults to LR 3-column SVG graph, toggles & persists 清
 
   // 8) Manifest guard: version 0.9.3 with ZERO new capabilities or settings
   const manifest = JSON.parse(await readFile(path.resolve('orca-plugin.json'), 'utf8'))
-  assert.equal(manifest.version, '0.9.3')
+  assert.equal(manifest.version, '0.10.0')
   assert.deepEqual(
     manifest.capabilities.map((c: any) => c.kind),
     ['workspace:read', 'workspace:write', 'agent:read', 'settings:own']
