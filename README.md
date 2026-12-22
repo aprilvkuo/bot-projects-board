@@ -2,6 +2,12 @@
 
 Orca 右边侧栏常驻插件：**🤖 机器人任务拓扑工坊（含实时运行并发拓扑图）** + **⚙ Worker 并发监控（真实去重并发）** + **📅 项目规划视图（Planning View）** + **📋 Bot 项目与会话看板**四视图一键切换。默认打开「🤖 拓扑工坊」，将实时 Orca Items 与活跃 Workers 渲染为动态 SVG 赛博小机器人与带电流脉冲连线的自动分层 DAG 拓扑图；切到「📅 规划视图」一眼掌握各 Project / Track 完成率进度条、Due date 倒计时与优先级/截止日排序；切到「📋 看板列表」无损使用原有 **Bot → 挂载项目/Worktree → Agent 会话（Orca 托管 + 本机外部 agy / claude / codex）** 接管、分类与 JSON 导出功能。
 
+## English / 英文界面
+
+在插件设置中将 **Language / 界面语言** 设为 `English`，看板面板与底部状态栏即显示英文；默认 `简体中文`，行为不变。英文文案集中在 `panel/i18n/en.js`，未收录的新文案会继续显示中文。
+
+Set **Language / 界面语言** to `English` in the plugin settings to show the board panel and the bottom status bar in English. Translations live in `panel/i18n/en.js`; any string not listed there stays Chinese.
+
 ## 功能（v0.9.3）
 
 ### v0.9.3 更新要点（实时并发拓扑默认恢复 3 列哑光 SVG 连线图 + 清单切换）

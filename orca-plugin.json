@@ -51,6 +51,21 @@
     ],
     "settings": [
       {
+        "key": "language",
+        "title": "Language / 界面语言",
+        "description": "Display language of the board panel and the bottom status bar. 看板面板与底部状态栏的显示语言，默认简体中文。",
+        "type": "string",
+        "default": "zh-CN",
+        "enum": [
+          "zh-CN",
+          "en"
+        ],
+        "enumLabels": [
+          "简体中文",
+          "English"
+        ]
+      },
+      {
         "key": "showUnassigned",
         "title": "Show unassigned workspaces",
         "description": "Include git worktrees that are not attached under any bot in the All Bots tab.",
