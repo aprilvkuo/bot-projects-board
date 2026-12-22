@@ -744,6 +744,84 @@ export interface WorkerOpenOutput {
   message: string
 }
 
+
+export type SkillScope = 'bot' | 'global' | 'project' | 'gpu3'
+
+export interface SkillItem {
+  id: string
+  name: string
+  description: string
+  scope: SkillScope
+  botName?: string | null
+  botDirName?: string | null
+  projectName?: string | null
+  canonicalPath: string
+  dirPath: string
+  mirrors: string[]
+  mirrorPaths?: string[]
+  alsoOnGpu3?: boolean
+  gpu3Only?: boolean
+  sharedWithLocalScopes?: string[]
+  remoteCommand?: string | null
+}
+
+export interface SkillsBotSummary {
+  botName: string
+  botDirName: string
+  count: number
+}
+
+export type SkillsRemoteHealth = 'online' | 'degraded' | 'offline' | 'pending'
+
+export interface SkillsRemoteStatus {
+  host: string
+  connectedVia?: string | null
+  status: SkillsRemoteHealth
+  fetchedAt: number | null
+  lastAttemptAt: number | null
+  error: string | null
+  fromCache: boolean
+}
+
+export interface SkillsCounts {
+  /** Deduplicated cross-machine unique count (bot + global + project + gpu3Only). */
+  total: number
+  /** Sum of deduplicated entries across all 4 scopes (bot + global + project + gpu3). */
+  scopeTotal: number
+  bot: number
+  global: number
+  project: number
+  gpu3: number
+  gpu3Only: number
+}
+
+export interface SkillsSnapshot {
+  version: 1
+  updatedAt: number
+  localScannedAt: number
+  bots: SkillsBotSummary[]
+  skills: SkillItem[]
+  counts: SkillsCounts
+  remote: SkillsRemoteStatus
+  note: string | null
+}
+
+export interface SkillsGetInput {
+  force?: boolean
+  skipRemote?: boolean
+}
+
+export interface SkillsOpenInput {
+  path: string
+  mode: 'file' | 'dir'
+}
+
+export interface SkillsOpenOutput {
+  ok: boolean
+  message: string
+  resolvedPath?: string | null
+}
+
 export interface PanelFocusScopeEvent {
   botName: string
   view?: 'dag' | 'workers' | 'planning' | 'board'
@@ -787,6 +865,10 @@ declare module 'orca' {
       input: SetSessionCategoryInput
       output: SetSessionCategoryOutput
     }
+    /** Reads deduplicated local (bot/global/project) + non-blocking cached remote gpu3 skills snapshot. */
+    'skills.get': { input?: SkillsGetInput; output: SkillsSnapshot }
+    /** Safely opens an allowlisted local SKILL.md file or its parent directory in the OS handler. */
+    'skills.open': { input: SkillsOpenInput; output: SkillsOpenOutput }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel when workspaces, focus, categories, or settings change. */
@@ -795,5 +877,7 @@ declare module 'orca' {
     'dag.updated': DagSnapshot
     /** Posted when openPanel command activates the panel so it switches to the requested Bot scope (default 'all'). */
     'panel.focusScope': PanelFocusScopeEvent
+    /** Posted to open panels when background remote gpu3 skills refresh settles. */
+    'skills.updated': SkillsSnapshot
   }
 }

@@ -950,7 +950,7 @@ test('panel UI VM: renders Worker tab with live badge, Worker view filters, and 
   assert.ok(renderedHtml.includes('tab-live-badge is-live'))
   assert.ok(renderedHtml.includes('🔥 真实并发'))
   assert.ok(renderedHtml.includes('⚡ 实时运行并发拓扑图'))
-  assert.ok(renderedHtml.includes('v0.9.3'))
+  assert.ok(renderedHtml.includes('v0.10.0'))
 
   // 2) Click "🟢 运行中" filter -> MUST render Live Execution Topology graph (Bot -> Item -> Worker / Chat)!
   const makeTarget = (attrs: Record<string, string>) => ({
